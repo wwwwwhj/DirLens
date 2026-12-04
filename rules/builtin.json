@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "ruleVersion": "2026.12.04.1",
+  "platform": "windows",
+  "rules": [
+    {"id":"windows-root","root":"Windows","parts":[],"mode":"exact","owner":"Windows","purpose":"mixed","strategy":"protected","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"Windows 系统目录包含组件、驱动、日志和恢复数据。"},
+    {"id":"system-directory","root":"System","parts":[],"mode":"exact","owner":"Windows","purpose":"program","strategy":"protected","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"系统目录由 Windows 提供并维护。"},
+    {"id":"component-store","root":"Windows","parts":["WinSxS"],"mode":"exact","owner":"Windows","purpose":"installer_recovery","strategy":"protected","source":"https://learn.microsoft.com/windows-hardware/manufacture/desktop/manage-the-component-store","why":"Windows 组件存储支持维护和恢复，统计可能包含硬链接。需要维护时使用 Windows 官方工具。"},
+    {"id":"windows-installer","root":"Windows","parts":["Installer"],"mode":"exact","owner":"Windows Installer","purpose":"installer_recovery","strategy":"protected","source":"https://learn.microsoft.com/troubleshoot/windows-client/application-management/missing-windows-installer-cache","why":"此处用于修补、更新和卸载，缺失可能导致维护失败。"},
+    {"id":"program-files","root":"ProgramFiles","parts":[],"mode":"exact","purpose":"program","strategy":"explain_only","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"系统提供的应用程序安装根目录。"},
+    {"id":"program-files-x86","root":"ProgramFilesX86","parts":[],"mode":"exact","purpose":"program","strategy":"explain_only","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"系统提供的 32 位应用程序安装根目录。"},
+    {"id":"program-data","root":"ProgramData","parts":[],"mode":"exact","purpose":"mixed","strategy":"manual_review","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"多用户共享的应用数据可能含配置、数据库或安装数据。"},
+    {"id":"roaming","root":"RoamingAppData","parts":[],"mode":"exact","purpose":"mixed","strategy":"manual_review","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"漫游应用数据可能包含配置和用户状态。"},
+    {"id":"local-app-data","root":"LocalAppData","parts":[],"mode":"exact","purpose":"mixed","strategy":"manual_review","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"当前用户的本地应用数据，结构和用途因应用而异。"},
+    {"id":"documents","root":"Documents","parts":[],"mode":"exact","purpose":"user_data","strategy":"protected","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"当前用户的系统登记文档目录，可能已重定向。"},
+    {"id":"downloads","root":"Downloads","parts":[],"mode":"exact","purpose":"user_data","strategy":"manual_review","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"当前用户的系统登记下载目录，内容需按用户意图核对。"},
+    {"id":"desktop","root":"Desktop","parts":[],"mode":"exact","purpose":"user_data","strategy":"protected","source":"https://learn.microsoft.com/windows/win32/shell/knownfolderid","why":"当前用户的系统登记桌面目录。"},
+    {"id":"npm-cache","root":"LocalAppData","parts":["npm-cache"],"mode":"exact","owner":"npm","purpose":"cache","strategy":"official_tool_only","source":"https://docs.npmjs.com/cli/v11/commands/npm-cache","why":"npm 在 Windows 上的默认缓存位置。配置可改写；依赖重取需要源可用。"},
+    {"id":"nuget-packages","root":"UserProfile","parts":[".nuget","packages"],"mode":"exact","owner":"NuGet","purpose":"dependency_store","strategy":"official_tool_only","source":"https://learn.microsoft.com/nuget/consume-packages/managing-the-global-packages-and-cache-folders","why":"NuGet 默认全局包目录。项目还原需要源和对应版本。"},
+    {"id":"cargo-home","root":"UserProfile","parts":[".cargo"],"mode":"exact","owner":"Cargo","purpose":"mixed","strategy":"manual_review","source":"https://doc.rust-lang.org/cargo/guide/cargo-home.html","why":"Cargo 默认主目录包含工具、配置、凭据与依赖。"},
+    {"id":"cargo-registry","root":"UserProfile","parts":[".cargo","registry"],"mode":"exact","owner":"Cargo","purpose":"dependency_store","strategy":"manual_review","source":"https://doc.rust-lang.org/cargo/guide/cargo-home.html","why":"Cargo 注册表索引和包存储。重建依赖锁文件和可用源。"},
+    {"id":"maven-home","root":"UserProfile","parts":[".m2"],"mode":"exact","owner":"Apache Maven","purpose":"mixed","strategy":"manual_review","source":"https://maven.apache.org/settings.html","why":"默认用户级 Maven 目录可包含 settings.xml 和本地仓库。"},
+    {"id":"maven-repository","root":"UserProfile","parts":[".m2","repository"],"mode":"exact","owner":"Apache Maven","purpose":"dependency_store","strategy":"manual_review","source":"https://maven.apache.org/repositories/local.html","why":"本地仓库可能包含仅本机安装的制品，也可能包含远端下载缓存。"},
+    {"id":"gradle-caches","root":"UserProfile","parts":[".gradle","caches"],"mode":"exact","owner":"Gradle","purpose":"cache","strategy":"official_tool_only","source":"https://docs.gradle.org/current/userguide/directory_layout.html","why":"Gradle 默认用户级缓存。Gradle 自带保留策略，部分内容重建需要下载。"},
+    {"id":"gradle-home","root":"UserProfile","parts":[".gradle"],"mode":"exact","owner":"Gradle","purpose":"mixed","strategy":"manual_review","source":"https://docs.gradle.org/current/userguide/directory_layout.html","why":"Gradle 用户主目录也可能含配置、初始化脚本和日志。"},
+    {"id":"docker-wsl","root":"LocalAppData","parts":["Docker","wsl"],"mode":"exact","owner":"Docker Desktop","purpose":"user_data","strategy":"official_tool_only","source":"https://docs.docker.com/desktop/features/wsl/","why":"Docker Desktop 的默认 WSL 数据位置可能含虚拟磁盘和容器状态。"}
+  ]
+}
