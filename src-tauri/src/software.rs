@@ -157,11 +157,13 @@ pub fn collect() -> Catalog {
         ("ProgramFilesX86", FOLDERID_ProgramFilesX86),
         ("ProgramData", FOLDERID_ProgramData),
         ("LocalAppData", FOLDERID_LocalAppData),
+        ("LocalLowAppData", FOLDERID_LocalAppDataLow),
         ("RoamingAppData", FOLDERID_RoamingAppData),
         ("UserProfile", FOLDERID_Profile),
         ("Documents", FOLDERID_Documents),
         ("Downloads", FOLDERID_Downloads),
         ("Desktop", FOLDERID_Desktop),
+        ("Public", FOLDERID_Public),
         ("Pictures", FOLDERID_Pictures),
         ("Videos", FOLDERID_Videos),
         ("Music", FOLDERID_Music),
@@ -172,6 +174,21 @@ pub fn collect() -> Catalog {
             catalog
                 .limitations
                 .push(format!("Known Folder {name} 不可用"));
+        }
+    }
+    if let Some(temp) = std::env::var_os("TEMP")
+        .map(PathBuf::from)
+        .and_then(location)
+        .or_else(|| {
+            catalog
+                .roots
+                .get("LocalAppData")
+                .map(|root| root.join("Temp"))
+        })
+    {
+        // A custom TEMP value can name a whole drive or a shared system directory.
+        if temp.file_name().is_some() {
+            catalog.roots.insert("Temp".into(), temp);
         }
     }
     let uninstall = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall");

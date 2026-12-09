@@ -2,5 +2,5 @@
   "identifier": "main",
   "description": "Only the local main window may use the catalog and report commands.",
   "windows": ["main"],
-  "permissions": ["allow-get-provider-status", "allow-start-inventory", "allow-get-job-status", "allow-cancel-job", "allow-list-snapshots", "allow-query-directories", "allow-get-directory-detail", "allow-get-summary", "allow-refresh-software-catalog", "allow-list-software", "allow-set-user-annotation", "allow-export-report", "allow-get-app-data-status", "allow-clear-analysis-cache"]
+  "permissions": ["allow-get-provider-status", "allow-list-drives", "allow-query-directory-files", "allow-rollup-sizes-from-everything", "allow-start-inventory", "allow-get-job-status", "allow-cancel-job", "allow-list-snapshots", "allow-query-directories", "allow-get-directory-detail", "allow-get-summary", "allow-get-classification-summary", "allow-refresh-software-catalog", "allow-list-software", "allow-set-user-annotation", "allow-export-report", "allow-get-app-data-status", "allow-clear-analysis-cache", "allow-build-cleanup-plan", "allow-confirm-cleanup-plan", "allow-execute-cleanup-plan", "allow-get-cleanup-result"]
 }

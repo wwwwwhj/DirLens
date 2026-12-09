@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cleanup_exec;
+mod cleanup_plan;
 mod commands;
 mod db;
 mod everything;
@@ -10,6 +12,10 @@ mod service;
 mod software;
 
 use tauri::{Manager, path::BaseDirectory};
+
+// windows-implement expands against this crate name; reuse the existing windows-core re-export.
+extern crate self as windows_core;
+pub use windows::core::*;
 
 fn main() {
     tauri::Builder::default()
@@ -33,6 +39,7 @@ fn main() {
             )?;
             let service = service::Service::new(home.clone(), dll, fixture)?;
             app.manage(service);
+            app.manage(std::sync::Arc::new(cleanup_plan::Planner::default()));
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .data_directory(home.join("webview"))
                 .build()?;
@@ -40,6 +47,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_provider_status,
+            commands::list_drives,
+            commands::query_directory_files,
+            commands::rollup_sizes_from_everything,
             commands::start_inventory,
             commands::get_job_status,
             commands::cancel_job,
@@ -47,12 +57,17 @@ fn main() {
             commands::query_directories,
             commands::get_directory_detail,
             commands::get_summary,
+            commands::get_classification_summary,
             commands::refresh_software_catalog,
             commands::list_software,
             commands::set_user_annotation,
             commands::export_report,
             commands::get_app_data_status,
             commands::clear_analysis_cache,
+            commands::build_cleanup_plan,
+            commands::confirm_cleanup_plan,
+            commands::execute_cleanup_plan,
+            commands::get_cleanup_result,
         ])
         .run(tauri::generate_context!())
         .expect("运行目录说明器");

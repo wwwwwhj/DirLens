@@ -3,14 +3,28 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
 $outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output)).FullName
-$stage = Join-Path $outputDir 'folder-inspector-0.1.0-windows-x64'
-[IO.Directory]::CreateDirectory($stage) | Out-Null
-$resources = Join-Path $stage 'vendor/everything'
-[IO.Directory]::CreateDirectory($resources) | Out-Null
-Copy-Item -LiteralPath (Join-Path $release 'folder-inspector.exe') -Destination $stage -Force
-foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
-    Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources -Force
+$version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的发布版本。' }
+$name = "folder-inspector-$version-windows-x64"
+$zip = Join-Path $outputDir "$name.zip"
+$work = [IO.Directory]::CreateDirectory((Join-Path (Get-Location) '.work')).FullName
+$temporary = (New-Item -ItemType Directory -Path (Join-Path $work "portable-$([guid]::NewGuid().ToString('N'))")).FullName
+try {
+    $stage = Join-Path $temporary $name
+    $resources = Join-Path $stage 'vendor/everything'
+    [IO.Directory]::CreateDirectory($resources) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $release 'folder-inspector.exe') -Destination $stage
+    foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
+        Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
+    }
+    Copy-Item -LiteralPath README.md -Destination $stage
+    Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
+    Get-FileHash -LiteralPath $zip -Algorithm SHA256
+} finally {
+    $target = (Resolve-Path -LiteralPath $temporary).Path
+    if ([IO.Path]::GetDirectoryName($target) -ne $work -or
+        ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '临时打包目录不在预期位置。'
+    }
+    Remove-Item -LiteralPath $target -Recurse -Force
 }
-Copy-Item -LiteralPath README.md -Destination $stage -Force
-Compress-Archive -LiteralPath $stage -DestinationPath "$stage.zip" -Force
-Get-FileHash -LiteralPath "$stage.zip" -Algorithm SHA256

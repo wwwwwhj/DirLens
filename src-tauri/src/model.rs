@@ -49,6 +49,7 @@ pub struct ProviderStatus {
     pub sdk_loaded: bool,
     pub version: Option<String>,
     pub folder_size: Option<bool>,
+    pub file_size: Option<bool>,
     pub attributes: Option<bool>,
     pub db_loaded: Option<bool>,
     pub instance: &'static str,
@@ -61,12 +62,24 @@ impl ProviderStatus {
             sdk_loaded: false,
             version: None,
             folder_size: None,
+            file_size: None,
             attributes: None,
             db_loaded: None,
             instance: "default",
             error: None,
         }
     }
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    pub scope: String,
+    pub letter: String,
+    pub label: String,
+    pub drive_type: &'static str,
+    pub total_bytes: Option<String>,
+    pub free_bytes: Option<String>,
+    pub used_bytes: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct NativeRow {
@@ -88,11 +101,16 @@ pub struct Snapshot {
     pub size_indexed: bool,
     pub attributes_indexed: bool,
     pub current: bool,
+    pub volume_total_bytes: Option<String>,
+    pub volume_used_bytes: Option<String>,
+    pub size_source: String,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub id: i64,
+    pub parent_id: Option<i64>,
+    pub parent_bytes: Option<String>,
     pub name: String,
     pub path: String,
     pub bytes: Option<String>,
@@ -100,6 +118,31 @@ pub struct Directory {
     pub attributes: Option<u32>,
     pub has_children: bool,
     pub attribution: Attribution,
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileSort {
+    SizeDesc,
+    NameAsc,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub bytes: Option<String>,
+    pub size_state: &'static str,
+    pub attributes: Option<u32>,
+    pub attribution: Attribution,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePage {
+    pub parent_path: String,
+    pub total_count: u32,
+    pub page_bytes: Option<String>,
+    pub rows: Vec<FileEntry>,
+    pub next_offset: Option<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +154,77 @@ pub struct Attribution {
     pub candidates: Vec<Candidate>,
     pub evidence: Vec<Evidence>,
     pub conflicts: Vec<String>,
+    #[serde(flatten, default)]
+    pub classification: Classification,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Classification {
+    pub system_scope: SystemScope,
+    pub junk_class: JunkClass,
+    pub deletability: Deletability,
+    pub risk_level: RiskLevel,
+    pub software_category: SoftwareCategory,
+    pub summary: String,
+    pub impact: String,
+    pub precondition: Option<String>,
+}
+
+macro_rules! classification_enum {
+    ($name:ident, $default:ident $(, $variant:ident)*) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $default,
+            $($variant),*
+        }
+    };
+}
+classification_enum!(
+    SystemScope,
+    Unknown,
+    SystemCore,
+    SystemComponent,
+    ThirdParty,
+    UserContent
+);
+classification_enum!(
+    JunkClass,
+    Unknown,
+    CoreData,
+    ProgramFiles,
+    UserContent,
+    Junk,
+    SuspectedJunk,
+    RebuildableCache,
+    LogTemp
+);
+classification_enum!(
+    Deletability,
+    Unknown,
+    DoNotDelete,
+    Deletable,
+    ConditionalDelete,
+    OfficialToolOnly
+);
+classification_enum!(RiskLevel, None, Low, Medium, High, Critical);
+classification_enum!(
+    SoftwareCategory,
+    Unknown,
+    System,
+    Browser,
+    Communication,
+    Office,
+    Development,
+    Media,
+    Game,
+    Driver,
+    Security,
+    CloudDrive,
+    Utility,
+    Other
+);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -187,6 +300,7 @@ pub struct Detail {
     pub annotation: Option<SavedAnnotation>,
     pub observed: u64,
     pub access: &'static str,
+    pub cleanup_policy: Option<&'static str>,
 }
 
 pub fn checked_scope(scope: &str) -> Result<String> {
@@ -203,4 +317,41 @@ pub fn in_scope(root: &str, path: &Path) -> bool {
     matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(d) if d.to_ascii_uppercase() == root.as_bytes()[0]))
         && matches!(parts.next(), Some(Component::RootDir))
         && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(test)]
+pub struct TestDir(pub PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub fn new(name: &str) -> Self {
+        let work = Self::work();
+        std::fs::create_dir_all(&work).unwrap();
+        let path = work.join(format!(
+            "milestone1-{name}-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn work() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".work")
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let work = Self::work();
+        let path = self.0.canonicalize().unwrap();
+        assert_eq!(path.parent(), Some(work.canonicalize().unwrap().as_path()));
+        if std::fs::remove_dir_all(&path).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
 }

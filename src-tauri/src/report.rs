@@ -87,11 +87,22 @@ pub fn export(
                 "索引逻辑大小（字节）",
                 "大小状态",
                 "用途",
+                "系统范围",
+                "垃圾分类",
+                "可删除性",
+                "风险",
+                "软件分类",
+                "作用说明",
+                "删除影响",
+                "清理前提",
                 "目录证据 JSON",
                 "标注 JSON",
                 "报告元数据 JSON",
             ])?;
-            csv.write_record(["", "", "", "", "", "", &meta.to_string()])?;
+            let mut metadata = [""; 15];
+            let json = meta.to_string();
+            metadata[14] = &json;
+            csv.write_record(metadata)?;
         }
         loop {
             let ids = if all {
@@ -131,11 +142,20 @@ pub fn export(
                 });
                 let d = node.directory;
                 if let Writer::Csv(csv) = &mut output {
+                    let class = &d.attribution.classification;
                     csv.write_record([
                         csv_cell(&d.path),
                         d.bytes.clone().unwrap_or_default(),
                         d.size_state.into(),
                         serde_json::to_string(&d.attribution.purpose)?,
+                        serde_json::to_string(&class.system_scope)?,
+                        serde_json::to_string(&class.junk_class)?,
+                        serde_json::to_string(&class.deletability)?,
+                        serde_json::to_string(&class.risk_level)?,
+                        serde_json::to_string(&class.software_category)?,
+                        csv_cell(&class.summary),
+                        csv_cell(&class.impact),
+                        csv_cell(class.precondition.as_deref().unwrap_or_default()),
                         serde_json::to_string(&d.attribution)?,
                         serde_json::to_string(&annotation)?,
                         String::new(),
@@ -209,11 +229,81 @@ impl From<serde_json::Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::{rules::Rules, software::Catalog};
+
     #[test]
     fn spreadsheet_formula_prefixes_are_literal() {
         for cell in ["=1+1", " \t+1", "\nrandom", "＠SUM(1)"] {
             assert!(super::csv_cell(cell).starts_with('\''));
         }
         assert_eq!(super::csv_cell("C:\\目录"), "C:\\目录");
+    }
+
+    #[test]
+    fn exports_structured_classification_in_both_formats() {
+        let temp = TestDir::new("classification-report");
+        let db = Db::open(temp.0.join("cache")).unwrap();
+        let own = temp.0.clone();
+        let info = db
+            .call(move |conn| {
+                let id = db::begin(conn, "C:\\", db::SOURCE, false, false, None)?;
+                let catalog = Catalog::default();
+                let rules = Rules::load(&catalog)?;
+                let rows = vec![NativeRow {
+                    path: r"C:\Windows\System32".into(),
+                    bytes: None,
+                    attributes: None,
+                }];
+                db::insert(conn, id, db::prepare("C:\\", rows, &rules, &own)?)?;
+                db::finish(conn, id, "complete")
+            })
+            .unwrap();
+        let json_path = temp.0.join("report.json");
+        let csv_path = temp.0.join("report.csv");
+        assert_eq!(
+            export(
+                &db,
+                info.id,
+                info.revision,
+                vec![],
+                Format::Json,
+                &json_path
+            )
+            .unwrap()
+            .count,
+            1
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
+        assert_eq!(
+            json["directories"][0]["directory"]["attribution"]["systemScope"],
+            "system_core"
+        );
+        assert_eq!(
+            json["directories"][0]["directory"]["attribution"]["riskLevel"],
+            "critical"
+        );
+        assert_eq!(
+            export(&db, info.id, info.revision, vec![], Format::Csv, &csv_path)
+                .unwrap()
+                .count,
+            1
+        );
+        let mut csv = csv::Reader::from_path(csv_path).unwrap();
+        let headers = csv.headers().unwrap().clone();
+        let row = csv.records().nth(1).unwrap().unwrap();
+        for field in [
+            "系统范围",
+            "垃圾分类",
+            "可删除性",
+            "风险",
+            "作用说明",
+            "删除影响",
+            "清理前提",
+        ] {
+            assert!(headers.iter().any(|title| title == field));
+        }
+        assert!(row.iter().any(|value| value.contains("do_not_delete")));
     }
 }

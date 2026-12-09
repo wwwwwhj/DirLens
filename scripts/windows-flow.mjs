@@ -11,6 +11,9 @@ if (!executable || !outputDirectory || !['real', 'fixture'].includes(mode)) {
   throw Error('用法: node scripts/windows-flow.mjs <EXE> <新的输出目录> <real|fixture>');
 }
 const output = resolve(outputDirectory);
+if (!output.toLowerCase().startsWith(resolve('.work').toLowerCase() + '\\')) {
+  throw Error('验收输出必须在 .work 下');
+}
 mkdirSync(output);
 const home = join(output, 'app-data');
 mkdirSync(home);
@@ -99,7 +102,7 @@ async function start() {
     if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails.text);
   });
   await send('Runtime.enable');
-  await until(() => js(() => Boolean(document.querySelector('.scope-strip button'))), '应用 UI 未出现');
+  await until(() => js(() => Boolean(document.querySelector('.work-header [data-action=inventory]'))), '应用 UI 未出现');
   return Math.round(performance.now() - start);
 }
 async function stop() {
@@ -112,140 +115,349 @@ async function stop() {
   socket?.close();
 }
 async function screenshot(name) {
+  await wait(220);
   const result = await send('Page.captureScreenshot', {format: 'png'});
   writeFileSync(join(output, name), Buffer.from(result.data, 'base64'));
 }
-async function report(snapshotId, revision, nodeId, format) {
+
+async function resetScroll() {
+  await js(() => {const grid = document.querySelector('.grid-scroll'); if (grid) grid.scrollTop = 0;});
+}
+async function seek(selector, value, attribute = '') {
+  await resetScroll();
+  return until(() => js((selector, value, attribute) => {
+    const elements = [...document.querySelectorAll(selector)];
+    const target = elements.find((el) => attribute ?
+      el.getAttribute(attribute)?.toLowerCase() === value : el.textContent.trim().includes(value));
+    if (target) {target.scrollIntoView({block: 'nearest'}); return true;}
+    const grid = document.querySelector('.grid-scroll');
+    if (grid) grid.scrollTop = grid.scrollTop >= grid.scrollHeight - grid.clientHeight - 1 ?
+      0 : grid.scrollTop + Math.round(grid.clientHeight * .65);
+    return false;
+  }, selector, attribute ? value.toLowerCase() : value, attribute), `虚拟表中找不到 ${value}`, 20_000);
+}
+const nameSelector = '.grid-line .row-name';
+async function interactPath(path, expand = false) {
+  await seek(nameSelector, path, 'title');
+  assert(await js((path, expand) => {
+    const name = [...document.querySelectorAll('.row-name')].find((el) => el.title === path);
+    const target = expand ? name?.closest('.grid-line')?.querySelector('.disclosure') : name;
+    if (!target) return false;
+    target.click();
+    return true;
+  }, path, expand));
+}
+async function report(snap, nodeId, format) {
   const target = join(output, `验收报告.${format}`);
-  const powershell = spawn('pwsh', ['-NoProfile', '-File', resolve('scripts/windows-save-dialog.ps1'), '-AppId', String(child.pid), '-Target', target], {stdio: 'inherit'});
-  const finished = once(powershell, 'exit');
-  const saved = await invoke('export_report', {snapshotId, revision, selection: [nodeId], format});
+  const reportIsVisible = () => js(() => [...document.querySelectorAll('.ant-modal-title')]
+    .some((title) => title.textContent === '导出目录报告' && title.checkVisibility({visibilityProperty: true})));
+  assert(await click('.report-button'));
+  await until(reportIsVisible, '报告格式对话框未打开');
+  const helper = spawn('pwsh', ['-NoProfile', '-File', resolve('scripts/windows-save-dialog.ps1'),
+    '-AppId', String(child.pid), '-Target', target], {stdio: 'inherit', windowsHide: true});
+  const finished = once(helper, 'exit');
+  assert(await click('.modal-actions button', format.toUpperCase()));
   assert.deepEqual(await finished, [0, null]);
-  assert.equal(saved.count, 1);
-  const contents = readFileSync(target, 'utf8');
+  const contents = await until(() => {
+    const value = readFileSync(target, 'utf8');
+    return value.includes('Windows 验收备注') && value;
+  }, `${format} 报告未写入`);
   if (format === 'json') {
     const json = JSON.parse(contents);
-    assert.equal(json.metadata.snapshot.id, snapshotId);
+    assert.equal(json.metadata.snapshot.id, snap.id);
+    assert.equal(json.directories[0].directory.id, nodeId);
+    assert.equal(json.directories[0].directory.attribution.systemScope, 'system_core');
     assert.equal(json.directories[0].annotation.annotation.note, 'Windows 验收备注');
   } else {
-    assert(contents.includes('报告元数据 JSON'));
-    assert(contents.includes('Windows 验收备注'));
+    assert(contents.includes('报告元数据 JSON') && contents.includes('可删除性'));
   }
+  await until(async () => !(await reportIsVisible()), '报告对话框未关闭');
 }
+const waitJob = (id, maximum = 110_000) => until(async () => {
+  const job = await status(id);
+  return job.finished && job;
+}, '等待任务结束', maximum);
+const latest = () => invoke('list_snapshots', {scope}).then((items) => items.find((item) => item.current));
+const waitTree = () => until(() => js(() => Boolean(document.querySelector('[role="treegrid"] .row-name'))),
+  '目录树未进入界面');
+const chooseUnit = (unit) => js((unit) => {
+  const label = [...document.querySelectorAll('[aria-label="占用单位"] .ant-segmented-item-label')]
+    .find((item) => item.textContent.trim() === unit);
+  label?.click();
+  return Boolean(label);
+}, unit);
+const setTheme = () => click('[aria-label="切换深色模式"]');
+const theme = () => js(() => document.documentElement.dataset.theme);
 
 try {
   test.results.firstInteractiveMs = await start();
-  const sample = () => spawn('pwsh', ['-NoProfile','-File',resolve('scripts/windows-performance.ps1'),'-AppId',String(child.pid),'-OutputFile',join(output,'samples.jsonl')], {stdio: 'ignore'});
-  if (mode === 'real') sampler = sample();
+  if (mode === 'real') sampler = spawn('pwsh', ['-NoProfile', '-File',
+    resolve('scripts/windows-performance.ps1'), '-AppId', String(child.pid),
+    '-OutputFile', join(output, 'samples.jsonl')], {stdio: 'ignore', windowsHide: true});
   const provider = await invoke('get_provider_status');
   test.results.provider = provider;
+  if (mode === 'real' && ['disconnected', 'loading', 'unavailable'].includes(provider.state)) {
+    throw Object.assign(Error(`真实 Everything 默认实例未就绪：${provider.state}`),
+      {code: 'BLOCKED_ENV'});
+  }
   assert.equal(provider.state, mode === 'real' ? 'ready' : 'fixture');
-  assert(await until(() => click('.scope-strip button', '采集目录'), '采集按钮未启用'));
+  const drives = await invoke('list_drives');
+  assert(drives.some((drive) => drive.scope === scope && drive.totalBytes));
+  await until(() => text('[data-drive="C"]'), '驱动器卡片未显示');
+  assert.equal(await js(() => document.querySelectorAll('.drive-card').length), drives.length);
+  if (drives.length > 1) {
+    const other = drives.find((drive) => drive.scope !== scope);
+    assert(await click(`[data-drive="${other.letter}"]`));
+    await until(async () => (await text('.workspace-caption')).includes(other.scope), '切换驱动器失败');
+    assert(await click('[data-drive="C"]'));
+  }
+  test.results.drives = drives.length;
+  assert.equal(await theme(), 'light');
+  assert(await until(() => click('[data-action="inventory"]'), '采集按钮未启用'));
   const first = performance.now();
-  await until(() => js(() => document.querySelectorAll('.dir-line').length > 0), '首批目录未进入 UI', 90_000);
+  await waitTree();
   test.results.firstDirectoryInUiMs = Math.round(performance.now() - first);
-  const job = await until(async () => {const item = await status(1); return item.finished && item;}, '采集未完成', 240_000);
-  test.results.inventory = job;
+  let number = 1;
+  const job = await waitJob(number);
   assert.equal(job.state, 'complete', JSON.stringify(job));
-  const snap = (await invoke('list_snapshots', {scope})).find((item) => item.current);
+  let snap = await latest();
   assert(snap.count > 0);
   if (mode === 'fixture') assert.equal(snap.count, 100_000);
-  test.results.snapshot = {id: snap.id, count: snap.count, elapsedMs: snap.finished - snap.started, source: snap.source};
+  test.results.snapshot = {count: snap.count, elapsedMs: snap.finished - snap.started};
+  if (mode === 'real') {
+    const usage = await invoke('get_app_data_status');
+    const purposes = await invoke('get_summary', {snapshotId: snap.id, software: false});
+    test.results.snapshot.cacheBytes = usage.cacheBytes;
+    test.results.purpose = Object.fromEntries(purposes.groups.map(([key, , count]) => [key, count]));
+  }
   const firstPage = await page(snap, view);
-  assert(firstPage.rows.length <= 200);
-  assert(firstPage.rows.every((r) => r.path.startsWith(scope)));
+  const branchPath = `${scope}${mode === 'real' ? 'Windows' : '合成测试目录 000000'}`;
+  const branch = firstPage.rows.find((row) => row.path === branchPath);
+  assert(branch, '测试分支不在首批根目录');
+  const childDirs = await page(snap, {...view, parent: branch.id});
+  assert(childDirs.rows.length > 0 && childDirs.rows.every((row) => row.parentId === branch.id));
   if (firstPage.next) {
-    const next = await page(snap, view, firstPage.next);
-    assert(next.rows.every((row) => firstPage.rows.every((first) => first.id !== row.id)));
+    const second = await page(snap, view, firstPage.next);
+    assert(second.rows.every((row) => firstPage.rows.every((first) => first.id !== row.id)));
     await assert.rejects(page(snap, {...view, sort: 'largest'}, firstPage.next), /snapshot_stale/);
   }
-  if (mode === 'real') {
-    const windows = (await page(snap, {...view, search: 'Windows'})).rows.find((row) => row.path.toLowerCase() === 'c:\\windows');
-    assert(windows);
-    const detail = await invoke('get_directory_detail', {snapshotId: snap.id, nodeId: windows.id});
-    assert(detail.directory.attribution.evidence.some((e) => e.kind === 'known_folder' && e.source === 'FOLDERID_Windows'));
-    assert.equal(detail.directory.attribution.strategy, 'protected');
-    const appList = await invoke('list_software', {offset: 0, search: ''});
-    assert(appList.total > 0);
-    test.results.softwareCount = appList.total;
-    test.results.softwareLimitations = appList.limitations;
-    const children = await page(snap, {...view, parent: windows.id});
-    assert(children.rows.length > 0 && children.rows.every((row) => row.path.toLowerCase().startsWith('c:\\windows\\')));
-    test.results.windowsChildrenOnFirstPage = children.rows.length;
+
+  const rootFiles = await invoke('query_directory_files', {snapshotId: snap.id, nodeId: null,
+    sort: 'NAME_ASC', offset: 0, limit: 100});
+  const direct = await invoke('query_directory_files', {snapshotId: snap.id, nodeId: branch.id,
+    sort: 'NAME_ASC', offset: 0, limit: 100});
+  assert(rootFiles.totalCount > 0 && direct.totalCount > 0);
+  const branchFile = mode === 'fixture' ? direct.rows.find((file) => file.name === 'b.bin') :
+    direct.rows.reduce((largest, file) => BigInt(file.bytes ?? 0) > BigInt(largest.bytes ?? 0) ?
+      file : largest);
+  assert(branchFile);
+  test.results.rootFiles = rootFiles.totalCount;
+  test.results.branchFiles = direct.totalCount;
+  const rootEntry = mode === 'real' ? rootFiles.rows.find((file) => file.name === 'hiberfil.sys') ??
+    rootFiles.rows.find((file) => file.attribution.systemScope === 'system_core') ?? rootFiles.rows[0] :
+    rootFiles.rows.find((file) => file.name === 'b.bin');
+  assert(rootEntry);
+  await interactPath(rootEntry.path);
+  await until(async () => (await text('.selected-heading h3')) === rootEntry.name, '根目录文件详情未显示');
+  assert.equal(await js(() => document.querySelector('[data-kind=file][aria-selected=true]')?.dataset.depth), '0');
+  assert(await text('.detail-tags'));
+  assert((await text('.explanations')).includes('删除影响与重建成本'));
+  assert.equal(await js(() => Boolean(document.querySelector('.annotation'))), false);
+  if (mode === 'real') await screenshot('real-file-detail.png');
+
+  for (const unit of ['GB', 'MB', 'KB', 'B', '自动']) {
+    assert(await chooseUnit(unit));
+    if (unit !== '自动') await until(async () => (await text('[data-drive=C] .drive-usage')).includes(` ${unit}`), '卷容量单位未同步');
+    if (mode === 'fixture') {
+      const expected = {GB: '<0.01 GB', MB: '<0.01 MB', KB: '4.00 KB', B: '4,096 B', 自动: '4.00 KB'};
+      await until(async () => (await text('.size-lead strong')) === expected[unit], '文件详情单位未切换');
+    }
   }
-  const find = mode === 'fixture' ? '合成测试目录 099999' : firstPage.rows[0].name;
-  const filter = performance.now();
-  assert(await fill('input[aria-label="搜索目录"]', find));
-  await until(() => js((find) => {const rows = [...document.querySelectorAll('.row-name')]; return document.querySelector('.results-heading p')?.textContent.includes('已索引目录') && rows.length && rows.every((row) => row.title.includes(find));}, find), '搜索目录未显示');
-  test.results.filterUiMs = Math.round(performance.now() - filter);
-  test.results.renderedRowCount = await js(() => document.querySelectorAll('.directory-table [data-virtual-row]').length);
+  await interactPath(branch.path);
+  await until(async () => (await text('.selected-heading h3')) === branch.name, '目录详情未显示');
+  await send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39});
+  await until(() => js(() => Boolean(document.querySelector('[data-kind=directory][aria-expanded=true]'))), '键盘未展开分支');
+  const childPath = childDirs.rows[0].path;
+  await seek(nameSelector, childPath, 'title');
+  assert.equal(await js((path) => [...document.querySelectorAll('.row-name')]
+    .find((el) => el.title === path)?.closest('.grid-line').dataset.depth, childPath), '1');
   if (mode === 'fixture') {
-    await fill('input[aria-label="搜索目录"]', '');
-    await until(() => js(() => document.querySelectorAll('.directory-table [data-virtual-row]').length > 2), '虚拟列表未恢复');
-    const render = await js(() => ({rendered: document.querySelectorAll('.directory-table [data-virtual-row]').length, footer: document.querySelector('.pagination').textContent}));
-    assert(render.rendered < 80 && render.footer.includes('200'));
-    test.results.virtualized = render;
-    await screenshot('fixture.png');
+    await seek('.grid-marker button', '加载更多子目录');
+    assert(await click('.grid-marker button', '加载更多子目录'));
+    await seek(nameSelector, `${branch.path}\\子目录 128`, 'title');
   }
-  assert(await click('.row-name'));
-  await until(() => text('.selected-heading h3'), '目录说明未显示');
-  const selectedPath = await js(() => document.querySelector('.selected-heading .path').title);
+  await interactPath(branchFile.path);
+  assert.equal(await js(() => document.querySelector('[data-kind=file][aria-selected=true]')?.dataset.depth), '1');
+  assert(await click('[aria-label="显示文件"]'));
+  await until(() => js(() => !document.querySelector('[data-kind=file]')), '关闭文件后仍有文件行');
+  assert(await click('[aria-label="显示文件"]'));
+  await seek(nameSelector, branchFile.path, 'title');
+  if (snapshotSupportsRollup(snap, provider)) {
+    assert(await click('button.rollup'));
+    await until(async () => (await text('.job-strip')).includes('补算') ||
+      (await latest()).sizeSource === 'everything_file_rollup', '补算进度未显示');
+    let rollup = await waitJob(++number);
+    if (mode === 'real' && rollup.error?.code === 'collection_changed') {
+      assert(await until(() => click('button.rollup'), '补算重试按钮不可用'));
+      rollup = await waitJob(++number);
+    }
+    assert.equal(rollup.state, 'complete', JSON.stringify(rollup));
+    snap = await latest();
+    assert.equal(snap.sizeSource, 'everything_file_rollup');
+    await until(async () => (await text('footer')).includes('Everything 文件汇总'), '大小来源未刷新');
+    test.results.rollup = {ms: rollup.finished - rollup.started, files: rollup.downloaded};
+  }
+  await interactPath(branchFile.path);
+  const inParent = await text('[aria-selected=true] .grid-size span');
+  assert(await click('[aria-label="百分比口径"] .ant-segmented-item-label', '占磁盘已用 %'));
+  await until(async () => {
+    const value = await text('[aria-selected=true] .grid-size span');
+    return value.endsWith('%') && (mode === 'real' || value !== inParent);
+  }, '百分比口径未更新');
+  assert(await click('[aria-label="百分比口径"] .ant-segmented-item-label', '占父目录 %'));
+  if (mode === 'real') await screenshot('real-expanded-tree.png');
+  if (mode === 'fixture') {
+    const rendered = await js(() => document.querySelectorAll('[data-virtual-row]').length);
+    assert(rendered > 0 && rendered < 40);
+    test.results.virtualized = {snapshotDirectories: snap.count, mountedRows: rendered};
+    assert(await click('[aria-label="全部收起"]'));
+    await interactPath(`${scope}合成测试目录 000002`, true);
+    await seek('.grid-marker button', '加载更多文件（已载 100 / 共 105）');
+    assert(await click('.grid-marker button', '加载更多文件'));
+    await seek(nameSelector, '历史记录 104.log');
+    assert(await click('[aria-label="全部收起"]'));
+    await interactPath(branch.path, true);
+    await interactPath(branch.path);
+    await screenshot('fixture-tree-light.png');
+  }
+  assert(await click('[aria-label="详情面板"]'));
+  assert.equal(await js(() => Boolean(document.querySelector('#details'))), false);
+  assert(await click('[aria-label="详情面板"]'));
+  assert(await setTheme());
+  await until(async () => await theme() === 'dark', '深色模式未启用');
+  if (mode === 'fixture') await screenshot('fixture-tree-dark.png');
+  if (mode === 'real') {
+    assert(await click('[aria-label="视图"] button', '垃圾与缓存'));
+    await until(async () => (await text('.summary-size')).includes('顶层候选估算'), '分类汇总未显示');
+    const junk = await page(snap, {...view, mode: 'junk', sort: 'largest'});
+    assert(snap.sizeIndexed && junk.rows.length > 0 && junk.rows[0].bytes !== null);
+    await until(() => js((path) => document.querySelector('[role="grid"] .row-name')?.title === path,
+      junk.rows[0].path), '垃圾视图默认排序未将最大目录放在首位');
+    test.results.junkDefaultSort = 'largest';
+    const classes = await invoke('get_classification_summary', {snapshotId: snap.id});
+    assert(classes.topCandidateCount > 0);
+    test.results.cleanupEstimate = {bytes: classes.topCandidateBytes, candidates: classes.topCandidateCount};
+    test.results.classification = {
+      systemScope: Object.fromEntries(classes.systemScope),
+      junkClass: Object.fromEntries(classes.junkClass),
+      deletability: Object.fromEntries(classes.deletability),
+    };
+    await screenshot('real-junk-dark.png');
+    assert(await click('[aria-label="视图"] button', '按软件'));
+    await until(() => js(() => Boolean(document.querySelector('.catalog-list button'))), '软件清单未显示');
+    assert(await click('.catalog-list button'));
+    await until(() => text('[role="grid"]'), '关联软件结果未显示');
+    assert(await click('[aria-label="视图"] button', '待解释'));
+    await until(() => js(() => Boolean(document.querySelector('[role="grid"]'))), '待解释视图未切换');
+    assert(await click('[aria-label="视图"] button', '目录树'));
+    assert(await click('[data-filter=system]'));
+    await until(() => js(() => document.querySelectorAll('[role="grid"] .row-name').length > 0), '系统筛选无结果');
+    const system = await page(snap, {...view, mode: 'all', systemOnly: true});
+    assert(system.rows.every((row) => ['system_core', 'system_component'].includes(row.attribution.systemScope)));
+    assert(await click('.clear-filter'));
+    await waitTree();
+    const usersPath = `${scope}Users`;
+    await interactPath(usersPath);
+    await until(async () => {
+      const tags = await text('.detail-tags');
+      return (await text('.selected-heading h3')) === 'Users' &&
+        ['系统组件', '用户内容', '不可删除'].every((tag) => tags.includes(tag));
+    }, 'Users 详情分类未更新');
+    test.results.users = 'system_component/user_content/do_not_delete';
+  }
+
+  const find = mode === 'fixture' ? '合成测试目录 099999' : 'Windows';
+  const filterAt = performance.now();
+  assert(await fill('input[aria-label="搜索目录"]', find));
+  await until(() => js((term) => {
+    const names = [...document.querySelectorAll('[role="grid"] .row-name')];
+    return names.length > 0 && names.every((el) => el.title.includes(term));
+  }, find), '搜索未切换到扁平结果');
+  test.results.filterUiMs = Math.round(performance.now() - filterAt);
+  assert(await click('.clear-filter'));
+  await waitTree();
+  assert(await click('[aria-label="全部收起"]') || await waitTree());
+  await interactPath(branch.path);
+  await until(() => js(() => Boolean(document.querySelector('#note-text'))), '目录标注未显示');
+  let preview;
+  if (mode === 'real') {
+    assert((await text('.detail-tags')).includes('系统核心'));
+    assert(await click('.evidence summary'));
+    assert((await text('.evidence')).includes('规则版本'));
+    assert(await setTheme());
+    await until(async () => await theme() === 'light', '浅色模式未恢复');
+    await screenshot('real-directory-detail.png');
+    preview = await invoke('build_cleanup_plan', {
+      snapshotId: snap.id, nodeIds: [branch.id], policyVersion: 'auto',
+    });
+    assert.deepEqual(preview.items, []);
+    assert.equal(preview.skips.protected, 1);
+    const confirmation = {planId: preview.id, expectedRevision: snap.revision};
+    await assert.rejects(invoke('confirm_cleanup_plan', confirmation), /plan_empty/);
+    await assert.rejects(invoke('execute_cleanup_plan', {
+      planId: preview.id, receiptId: 'acceptance-invalid-receipt',
+    }), /plan_receipt/);
+    for (const command of ['delete', 'delete_path', 'run_shell']) {
+      await assert.rejects(invoke(command), /not found|not allowed|denied|unknown/i);
+    }
+  }
   assert(await fill('#note-text', 'Windows 验收备注'));
-  assert(await click('.annotation button', '保存标注'));
+  assert(await click('.annotation button[type=submit]'));
   await until(async () => (await text('body')).includes('已保存本机标注'), '标注未保存');
-  const fresh = (await invoke('list_snapshots', {scope})).find((item) => item.current);
+  const fresh = await latest();
   assert(fresh.revision > snap.revision);
   await assert.rejects(page(snap, view), /snapshot_stale/);
-  const target = (await page(fresh, {...view, mode: 'all', search: selectedPath})).rows.find((r) => r.path === selectedPath);
-  assert(target, '找不到已标注目录');
   if (mode === 'real') {
-    await screenshot('directory.png');
-    await report(fresh.id, fresh.revision, target.id, 'json');
-    await report(fresh.id, fresh.revision, target.id, 'csv');
+    await assert.rejects(invoke('confirm_cleanup_plan', {
+      planId: preview.id, expectedRevision: snap.revision,
+    }), /plan_snapshot_stale/);
+    await assert.rejects(invoke('execute_cleanup_plan', {
+      planId: preview.id, receiptId: 'acceptance-invalid-receipt',
+    }), /plan_snapshot_stale/);
+    test.results.cleanupBoundary = 'protected_empty,invalid_receipt,stale_snapshot,no_raw_commands';
+    await report(fresh, branch.id, 'json');
+    await report(fresh, branch.id, 'csv');
+    test.results.reports = ['JSON', 'CSV'];
+    assert(await setTheme());
   }
-  const nextJob = await invoke('start_inventory', {scope});
-  const cancel = performance.now();
-  await invoke('cancel_job', {jobId: nextJob});
-  const stopped = await until(async () => {const item = await status(nextJob); return item.finished && item;}, '取消未完成');
+
+  assert(await until(() => click('[data-action="inventory"]'), '复采按钮未就绪'));
+  assert(await until(() => click('.job-strip button', '取消任务'), '取消按钮未就绪'));
+  const stopped = await waitJob(++number);
   assert.equal(stopped.state, 'cancelled', JSON.stringify(stopped));
-  test.results.cancel = {ms: Math.round(performance.now() - cancel), code: stopped.error?.code};
-  assert.equal((await invoke('list_snapshots', {scope})).find((item) => item.current).id, fresh.id);
-  test.results.appData = await invoke('get_app_data_status');
-  let restartId = fresh.id;
-  let restartNode = target.id;
-  if (mode === 'real') {
-    const refreshId = await invoke('start_inventory', {scope});
-    const refresh = await until(async () => {
-      const item = await status(refreshId);
-      return item.finished && item;
-    }, '第二次完整采集未结束', 240_000);
-    assert.equal(refresh.state, 'complete', JSON.stringify(refresh));
-    const generations = await invoke('list_snapshots', {scope});
-    const latest = generations.find((item) => item.current);
-    assert.notEqual(latest.id, fresh.id);
-    assert(generations.some((item) => item.id === fresh.id && item.state === 'complete'));
-    const refreshed = (await page(latest, {...view, mode: 'all', search: selectedPath})).rows.find((row) => row.path === selectedPath);
-    assert(refreshed);
-    restartId = latest.id;
-    restartNode = refreshed.id;
-    test.results.refresh = {count: latest.count, elapsedMs: latest.finished - latest.started, bytes: (await invoke('get_app_data_status')).cacheBytes};
-  }
+  test.results.cancel = stopped.error?.code;
+  assert.equal((await latest()).id, fresh.id);
   await stop();
   test.results.restartInteractiveMs = await start();
-  const restarted = (await invoke('list_snapshots', {scope})).find((item) => item.current);
-  assert.equal(restarted.id, restartId);
-  const reopened = await invoke('get_directory_detail', {snapshotId: restartId, nodeId: restartNode});
+  await until(async () => await theme() === 'dark', '重启后深色偏好未保留');
+  assert.equal((await latest()).id, fresh.id);
+  const reopened = await invoke('get_directory_detail', {snapshotId: fresh.id, nodeId: branch.id});
   assert.equal(reopened.annotation.annotation.note, 'Windows 验收备注');
   assert.deepEqual(errors, []);
+  test.results.restart = {theme: 'dark', annotationPreserved: true};
   test.status = mode === 'real' ? 'PASS_WINDOWS' : 'PASS_LOGIC_ONLY';
 } catch (error) {
-  test.status = 'FAIL';
+  test.status = error.code === 'BLOCKED_ENV' ? 'BLOCKED_ENV' : 'FAIL';
   test.error = error.stack;
   process.exitCode = 1;
   if (socket?.readyState === WebSocket.OPEN) await screenshot('failure.png').catch(() => {});
 } finally {
-  writeFileSync(RESULT, JSON.stringify(test, null, 2) + '\n');
-  console.log(JSON.stringify(test));
   await stop();
   sampler?.kill();
+  writeFileSync(RESULT, JSON.stringify(test, null, 2) + '\n');
+  console.log(JSON.stringify(test));
+}
+
+function snapshotSupportsRollup(snapshot, provider) {
+  return snapshot.sizeSource === 'none' && provider.fileSize === true;
 }

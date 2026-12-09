@@ -1,5 +1,5 @@
 param(
-    [string]$Installer = 'artifacts/folder-inspector-0.1.0-windows-x64-setup.exe',
+    [string]$Installer = 'artifacts/folder-inspector-0.2.0-windows-x64-setup.exe',
     [string]$Output = ('.work/installed-' + [guid]::NewGuid().ToString('N'))
 )
 $ErrorActionPreference = 'Stop'

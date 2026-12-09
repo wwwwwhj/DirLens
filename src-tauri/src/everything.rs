@@ -1,7 +1,10 @@
-use crate::model::{Error, NativeRow, ProviderStatus, Result};
+use crate::model::{
+    Attribution, Error, FileEntry, FilePage, FileSort, NativeRow, ProviderStatus, Result,
+};
 use libloading::os::windows::Library;
 use std::{
     cell::Cell,
+    ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
@@ -23,11 +26,15 @@ use windows::{
 const FULL_PATH: u32 = 4;
 const SIZE: u32 = 16;
 const ATTRIBUTES: u32 = 256;
+const NAME_ASC: u32 = 1;
 const PATH_ASC: u32 = 3;
+const SIZE_DESC: u32 = 6;
+const FIELD_FILE_SIZE: u32 = 1;
 const FIELD_FOLDER_SIZE: u32 = 2;
 const FIELD_ATTRIBUTES: u32 = 6;
 const WAIT: Duration = Duration::from_secs(12);
-pub const BATCH: u32 = 1024;
+pub const FIRST_BATCH: u32 = 2048;
+pub const BATCH: u32 = 16384;
 type Reply = unsafe extern "system" fn(u32, WPARAM, LPARAM, u32) -> i32;
 
 macro_rules! sdk {
@@ -58,6 +65,7 @@ sdk! {
     Everything_IsQueryReply: Reply,
     Everything_GetNumResults: unsafe extern "system" fn() -> u32,
     Everything_GetTotResults: unsafe extern "system" fn() -> u32,
+    Everything_IsFileResult: unsafe extern "system" fn(u32) -> i32,
     Everything_IsFolderResult: unsafe extern "system" fn(u32) -> i32,
     Everything_IsVolumeResult: unsafe extern "system" fn(u32) -> i32,
     Everything_GetResultFullPathNameW: unsafe extern "system" fn(u32, *mut u16, u32) -> u32,
@@ -190,13 +198,92 @@ pub struct Batch {
     pub received: u32,
     pub total: u32,
 }
+impl Batch {
+    pub fn file_page(
+        self,
+        parent: &Path,
+        offset: u32,
+        explain: impl Fn(&Path, Option<u32>) -> Attribution,
+    ) -> Result<FilePage> {
+        let mut total_bytes = Some(0_u128);
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in self.rows {
+            let name = row
+                .path
+                .file_name()
+                .filter(|_| row.path.parent() == Some(parent));
+            let Some(name) = name else {
+                return Err(Error::new("sdk_scope", "SDK 返回了目标目录以外的文件"));
+            };
+            total_bytes = total_bytes
+                .zip(row.bytes)
+                .map(|(sum, bytes)| sum + bytes as u128);
+            rows.push(FileEntry {
+                name: name.to_string_lossy().into_owned(),
+                path: row.path.to_string_lossy().into_owned(),
+                bytes: row.bytes.map(|bytes| bytes.to_string()),
+                size_state: if row.bytes.is_some() {
+                    "indexed"
+                } else {
+                    "not_indexed"
+                },
+                attributes: row.attributes,
+                attribution: explain(&row.path, row.attributes),
+            });
+        }
+        let next = offset.saturating_add(self.received);
+        Ok(FilePage {
+            parent_path: parent.to_string_lossy().into_owned(),
+            total_count: self.total,
+            page_bytes: total_bytes.map(|bytes| bytes.to_string()),
+            rows,
+            next_offset: (self.received != 0 && next < self.total).then_some(next),
+        })
+    }
+}
+
+struct Query {
+    search: Vec<u16>,
+    offset: u32,
+    max: u32,
+    flags: u32,
+    sort: u32,
+    files: bool,
+}
+
+fn path_search(prefix: &str, path: &Path) -> Vec<u16> {
+    prefix
+        .encode_utf16()
+        .chain([34])
+        .chain(path.as_os_str().encode_wide())
+        .chain([34, 0])
+        .collect()
+}
+
+fn direct_file_search(path: &Path) -> Vec<u16> {
+    if !path.as_os_str().encode_wide().any(|unit| unit == 34) {
+        return path_search("file: case:parent:", path);
+    }
+    // Everything 1.4 treats ampersands literally and has no quote escape inside parent:"…".
+    let mut search: Vec<_> = "file: case:path:regex:\"^".encode_utf16().collect();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 34 {
+            search.extend(r"\x22".encode_utf16());
+        } else {
+            if unit < 128 && br"\.^$|?*+()[]{}".contains(&(unit as u8)) {
+                search.push(92);
+            }
+            search.push(unit);
+        }
+    }
+    search.extend(r"\\[^\\]+$".encode_utf16().chain([34, 0]));
+    search
+}
+
 enum Request {
     Status(SyncSender<ProviderStatus>),
     Query {
-        search: Vec<u16>,
-        offset: u32,
-        max: u32,
-        folder_size: bool,
+        query: Query,
         cancel: Arc<AtomicBool>,
         reply: SyncSender<Result<Batch>>,
     },
@@ -231,31 +318,65 @@ impl Everything {
         root: &Path,
         offset: u32,
         folder_size: bool,
+        attributes: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Batch> {
-        use std::ffi::OsStr;
-        let search = OsStr::new("folder: path:\"")
-            .encode_wide()
-            .chain(root.as_os_str().encode_wide())
-            .chain([34, 0])
-            .collect();
-        self.request(search, offset, BATCH, folder_size, cancel)
+        self.request(
+            Query {
+                search: path_search("folder: path:", root),
+                offset,
+                max: if offset == 0 { FIRST_BATCH } else { BATCH },
+                // Unindexed attributes make Everything fetch metadata per result.
+                flags: FULL_PATH
+                    | if attributes { ATTRIBUTES } else { 0 }
+                    | if folder_size { SIZE } else { 0 },
+                sort: PATH_ASC,
+                files: false,
+            },
+            cancel,
+        )
     }
-    fn request(
+    pub fn query_direct_files(
         &self,
-        search: Vec<u16>,
+        dir: &Path,
+        sort: FileSort,
         offset: u32,
-        max: u32,
-        folder_size: bool,
+        limit: u32,
         cancel: Arc<AtomicBool>,
     ) -> Result<Batch> {
+        self.request(
+            Query {
+                search: direct_file_search(dir),
+                offset,
+                max: limit,
+                flags: FULL_PATH | SIZE | ATTRIBUTES,
+                sort: match sort {
+                    FileSort::SizeDesc => SIZE_DESC,
+                    FileSort::NameAsc => NAME_ASC,
+                },
+                files: true,
+            },
+            cancel,
+        )
+    }
+    pub fn query_rollup(&self, scope: &str, offset: u32, cancel: Arc<AtomicBool>) -> Result<Batch> {
+        self.request(
+            Query {
+                search: path_search("file: path:", Path::new(scope)),
+                offset,
+                max: BATCH,
+                flags: FULL_PATH | SIZE,
+                sort: PATH_ASC,
+                files: true,
+            },
+            cancel,
+        )
+    }
+    fn request(&self, query: Query, cancel: Arc<AtomicBool>) -> Result<Batch> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.0
             .try_send(Request::Query {
-                search,
-                offset,
-                max,
-                folder_size,
+                query,
                 cancel: cancel.clone(),
                 reply: tx,
             })
@@ -314,15 +435,12 @@ fn run(rx: Receiver<Request>, path: PathBuf) {
                 let _ = reply.send(status);
             }
             Ok(Request::Query {
-                search,
-                offset,
-                max,
-                folder_size,
+                query,
                 cancel,
                 reply,
             }) => {
                 let result = match &mut worker {
-                    Ok(w) => w.query(&search, offset, max, folder_size, &cancel, &rx),
+                    Ok(w) => w.query(&query, &cancel, &rx),
                     Err(e) => Err(e.clone()),
                 };
                 let _ = reply.send(result);
@@ -381,6 +499,7 @@ impl Worker {
             return status;
         }
         unsafe {
+            (self.sdk.Everything_Reset)();
             let major = (self.sdk.Everything_GetMajorVersion)();
             if major == 0 {
                 status.error = Some(Error::new(
@@ -416,20 +535,15 @@ impl Worker {
             if ready {
                 let size = (self.sdk.Everything_IsFileInfoIndexed)(FIELD_FOLDER_SIZE) != 0;
                 status.folder_size = (self.sdk_error() == 0).then_some(size);
+                let size = (self.sdk.Everything_IsFileInfoIndexed)(FIELD_FILE_SIZE) != 0;
+                status.file_size = (self.sdk_error() == 0).then_some(size);
                 let attrs = (self.sdk.Everything_IsFileInfoIndexed)(FIELD_ATTRIBUTES) != 0;
                 status.attributes = (self.sdk_error() == 0).then_some(attrs);
             }
         }
         status
     }
-    fn send(
-        &mut self,
-        search: &[u16],
-        offset: u32,
-        max: u32,
-        flags: u32,
-        cancelling: bool,
-    ) -> Result<()> {
+    fn send(&mut self, query: &Query, cancelling: bool) -> Result<()> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -443,17 +557,17 @@ impl Worker {
         REPLY_STATE.set(0);
         unsafe {
             (self.sdk.Everything_Reset)();
-            (self.sdk.Everything_SetSearchW)(search.as_ptr());
-            (self.sdk.Everything_SetMax)(max);
-            (self.sdk.Everything_SetOffset)(offset);
-            (self.sdk.Everything_SetSort)(PATH_ASC);
-            (self.sdk.Everything_SetRequestFlags)(flags);
+            (self.sdk.Everything_SetSearchW)(query.search.as_ptr());
+            (self.sdk.Everything_SetMax)(query.max);
+            (self.sdk.Everything_SetOffset)(query.offset);
+            (self.sdk.Everything_SetSort)(query.sort);
+            (self.sdk.Everything_SetRequestFlags)(query.flags);
             (self.sdk.Everything_SetReplyWindow)(self.hwnd);
             (self.sdk.Everything_SetReplyID)(id);
             PENDING.set(Some(Pending {
                 id,
                 hwnd: self.hwnd,
-                max,
+                max: query.max,
                 reply: self.sdk.Everything_IsQueryReply,
             }));
             if (self.sdk.Everything_QueryW)(0) == 0 {
@@ -491,10 +605,7 @@ impl Worker {
     }
     fn query(
         &mut self,
-        search: &[u16],
-        offset: u32,
-        max: u32,
-        folder_size: bool,
+        query: &Query,
         cancel: &AtomicBool,
         rx: &Receiver<Request>,
     ) -> Result<Batch> {
@@ -504,19 +615,14 @@ impl Worker {
         if matches!(self.state, State::Faulted) {
             return Err(Error::new("sdk_unconfirmed", "SDK 已隔离，需重启应用"));
         }
-        let flags = FULL_PATH | ATTRIBUTES | if folder_size { SIZE } else { 0 };
-        let sent = self.send(search, offset, max, flags, false);
+        let sent = self.send(query, false);
         let result = match sent {
             Err(e) => Err(e),
             Ok(()) => match self.wait(Some(cancel), rx) {
-                WaitResult::Reply => self.copy(max),
+                WaitResult::Reply => self.copy(query, cancel),
                 WaitResult::Invalid => Err(Error::new("sdk_reply", "SDK2 回复格式或字段无效")),
                 reason => {
-                    let empty = "folder:regex:^$"
-                        .encode_utf16()
-                        .chain([0])
-                        .collect::<Vec<_>>();
-                    let outcome = self.send(&empty, 0, 0, FULL_PATH | ATTRIBUTES, true);
+                    let outcome = self.send(&replacement_query(), true);
                     let confirmed = outcome.is_ok()
                         && matches!(self.wait(None, rx), WaitResult::Reply)
                         && self.sdk_error() == 0;
@@ -550,7 +656,7 @@ impl Worker {
         }
         result
     }
-    fn copy(&self, max: u32) -> Result<Batch> {
+    fn copy(&self, query: &Query, cancel: &AtomicBool) -> Result<Batch> {
         unsafe {
             if self.sdk_error() != 0 {
                 return Err(Error::new(
@@ -561,22 +667,30 @@ impl Worker {
             let received = (self.sdk.Everything_GetNumResults)();
             let total = (self.sdk.Everything_GetTotResults)();
             let flags = (self.sdk.Everything_GetResultListRequestFlags)();
-            if received > max || (received > 0 && flags & FULL_PATH == 0) {
-                return Err(Error::new("sdk_reply", "缺少完整路径字段"));
+            if received > query.max || (received > 0 && flags != query.flags) {
+                return Err(Error::new("sdk_reply", "SDK2 回复数量或字段无效"));
             }
             let mut rows = Vec::with_capacity(received as usize);
+            let mut buf = Vec::new();
             for index in 0..received {
-                if (self.sdk.Everything_IsFolderResult)(index) == 0
-                    && (self.sdk.Everything_IsVolumeResult)(index) == 0
-                {
-                    continue;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::new("cancelled_after_reply", "已停止读取 SDK 回复"));
+                }
+                let expected = if query.files {
+                    (self.sdk.Everything_IsFileResult)(index) != 0
+                } else {
+                    (self.sdk.Everything_IsFolderResult)(index) != 0
+                        || (self.sdk.Everything_IsVolumeResult)(index) != 0
+                };
+                if !expected {
+                    return Err(Error::new("sdk_reply", "SDK2 回复包含错误的条目类型"));
                 }
                 let len =
                     (self.sdk.Everything_GetResultFullPathNameW)(index, std::ptr::null_mut(), 0);
                 if !(1..=32767).contains(&len) {
                     return Err(Error::new("sdk_reply", "SDK 返回无效宽字符路径长度"));
                 }
-                let mut buf = vec![0; len as usize + 1];
+                buf.resize(len as usize + 1, 0);
                 let copied =
                     (self.sdk.Everything_GetResultFullPathNameW)(index, buf.as_mut_ptr(), len + 1);
                 if copied != len || buf[len as usize] != 0 {
@@ -593,7 +707,7 @@ impl Worker {
                     u32::MAX
                 };
                 rows.push(NativeRow {
-                    path: PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])),
+                    path: PathBuf::from(OsString::from_wide(&buf[..len as usize])),
                     bytes,
                     attributes: (attrs != u32::MAX).then_some(attrs),
                 });
@@ -606,6 +720,16 @@ impl Worker {
         }
     }
 }
+fn replacement_query() -> Query {
+    Query {
+        search: "folder:regex:^$".encode_utf16().chain([0]).collect(),
+        offset: 0,
+        max: 0,
+        flags: FULL_PATH | ATTRIBUTES,
+        sort: PATH_ASC,
+        files: false,
+    }
+}
 enum WaitResult {
     Reply,
     Cancelled,
@@ -616,7 +740,7 @@ enum WaitResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::in_scope;
+    use crate::model::{TestDir, in_scope};
 
     #[test]
     fn rejects_truncated_or_inconsistent_sdk_buffers() {
@@ -625,6 +749,156 @@ mod tests {
         empty[4] = 1;
         assert!(!valid_reply(&empty, 0));
         assert!(!valid_reply(&empty, 1));
+    }
+
+    #[test]
+    fn parent_search_preserves_native_units_and_escapes_quotes() {
+        let query = |path| String::from_utf16(&direct_file_search(Path::new(path))).unwrap();
+        assert_eq!(query("C:\\"), "file: case:parent:\"C:\\\"\0");
+        assert_eq!(
+            query("C:\\中文 空格 & 目录"),
+            "file: case:parent:\"C:\\中文 空格 & 目录\"\0"
+        );
+        assert_eq!(
+            query("C:\\中文 (a)\"b"),
+            concat!(
+                r#"file: case:path:regex:"^C:\\中文 \(a\)\x22b\\[^\\]+$""#,
+                "\0"
+            )
+        );
+        let path = PathBuf::from(OsString::from_wide(&[69, 58, 92, 0xd800]));
+        assert!(direct_file_search(&path).ends_with(&[69, 58, 92, 0xd800, 34, 0]));
+    }
+
+    #[test]
+    #[ignore = "requires indexed C: and workspace paths in the real default Everything instance"]
+    fn real_sdk_direct_file_queries() {
+        let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
+        let sdk = Everything::spawn(dll);
+        let status = sdk.status();
+        assert_eq!(status.state, "ready");
+        let query = |dir: &Path, sort, offset, limit| {
+            sdk.query_direct_files(dir, sort, offset, limit, Arc::new(AtomicBool::new(false)))
+                .unwrap()
+                .file_page(dir, offset, |_, _| Attribution::default())
+                .unwrap()
+        };
+        let start = Instant::now();
+        let root = query(Path::new("C:\\"), FileSort::SizeDesc, 0, 200);
+        eprintln!(
+            "parent=C:\\ elapsed_ms={} count={} provider={status:?}",
+            start.elapsed().as_millis(),
+            root.total_count
+        );
+        assert!(root.total_count > 0);
+        assert!(root.rows.windows(2).all(|pair| {
+            let size = |row: &FileEntry| {
+                row.bytes
+                    .as_deref()
+                    .map(|bytes| bytes.parse::<u64>().unwrap())
+            };
+            size(&pair[0]) >= size(&pair[1])
+        }));
+        for dir in ["C:\\Windows", "C:\\Program Files"] {
+            let page = query(Path::new(dir), FileSort::NameAsc, 0, 200);
+            eprintln!("parent={dir} count={}", page.total_count);
+            assert!(page.total_count > 0);
+        }
+        let quote = query(
+            Path::new("C:\\Windows\" | parent:C:\\"),
+            FileSort::NameAsc,
+            0,
+            200,
+        );
+        assert_eq!(quote.total_count, 0);
+
+        let temporary = TestDir::new("sdk-files");
+        let dir = temporary.0.join("中文 空格 & 目录");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), [0; 3]).unwrap();
+        std::fs::write(dir.join("b.dat"), [0; 17]).unwrap();
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested").join("ignored.txt"), [0; 40]).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let first = loop {
+            let page = query(&dir, FileSort::SizeDesc, 0, 1);
+            if page.total_count >= 2 || Instant::now() >= deadline {
+                break page;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        eprintln!(
+            "parent=中文 空格 & 目录 count={} first_page_bytes={:?}",
+            first.total_count, first.page_bytes
+        );
+        assert_eq!(first.total_count, 2);
+        assert_eq!(first.rows[0].name, "b.dat");
+        assert_eq!(first.page_bytes.as_deref(), Some("17"));
+        assert_eq!(first.next_offset, Some(1));
+        let second = query(&dir, FileSort::SizeDesc, first.next_offset.unwrap(), 1);
+        assert_eq!(second.rows[0].name, "a.txt");
+        assert_eq!(second.page_bytes.as_deref(), Some("3"));
+        assert_eq!(second.next_offset, None);
+        let named = query(&dir, FileSort::NameAsc, 0, 2);
+        assert_eq!(named.rows[0].name, "a.txt");
+        assert_eq!(named.page_bytes.as_deref(), Some("20"));
+    }
+
+    #[test]
+    #[ignore = "requires a controlled real Everything process on a Windows test desktop"]
+    fn real_sdk_reports_controlled_state() {
+        let expected =
+            std::env::var("FOLDER_INSPECTOR_EXPECT_SDK_STATE").expect("set the expected SDK state");
+        let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
+        let sdk = Everything::spawn(dll);
+        let start = Instant::now();
+        let status = loop {
+            let status = sdk.status();
+            if status.state == expected || start.elapsed() >= WAIT {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        eprintln!(
+            "time_ms={} provider={status:?}",
+            start.elapsed().as_millis()
+        );
+        assert_eq!(status.state, expected);
+        assert!(status.sdk_loaded);
+        match expected.as_str() {
+            "loading" => {
+                assert!(status.version.is_some());
+                assert_eq!(status.db_loaded, Some(false));
+                assert!(status.error.is_none());
+            }
+            "ready" => {
+                let root = PathBuf::from(
+                    std::env::var_os("FOLDER_INSPECTOR_SDK_SIZED_ROOT").expect("size fixture root"),
+                );
+                assert_eq!(status.db_loaded, Some(true));
+                assert_eq!(status.folder_size, Some(true));
+                let batch = sdk
+                    .query(
+                        &root,
+                        0,
+                        true,
+                        status.attributes == Some(true),
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                    .unwrap();
+                let fixture = root.join("known-size");
+                assert!(batch.rows.iter().any(|row| {
+                    std::os::windows::ffi::OsStrExt::encode_wide(row.path.as_os_str()).eq(
+                        std::os::windows::ffi::OsStrExt::encode_wide(fixture.as_os_str()),
+                    ) && row.bytes == Some(4096)
+                }));
+            }
+            "unavailable" => {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                assert_eq!(status.error.unwrap().code, "ipc_unavailable");
+            }
+            _ => panic!("unsupported controlled state: {expected}"),
+        }
     }
 
     #[test]
@@ -643,6 +917,7 @@ mod tests {
                     Path::new("C:\\"),
                     0,
                     status.folder_size == Some(true),
+                    status.attributes == Some(true),
                     Arc::new(AtomicBool::new(false)),
                 )
                 .unwrap()
@@ -652,6 +927,7 @@ mod tests {
                     Path::new("E:\\"),
                     0,
                     status.folder_size == Some(true),
+                    status.attributes == Some(true),
                     Arc::new(AtomicBool::new(false)),
                 )
                 .unwrap()
@@ -663,6 +939,26 @@ mod tests {
             a.received, a.total, b.received, b.total
         );
         assert!(a.total > 0);
+        assert_eq!(a.received, FIRST_BATCH.min(a.total));
+        let clock = Instant::now();
+        let large = sdk
+            .query(
+                Path::new("C:\\"),
+                a.received,
+                status.folder_size == Some(true),
+                status.attributes == Some(true),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        eprintln!(
+            "C: next_batch={} elapsed_ms={}",
+            large.received,
+            clock.elapsed().as_millis()
+        );
+        assert_eq!(
+            large.received,
+            BATCH.min(large.total.saturating_sub(a.received))
+        );
         if status.folder_size == Some(false) {
             assert!(a.rows.iter().all(|row| row.bytes.is_none()));
         }
@@ -684,48 +980,36 @@ mod tests {
             state: State::Idle,
         };
         let (_, rx) = mpsc::sync_channel(1);
-        let search = "folder: path:\"C:\\\""
-            .encode_utf16()
-            .chain([0])
-            .collect::<Vec<_>>();
-        worker
-            .send(&search, 0, BATCH, FULL_PATH | ATTRIBUTES, false)
-            .unwrap();
+        let mut query = Query {
+            search: path_search("folder: path:", Path::new("C:\\")),
+            ..replacement_query()
+        };
+        query.max = BATCH;
+        worker.send(&query, false).unwrap();
         let previous = worker.sequence;
         assert!(matches!(
             worker.wait(Some(&AtomicBool::new(true)), &rx),
             WaitResult::Cancelled
         ));
-        let replacement = "folder:regex:^$"
-            .encode_utf16()
-            .chain([0])
-            .collect::<Vec<_>>();
-        worker
-            .send(&replacement, 0, 0, FULL_PATH | ATTRIBUTES, true)
-            .unwrap();
+        let mut replacement = replacement_query();
+        worker.send(&replacement, true).unwrap();
         assert_ne!(worker.sequence, previous);
         assert!(matches!(worker.wait(None, &rx), WaitResult::Reply));
-        assert_eq!(worker.copy(0).unwrap().received, 0);
-        let next = worker
-            .query(&search, 0, 1, false, &AtomicBool::new(false), &rx)
-            .unwrap();
+        let active = AtomicBool::new(false);
+        assert_eq!(worker.copy(&replacement, &active).unwrap().received, 0);
+        query.max = 1;
+        let next = worker.query(&query, &active, &rx).unwrap();
         assert_eq!(next.received, 1);
-        let empty = worker
-            .query(&replacement, 0, 1, false, &AtomicBool::new(false), &rx)
-            .unwrap();
+        replacement.max = 1;
+        let empty = worker.query(&replacement, &active, &rx).unwrap();
         assert_eq!(empty.total, 0);
         if let Some(root) = std::env::var_os("FOLDER_INSPECTOR_TEST_PATH") {
             let dir = root.encode_wide().collect::<Vec<_>>();
             assert!(dir.len() > 260);
             let root = PathBuf::from(root);
-            let search = "folder: path:\""
-                .encode_utf16()
-                .chain(dir)
-                .chain([34, 0])
-                .collect::<Vec<_>>();
-            let result = worker
-                .query(&search, 0, BATCH, false, &AtomicBool::new(false), &rx)
-                .unwrap();
+            query.search = path_search("folder: path:", &root);
+            query.max = BATCH;
+            let result = worker.query(&query, &active, &rx).unwrap();
             assert!(result.rows.iter().any(|row| row.path == root));
         }
     }

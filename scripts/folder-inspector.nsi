@@ -36,7 +36,7 @@ Section "目录说明器"
     SetShellVarContext current
     CreateShortcut "$SMPROGRAMS\目录说明器.lnk" "$INSTDIR\folder-inspector.exe"
     WriteRegStr HKCU "${APP_KEY}" "DisplayName" "目录说明器"
-    WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "0.1.0"
+    WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "${APP_VERSION}"
     WriteRegStr HKCU "${APP_KEY}" "DisplayIcon" "$INSTDIR\folder-inspector.exe"
     WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${APP_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'

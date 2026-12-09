@@ -2,7 +2,7 @@
 
 执行第 00–07 轮。实施依据为 `docs/implementation-plan.md`，原始 `docs/windows-folder-inspector-codex-plan.md` 保留且内容相同。
 
-**Windows x64 安装版和便携版的发布及主要使用流程均为 `PASS_WINDOWS`。独立的 SDK 极端状态用例为 `BLOCKED_ENV`。第 08 轮未启动。**
+**V0.1 Windows x64 安装、便携版和三项 SDK 补验均为 `PASS_WINDOWS`。第 08 轮已实现只读清理计划预览。**
 
 ## 实际环境
 
@@ -48,6 +48,84 @@
 
 安装器和应用均未签名。已验收 Windows 11 x64 的普通用户桌面；其他 Windows 版本、命名实例、Lite、自定义 IPC 条件和其他 SDK 极端状态不作通过结论。安装版本依赖系统已安装 WebView2。
 
-## 下一阶段入口
+## V0.1 收尾时的下一阶段入口
 
-使用独立测试账户或 VM 补验当前索引加载中、启用目录大小索引和客户端无响应等环境用例。完成剩余门禁后，以 `docs/implementation-plan.md` 第 08 轮作为 V0.2 入口，仅开始清理计划预览。
+第 09 轮的回收站执行、确认收据及逐项复核属于下一阶段。第 08 轮的候选清单仅供预览，后续执行阶段须由后端保存计划并复核文件身份及状态。
+
+## 2026-12-05 里程碑与补验
+
+- `master` 的本地里程碑为 `96127cf`。已核对安装包、便携包和实施方案的哈希。仓库原始方案副本及 IDE 配置保留在提交之外。
+- 使用普通用户桌面复跑 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline real_sdk_queries_scopes_and_replaces_pending_reply -- --ignored --nocapture`，`PASS_WINDOWS`。Everything SDK2 实际返回 1.4.1.969，C 和 E 分别可见 310,359 与 444,528 个目录，两者各返回 1,024 条首批结果。缺 SDK、目录大小未索引、空结果、Unicode 长路径和同窗口替代取消通过。
+- 创建临时 Windows 桌面后，两次启动独立的 Everything 1.4.1.1032 便携副本，均未出现可连接的默认 IPC 窗口。`Get-VM` 返回当前账号权限不足。索引加载中、启用目录大小索引、客户端无响应仍分别为 `BLOCKED_ENV`。已结束本次启动的测试副本，既有实例运行正常。
+- 新增 `scripts/verify-everything-edge.ps1` 和受控状态原生测试。默认测试四项、全目标 Clippy 和 PowerShell 语法检查通过。脚本在现有桌面实际检测到已有默认实例并拒绝启动第二个客户端，此保护为 `PASS_WINDOWS`。三个受控状态尚未在独立环境运行，第 08 轮仍未启动。
+
+## 2026-12-05 SDK 补验通过及第 08 轮
+
+用户退出平时使用的客户端后，在原普通用户桌面和同一 Windows 11 x64 主机启动仓库自己的 Everything 1.4.1.1032 便携副本。运行 `pwsh -NoProfile -File scripts/verify-everything-edge.ps1 -PortableExecutable .work/portable-index/Everything.exe -Output .work/sdk-edge-interactive`。`.work/sdk-edge-interactive/sdk-edge.json` 记录三项均为 `PASS_WINDOWS`。
+
+| 补验 | 实机结果 |
+| --- | --- |
+| 数据库加载中 | 约 129 ms 后观察到 `loading`，版本可读，`dbLoaded=false`。 |
+| 目录大小启用 | 约 6.72 s 后观察到 `ready` 和 `folderSize=true`，查询的自建目录返回 4,096 字节。 |
+| 客户端无响应 | 暂停测试副本的 IPC 线程，约 828 ms 后返回 `unavailable` 和 `ipc_unavailable`。随后恢复线程并退出该副本。 |
+
+第 08 轮首批采用一条规则 `npm-debug-logs-v1`，仅处理当前用户 Windows 默认 npm 日志目录的 `*-debug-0.log` 文件。保留最新一份以及创建或修改未满 30 天的文件。其他候选规则需要独立核实目录、重建或保留条件，本轮减少规则数量。计划记录快照代次、规则版本、NTFS 卷和文件身份、时间、属性及逻辑字节。计划五分钟过期，生成期间快照变化会取消返回。界面只提供预览，后端未注册确认、回收或删除命令。
+
+`cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 五项通过。第 08 轮的 `windows_preview_fixes_candidates_and_excludes_unsafe_paths` 在 Windows 自建临时目录与独立 SQLite 记录上通过，覆盖保护及非精确路径、真实 junction、硬链接、写占用、旧规则、重复输入、逻辑字节和预览后新增。Windows 文件系统部分为 `PASS_WINDOWS`，目录记录由测试创建。`cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings` 和 `npm run build` 通过。
+
+使用 `node node_modules/@tauri-apps/cli/tauri.js build --ci --no-bundle` 生成第 08 轮 Windows x64 EXE，将 EXE 和同级 `vendor` 目录打成独立便携包 `artifacts/folder-inspector-plan-preview-windows-x64.zip`，SHA-256 `b0428dba437f2a7700931fb820a29da7c0b93d79307915ce490da19ee5aaf53d`。解压后的发布版执行 `node scripts/windows-flow.mjs .work/round08-preview-package/folder-inspector.exe .work/windows-round08-preview-retry real`，结果 `PASS_WINDOWS`。首次回归期间真实索引变动，应用正确发布了部分状态，完整流程断言因未取得完整快照失败。一次重试完成双次采集、浏览、标注、两个本地报告、取消和重启，首轮真实 C 盘 310,498 项。通过实际 Tauri IPC 检查了保护目录被跳过、旧版本拒绝、执行命令不可调用。本机当前用户没有默认 npm 日志目录，符合条件的正向候选清单以真实 Windows 临时文件测试验证，未用真实用户日志走查正向界面。
+
+## 2026-12-10 阶段二 M1–M5 · V0.2.0
+
+验收在普通 Windows 11 x64 用户桌面运行，Node 24.19.0。真实流程启动从最终便携 ZIP 解压的 Release EXE，连接 Everything 1.4.1.969 的默认实例。SDK 报告文件大小已索引，目录大小及属性索引关闭。本轮使用本地依赖缓存，`Cargo.lock`、`package.json` 和 `package-lock.json` 的 SHA-256 保持原值。
+
+| 阶段 | 实施和最终验收 |
+| --- | --- |
+| M1 · 容量与零扫盘占用 | Win32 列出 3 个驱动器。SDK2 查询 C/E 首批各 2,048 条，C 盘下一批 16,384 条用时 25 ms，替代回复通过。C 盘根目录直接文件 5 项、`C:\Windows` 40 项、`C:\Program Files` 1 项，含中文、空格及 `&` 的自建路径直接文件分页通过。SQLite v2 使用 WAL，维护父目录索引、大小状态与三份完整快照上限。`PASS_WINDOWS`。 |
+| M2 · 知识库与归因 | Schema 2、规则版 `2026.12.10.2`，共 332 条规则。组件 Trie、文件归因、系统保护、SQLite v2→v3 和分类去重合计均通过。Release 归因基准处理 100,000 条合成路径用时 78 ms。归因基准 `PASS_LOGIC_ONLY`，真实 C 盘统计 `PASS_WINDOWS`。 |
+| M3 · 树形工作台 | 原地展开目录与直接文件、键盘、两种分页、单位、百分比、详情证据、明暗主题、筛选、JSON/CSV 和标注重启均通过。Release `PASS_WINDOWS`。Debug fixture 100,000 条采集用时 5.675 s，采样时 DOM 挂载 24 行，含预渲染行，`PASS_LOGIC_ONLY`。 |
+| M4 · 回收站 | `C:\Users` 显示系统组件、用户内容、不可删除。有大小的垃圾视图将占用最大结果放到首位。真实 WebView2 验证保护目录空计划、无效收据、陈旧快照与未公开命令均被拒绝。真实回收仅在专用原生测试执行，20 字节文件收到非空回收站项证据，原样还原，残留 0 项。占用、身份变化、缺回收标志、取消及预览后新增文件均通过保护断言。`PASS_WINDOWS`。 |
+| M5 · 打包 | `npm run typecheck`、`npm run build`、Rust fmt 和全目标 Clippy 通过。默认 Rust 测试 14 项通过，4 项默认忽略，其中两项真实 SDK 测试和一项专用回收测试分别运行通过。离线 Release 构建、ZIP 解压、EXE 与三份 SDK 资源哈希核对均通过。本机 NSIS 3.11 构建安装包成功。 |
+
+### 同机前后性能与占用
+
+| 实测项 | V0.1 便携版基线 | V0.2 解包 Release | 变化 |
+| --- | ---: | ---: | ---: |
+| 首次可操作 | 1.28 s | 0.917 s | 约快 28% |
+| 采集开始到首批目录可见 | 2.09 s | 0.701 s | 约快 66% |
+| C 盘完整目录采集 | 36.262 s / 310,083 项 | 11.995 s / 314,828 项 | 耗时降低约 67% |
+| 首份完整采集缓存 | 433.7 MiB | 333.0 MiB | 减少约 23% |
+| 搜索输入到结果出现 | 413 ms | 423 ms | 增加 10 ms |
+| 重启到界面可操作 | 1.07 s | 0.648 s | 约快 39% |
+| 从文件索引补算目录大小 | — | 7.702 s / 1,164,588 条文件记录 | V0.2 新增 |
+
+两次采集的索引内容随时间变化。V0.1 缓存值来自当时发布首份快照的测量，V0.2 值取首份发布后和补算前的 SQLite、WAL 与 SHM 合计 349,167,616 字节。搜索时间包含防抖及采样间隔。补算后发现 320 个非重叠顶层候选，合计 5,368,880,756 逻辑字节。
+
+### 知识库覆盖率
+
+以两次便携版完整 C 盘快照为分母，对验收 SQLite 只读聚合，仓库仅记录计数。
+
+| 指标 | V0.1 · 21 条规则 / 310,083 项 | V0.2 · 332 条规则 / 314,828 项 |
+| --- | ---: | ---: |
+| 带至少一条内置规则证据 | 19 项 / 0.006% | 288,419 项 / 91.61% |
+| 用途已知 | 19 项 / 0.006% | 8,127 项 / 2.58% |
+| 归属有证据或线索且无冲突 | 12,685 项 / 4.09% | 197,394 项 / 62.70% |
+| 至少一个维度有结构化分类 | — | 214,042 项 / 67.99% |
+
+规则证据包含父目录保护和归属上下文；其中 139,638 项分类为系统核心或系统组件。垃圾 2 项、疑似垃圾 6,898 项、可重建缓存 207 项、日志或临时文件 148 项。规则证据与分类覆盖率衡量解释数据，清理可执行性由四项受控策略和逐项复核另行决定。
+
+### V0.2.0 发布产物
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `artifacts/folder-inspector-0.2.0-windows-x64.zip` | 4,833,615 | `413d17fca6b29b99b80e06526a34376109be4769f82e57f432366a36c15012a0` |
+| `artifacts/folder-inspector-0.2.0-windows-x64-setup.exe` | 3,396,595 | `51c0ec0c6220bf107049de168d12410d75ca8119aec29e255beeefc61cc305af` |
+
+解包后核对 `folder-inspector.exe` 的文件产品版本为 0.2.0，SHA-256 为 `d09f76d55f044c51adc5cf93028dadee72aae2a4858e3c1063cb2617010f7646`。`Everything64.dll` SHA-256 为 `81b5be18126acd2c2b913f8f4a821e476b18393cdd3debd03387c50afd8db88f`，`LICENSE.txt` 和 `NOTICE.md` 也与仓库资源逐一匹配。
+
+### 验收范围与本机收尾
+
+- 两份聚合日志和三张验收截图保留在 `.work/m5-verify/`，本轮解包、WebView2 配置、导出文件与 SQLite 均已清理。此前的验收档案和离线构建缓存保留。
+- 安装器已构建，未在本轮普通账户写入安装登记或开始菜单。本轮独立默认实例受控状态测试为 `BLOCKED_ENV`，现有真实会话用于常规验收，未替换用户运行的 Everything 实例。早期受控补验另见上文。
+- Vite 仍提示主 JS chunk 超过 500 kB，npm 仍提示现有 `ELECTRON_MIRROR` 配置键。构建通过，发布文件未签名。
+- 复现命令和验收边界见 [Windows V0.2 验收矩阵](verification/windows.md)。

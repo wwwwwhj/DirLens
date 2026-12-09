@@ -1,38 +1,38 @@
-# 目录说明器 V0.1
+# 目录说明器 V0.2
 
-Windows x64 上的本地只读目录工具。使用 Everything 已有索引浏览目录，通过 Windows 软件登记、Known Folders 和内置规则解释归属和用途。标注、分析缓存、诊断日志和报告保存在本机。
+Windows x64 本地磁盘占用分析与受控清理工具。应用使用 Everything 的现有索引读取目录和直接子文件，结合 Windows 软件登记、Known Folders 与 **332 条内置规则**说明用途、系统归属、删除风险和维护条件。分析缓存、标注和诊断日志保存在本机。
 
-## 运行 Windows 版
+## 在 Windows 运行
 
-安装版使用 `folder-inspector-0.1.0-windows-x64-setup.exe`，为当前用户安装，可从开始菜单启动及从 Windows 应用设置卸载。安装器和应用未签名，需要系统已安装 x64 WebView2 Runtime。
+1. 解压 `folder-inspector-0.2.0-windows-x64.zip`，保留 `folder-inspector.exe` 与 `vendor/everything` 的目录关系。应用需要系统已安装 x64 WebView2 Runtime。
+2. 以普通账号启动 Everything 完整版的默认实例，等索引就绪后启动应用。点击左侧驱动器和顶部「采集目录」。左下角可查看连接能力和本机应用数据占用。
+3. 在类 Codex 工作台的树形表格中原地展开目录与文件，支持键盘导航和分页。搜索或应用分类筛选时，界面显示扁平结果。可切换明暗主题、自动/GB/MB/KB/B 单位，以及「占父目录」与「占磁盘已用」两种比例口径。
+4. 选中目录或文件，在详情栏查看来源、作用、删除影响和清理前提。可为目录保存本地标注，并将选中目录或完整快照导出为 JSON 或 CSV。报告包含本机路径和标注，请自行选择保存位置。
 
-便携版可以直接解压运行。
+如需安装版，可使用 `folder-inspector-0.2.0-windows-x64-setup.exe` 为当前用户安装，并从 Windows 应用设置卸载。便携版和安装版均为未签名构建。
 
-1. 解压整个压缩包，保留 `folder-inspector.exe` 与 `vendor/everything` 的目录关系。
-2. 以普通账号运行 Everything 完整版的默认实例，等待索引就绪。应用使用 Windows x64 WebView2 Runtime。
-3. 打开 `folder-inspector.exe`。右上角查看版本、字段、连接状态和本机占用。连接后选择盘符并点击「采集目录」。
-4. 在左侧展开分支，使用中间的搜索、排序和筛选。右侧显示归属、用途、证据和本机标注。软件页分别提供 Windows 软件登记和当前快照里的关联目录。
-5. 导出时选择目录或整个完整快照，选 JSON 或 CSV 并在系统对话框指定一个新的本地文件名。报告会包含本机路径和已保存标注。
+### 占用与受控清理
 
-Everything 的目录大小索引由用户决定是否启用。缺少大小或字段仍可浏览。显示的大小为递归逻辑大小，目录之间有父子重叠，软件和用途统计按目录条数展示。快照范围是 Everything 当前索引可见的本地驱动器范围，可能存在排除项。数据库来自一段时间内的分页观察。刷新失败或取消时保留已有有效快照；可使用右上角诊断中的「清除分析缓存」释放本应用的分析数据，用户标注会保留。
+目录采集、直接子文件浏览和大小补算走 Everything 索引。卷容量来自 Win32。Everything 已索引文件大小时，可用「补算目录大小（不扫盘）」从文件索引汇总目录。未知大小显示为 `--`。占用为逻辑大小，受到索引可见性、硬链接和采集期间变化的影响。清理候选估算按非重叠顶层目录计算，移动到回收站后可用空间可能保持不变。
 
-## 构建和验收
+V0.2 支持预览四类已审校路径中的候选文件：旧 npm 调试日志、当前用户临时文件、用户崩溃转储，以及 Chrome/Edge 的 `Cache_Data`。预览列出固定文件清单、大小、跳过项和五分钟有效期。确认后后台逐项核对文件身份和状态，仅执行 Windows 回收站操作。可取消剩余项目，并在 Windows 回收站按原路径和删除时间手动还原。
+
+采集失败或取消时，保留已有有效快照。「清除分析缓存」会保留本地标注。
+
+## 离线构建
+
+需要仓库已有的 `node_modules`、离线 Cargo 缓存、Rust MSVC 工具链和系统 WebView2 Runtime。在 PowerShell 7 中执行：
 
 ```powershell
-npm ci
+$env:CARGO_HOME = 'E:\codespace\self\shit-clean\.work\build-cargo'
+$env:npm_config_offline = 'true'
+$env:npm_config_cache = (Resolve-Path .work/npm).Path
 npm run typecheck
-node node_modules/@tauri-apps/cli/tauri.js build --ci --no-bundle
-pwsh -File scripts/package-portable.ps1
-pwsh -File scripts/package-installer.ps1 -MakeNsis 'C:\path\to\makensis.exe'
+npm run build
+cargo build --manifest-path src-tauri/Cargo.toml --locked --offline --release --features tauri/custom-protocol
+pwsh -NoProfile -File scripts/package-portable.ps1
 ```
 
-使用普通 Windows 用户桌面运行原生验收。专用 Unicode 测试路径所在驱动器需要纳入 Everything 索引。完整流程在 `.work` 下写入专用状态、报告和基线。验收脚本使用 WebView2 的本机回环调试端口，常规运行无需该端口。
+打包脚本将产物和 SHA-256 输出到 `artifacts/` 与终端。已有 NSIS 时，可额外运行 `pwsh -NoProfile -File scripts/package-installer.ps1 -MakeNsis '<本机 makensis.exe 路径>'`。
 
-```powershell
-pwsh -File scripts/verify-windows.ps1 -RunNativeSdkTest -RunFullFlow
-pwsh -File scripts/verify-installer.ps1
-node node_modules/@tauri-apps/cli/tauri.js build --ci --debug --no-bundle
-pwsh -File scripts/verify-windows.ps1 -Executable src-tauri/target/debug/folder-inspector.exe -Fixture -RunFullFlow
-```
-
-实施方案见 `docs/implementation-plan.md`，真实验收记录和下一阶段入口见 `docs/progress.md`。首次使用时请将报告保存到你选择的文件夹。当前版本提供目录说明、标注和报告，分析对象保持只读。
+[Windows 验收矩阵](docs/verification/windows.md)列出可复现命令和测试范围。[实施与进度记录](docs/progress.md)保留各版本实测、覆盖口径及发布产物哈希。

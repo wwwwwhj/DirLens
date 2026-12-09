@@ -1,11 +1,14 @@
 use crate::{
-    db::{self, Cursor, Page, Summary, View},
+    cleanup_exec::CleanupResult,
+    cleanup_plan::{self, CleanupPlan, ConfirmationReceipt, Planner},
+    db::{self, ClassificationSummary, Cursor, Page, Summary, View},
     model::*,
     report::{self, Export, Format},
     service::{AppData, Job, Service},
     software::{SoftwareRecord, decode},
 };
 use serde::Serialize;
+use std::sync::Arc;
 use tauri::{AppHandle, State, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
@@ -20,6 +23,31 @@ async fn background<T: Send + 'static>(
 pub async fn get_provider_status(service: State<'_, Service>) -> Result<ProviderStatus> {
     let svc = service.inner().clone();
     background(move || Ok(svc.provider())).await
+}
+#[tauri::command]
+pub async fn list_drives(service: State<'_, Service>) -> Result<Vec<DriveInfo>> {
+    let service = service.inner().clone();
+    background(move || Ok(service.drives())).await
+}
+#[tauri::command]
+pub async fn query_directory_files(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+    node_id: Option<i64>,
+    sort: FileSort,
+    offset: u32,
+    limit: u32,
+) -> Result<FilePage> {
+    let service = service.inner().clone();
+    background(move || service.directory_files(snapshot_id, node_id, sort, offset, limit)).await
+}
+#[tauri::command]
+pub async fn rollup_sizes_from_everything(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+) -> Result<u64> {
+    let service = service.inner().clone();
+    background(move || service.start_rollup(snapshot_id)).await
 }
 #[tauri::command]
 pub fn start_inventory(service: State<'_, Service>, scope: String) -> Result<u32> {
@@ -60,10 +88,15 @@ pub async fn get_directory_detail(
     snapshot_id: i64,
     node_id: i64,
 ) -> Result<Detail> {
-    let db = service.db.clone();
+    let service = service.inner().clone();
     background(move || {
-        db.call(move |conn| db::node(conn, snapshot_id, node_id))
-            .map(db::detail)
+        let node = service
+            .db
+            .call(move |conn| db::node(conn, snapshot_id, node_id))?;
+        let policy = cleanup_plan::policy_version(&node, &service.catalog());
+        let mut detail = db::detail(node);
+        detail.cleanup_policy = policy;
+        Ok(detail)
     })
     .await
 }
@@ -75,6 +108,14 @@ pub async fn get_summary(
 ) -> Result<Summary> {
     let db = service.db.clone();
     background(move || db.call(move |conn| db::summary(conn, snapshot_id, software))).await
+}
+#[tauri::command]
+pub async fn get_classification_summary(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+) -> Result<ClassificationSummary> {
+    let db = service.db.clone();
+    background(move || db.call(move |conn| db::classification_summary(conn, snapshot_id))).await
 }
 #[tauri::command]
 pub fn refresh_software_catalog(service: State<'_, Service>) -> Result<u32> {
@@ -133,19 +174,23 @@ pub async fn set_user_annotation(
     if annotation.note.chars().count() > 1000 || annotation.owner.chars().count() > 120 {
         return Err(Error::new("limits", "备注最多 1000 字，归属最多 120 字"));
     }
-    let db = service.db.clone();
+    let service = service.inner().clone();
     background(move || {
-        let entry = db.call(move |conn| db::node(conn, snapshot_id, node_id))?;
+        let entry = service
+            .db
+            .call(move |conn| db::node(conn, snapshot_id, node_id))?;
         let (_, identity) = db::file_identity(&decode(&entry.native));
-        db.call(move |conn| {
-            db::save_annotation(
-                conn,
-                snapshot_id,
-                node_id,
-                expected_revision,
-                annotation,
-                identity,
-            )
+        service.during_annotation(|| {
+            service.db.call(move |conn| {
+                db::save_annotation(
+                    conn,
+                    snapshot_id,
+                    node_id,
+                    expected_revision,
+                    annotation,
+                    identity,
+                )
+            })
         })
     })
     .await
@@ -185,4 +230,60 @@ pub async fn get_app_data_status(service: State<'_, Service>) -> Result<AppData>
 pub async fn clear_analysis_cache(service: State<'_, Service>) -> Result<()> {
     let svc = service.inner().clone();
     background(move || svc.clear()).await
+}
+
+#[tauri::command]
+pub async fn build_cleanup_plan(
+    service: State<'_, Service>,
+    planner: State<'_, Arc<Planner>>,
+    snapshot_id: i64,
+    node_ids: Vec<i64>,
+    policy_version: String,
+) -> Result<Arc<CleanupPlan>> {
+    let service = service.inner().clone();
+    let planner = planner.inner().clone();
+    background(move || {
+        planner.build(
+            &service.db,
+            &service.catalog(),
+            snapshot_id,
+            node_ids,
+            &policy_version,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn confirm_cleanup_plan(
+    service: State<'_, Service>,
+    planner: State<'_, Arc<Planner>>,
+    plan_id: u32,
+    expected_revision: u32,
+) -> Result<ConfirmationReceipt> {
+    let db = service.db.clone();
+    let planner = planner.inner().clone();
+    background(move || planner.confirm(&db, plan_id, expected_revision)).await
+}
+
+#[tauri::command]
+pub async fn execute_cleanup_plan(
+    service: State<'_, Service>,
+    planner: State<'_, Arc<Planner>>,
+    plan_id: u32,
+    receipt_id: String,
+) -> Result<u32> {
+    let service = service.inner().clone();
+    let planner = planner.inner().clone();
+    background(move || {
+        planner.execute(&service.db, plan_id, &receipt_id, |plan| {
+            service.start_cleanup(plan)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_cleanup_result(service: State<'_, Service>, job_id: u32) -> Result<CleanupResult> {
+    service.cleanup_result(job_id)
 }
