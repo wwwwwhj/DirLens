@@ -7,6 +7,7 @@
 | `exact` | 匹配根变量下的完整路径。`file: true` 指定文件规则。 |
 | `wildcard` | `*` 匹配恰好一个完整路径组件。例如 `Packages/*/TempState`。 |
 | `prefix` | 在整个子树提供归属和基础上下文。直接清理意见只适用于命中的具体路径。 |
+| `explain_subtree` | 给匹配目录及其后代提供用途与管理指引。`*` 匹配一个完整路径组件。仅允许说明或保护，不授权清理。 |
 
 根变量优先使用 Windows Known Folder API 返回的位置。`Temp` 使用当前进程的有效本地 `TEMP`，缺失时尝试本地应用数据目录下的 `Temp`；自定义位置仅提供待核对说明。`DriveRoot` 匹配正在分析的本机盘符卷根。命中路径规则意味着布局匹配，软件是否已安装仍以软件登记来源为准。Trie 分别匹配系统解析出的绝对路径和卷根相对路径。浏览器配置、项目依赖和云端同步目录可能因版本、设置或重定向而移动。
 
@@ -14,4 +15,181 @@
 
 分类汇总统计快照内的目录。字节估算仅纳入已明确处理方式的垃圾、缓存、日志和临时数据候选，排除包含已索引保护项的候选，父候选已入选时跳过后代。未知大小另计，字节值为已知顶层候选的递归逻辑大小合计。索引缺项、硬链接、压缩和云占位符都可能造成实际释放空间与估算相差。迁移 v2 快照保留历史归因，新增分类以 `unknown` 表示，重新采集才应用当前规则。
 
-来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置知识库没有清理动作，受控的 `npm-debug-logs-v1` 预览继续使用其独立的文件身份、时间和保留规则。
+来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置知识库没有清理动作，四类受控清理策略继续使用独立的路径、文件身份、时间和保留规则。
+
+规则版 `2026.12.10.4` 共 362 条规则。在已有的 AI 工具、模型与运行环境说明之外，新增两条目录子树说明：
+
+- Yarn Classic：`%LOCALAPPDATA%\Yarn\Cache\v6` 是 v6 格式的依赖缓存，按 [官方缓存文档](https://classic.yarnpkg.com/en/docs/cli/cache) 使用 `yarn cache dir` 核对。路径基于 [Windows 缓存根](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/util/user-dirs.js) 和 [缓存版本定义](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/constants.js)。不匹配 `Yarn\Data\global`，也不增加清理候选。
+- JetBrains：`%APPDATA%\JetBrains\<产品><版本>\plugins` 是 [默认用户插件目录](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html#plugins-directory)。插件子树按程序文件保护，在 [Settings → Plugins → Installed](https://www.jetbrains.com/help/idea/managing-plugins.html#uninstall-plugin) 管理。自定义 `idea.plugins.path` 需按实际配置核对。
+
+规则仍沿用 schema 2，用 `summary` 解释用途、`impact` 解释重建或丢失风险、`precondition` 展示管理指引、`source` 记录官方依据。未能确认发行版归属的 WSL 目录继续待核验。
+
+| 范围 | 说明与管理原则 |
+| --- | --- |
+| Codex | 识别默认 `.codex`、会话、归档、配置及文件凭据。会话和凭据按持久数据保护；归档不代表垃圾，不读取凭据内容。 |
+| Cursor | 保留用户配置、工作区状态和本地历史，避免把混合应用目录整体视为缓存。 |
+| Ollama | 区分安装、日志更新、模型、清单和内容数据；模型通过 `ollama ls`、`ollama ps` 核对，再由用户使用模型管理命令处理。 |
+| Hugging Face | 区分 Hub 仓库、共享内容、快照、引用、Xet、下游 assets 与令牌；Hub 清理先使用 `hf cache` 的只读查询或 `--dry-run`，不将其套用于上传暂存或整个根目录。 |
+| Playwright | 浏览器属于运行依赖，保留客户端引用；在已有项目环境中检查安装列表，通过对应版本的官方命令管理。 |
+| PyTorch、Whisper、ModelScope | 模型和数据集按用户资源保留，说明实际路径检查与官方存储配置方式；改变配置不等于已经迁移旧文件。 |
+
+表中的 AI 与开发环境目录不会标记为可直接删除。仅三个精确根目录（Ollama 模型、Hugging Face Hub、Playwright 浏览器）标记 `official_tool_only`，其余均为 `do_not_delete`。模型根使用 `user_content`、浏览器运行时使用 `program_files`，不会被当成垃圾、缓存、日志或临时数据纳入清理容量估算；后续用户自定义规则的结果另计。
+
+根变量仍只解析现有 Windows Known Folders。新规则不读取 `CODEX_HOME`、`OLLAMA_MODELS`、`HF_HOME`、`HF_HUB_CACHE`、`HF_XET_CACHE`、`HF_ASSETS_CACHE`、`HF_TOKEN_PATH`、`PLAYWRIGHT_BROWSERS_PATH`、`TORCH_HOME`、`XDG_CACHE_HOME` 或 `MODELSCOPE_CACHE` 的目标，也不探测 Python API 的自定义目录。指引中的变量仅提示人工核对实际运行环境；重定向目录可通过已有自定义规则解释。不同版本的命令能力需以本机 `--help` 为准，不假定变更环境变量会自动迁移已有数据。
+
+更新后需重新采集，或在规则管理中对已有快照重新应用规则，才会更新已保存的归因。说明规则不会扩大 npm 调试日志、用户临时文件、崩溃转储、Chrome/Edge `Cache_Data` 四类清理预览的范围。
+
+### 0.7.0 可导入的 Windows 补充规则
+
+[`verified-windows-0.7.0.json`](verified-windows-0.7.0.json) 可在 0.7.0 的「软件解释 → 导入 JSON」中合并，然后对完整快照运行「重新识别当前快照」。各条规则使用 Windows 已知根目录和稳定 ID，无需填写用户名，也不必替换已有规则。规则包只补用途、保护和管理指引。
+
+| 软件 | 已核对的路径与用途 | 官方依据 |
+| --- | --- | --- |
+| NVIDIA Streamline | `ProgramData/NVIDIA/Streamline/Client-Win64-Shipping`：本机观察到按事故分目录的 `.dmp`。只解释这个宿主分支，不归类相邻的 NGX。 | [Streamline 异常处理](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuide.md#6-exception-handling) |
+| Visual Studio | `ProgramData/Microsoft/VisualStudio/Packages`：安装器维护的组件包和相关状态。 | [Visual Studio 包缓存维护](https://learn.microsoft.com/visualstudio/install/disable-or-move-the-package-cache) |
+| JetBrains IDE | `RoamingAppData/JetBrains` 仅解释父目录；为列出的产品版本单独说明 `options`。插件沿用内置规则。 | [JetBrains IDE 的配置与插件目录](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html) |
+| Playwright | `LocalAppData/ms-playwright` 下快照中实际出现的浏览器及配套二进制版本。保留 `.links` 原规则，未将其他分支一并归类。 | [Playwright 浏览器路径与维护](https://playwright.dev/docs/browsers)及[运行时注册表源码](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/registry/index.ts) |
+| pnpm | `LocalAppData/pnpm-cache`：包元数据、`dlx` 缓存和部分安装验证结果，与 `store` 分开。 | [pnpm `cacheDir` 文档](https://pnpm.io/settings/other#cachedir) |
+| Yarn Classic | `LocalAppData/Yarn/Data` 仅解释父目录，`Data/global` 子树是全局安装；下载缓存仍由其他规则说明。 | [Yarn 全局安装管理](https://classic.yarnpkg.com/en/docs/cli/global)、[Windows 数据路径](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/util/user-dirs.js)与[全局安装路径定义](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/constants.js) |
+
+腾讯、WPS 和 DaVinci Resolve 尚缺细分目录用途的证据，本批不归类这些支路。`LocalAppData/wsl` 的发行版归属仍待核验。
+
+[`verified-ai-and-size-windows-0.7.0.json`](verified-ai-and-size-windows-0.7.0.json) 是下一批可合并导入的 0.7.0 规则。先按待解释目录的递归逻辑大小倒序排查，同组父子目录不重复计量；AI 工具和运行依赖另外过一遍，不因低于通用占用排序的门槛而跳过。厂商根目录和用户根目录只是排查入口，不能把总大小都算作已解释或可清理空间。
+
+| 范围 | 本批确认的内容与依据 |
+| --- | --- |
+| Microsoft Office | 本机即点即用安装登记和程序文件指向同一 Office 根。解释共享安装根与 `root` 下的程序文件；通过 [Office 官方修复流程](https://support.microsoft.com/office/repair-an-office-application-7821d4b6-7c1d-4205-aa0e-a6b40c5bb88b)维护。 |
+| Codex | [Codex 桌面应用说明](https://openai.com/index/introducing-the-codex-app/)配合本机运行清单和文件布局，区分 `.cache/codex-runtimes`、`LocalAppData/OpenAI/Codex` 的运行依赖和 [Windows 应用包数据](https://learn.microsoft.com/windows/apps/develop/data/store-and-retrieve-app-data)。`LocalCache` 不因名称而被视为可丢弃；未推定旧运行包已无人使用。 |
+| Devin | 本机 `RoamingAppData/Devin/cli` 有会话数据库及配套文件。依据 Devin 的[用户级配置](https://docs.devin.ai/cli/reference/configuration/global-vs-local)、[会话恢复](https://docs.devin.ai/cli/essential-commands)和[日志路径](https://docs.devin.ai/cli/troubleshooting)，区分应用数据、会话状态与日志。 |
+| Antigravity | 本机安装登记与程序资源相符，按 [Google 桌面安装程序](https://antigravity.google/download/)维护，和 Roaming 中的用户数据分开。 |
+| Claude Code | 区分[本机安装二进制](https://code.claude.com/docs/en/setup)、[用户技能](https://code.claude.com/docs/en/skills)、[插件](https://code.claude.com/docs/en/plugins/overview)与[本地会话](https://code.claude.com/docs/en/data-usage)。不读取会话内容。 |
+| npm | `C:/tmp/npm-cache` 是本机观察到的非默认布局；只解释该根及官方文档所述的 [`_cacache`](https://docs.npmjs.com/cli/v11/commands/npm-cache/) 和 [npm 源码定义的 `_npx`](https://github.com/npm/cli/blob/latest/workspaces/config/lib/definitions/definitions.js)，不扩充日志清理路径。 |
+
+Codex 和 Devin 的本机布局只按已核对的具体分支匹配。未确认归属的 WSL，以及缺少子目录用途证据的腾讯、WPS、DaVinci Resolve 和 NVIDIA NGX 继续待核验。
+
+### 0.7.0 · 高占用与 AI 目录的第二轮补充
+
+[`verified-followup-windows-0.7.0.json`](verified-followup-windows-0.7.0.json) 是上一批之后合并导入的规则包。其中沿用原 ID 更新了 Codex 运行包规则，已识别的当前运行包仍使用更具体的原规则。这批只增加说明或保护，不将目录纳入现有清理候选。
+
+| 软件 | 本轮路径与依据 |
+| --- | --- |
+| Android Studio | [Google 的 Windows 路径说明](https://developer.android.google.cn/studio/troubleshoot?hl=en)区分 `LocalAppData` 的系统目录和 `RoamingAppData` 的用户配置；另说明本机 2024.2 的索引、缓存与插件。 |
+| Adobe Camera Raw | [Adobe 的镜头校正说明](https://helpx.adobe.com/x-productkb/multi/lens-profile-support.html)与 [DNG 相机配置说明](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html)，配合本机 `CameraProfiles`、`LensProfiles` 的目录布局和文件类型。 |
+| Postman | 本机安装登记与 `Postman/app-<版本>` 对应，按 [Postman 安装文档](https://learning.postman.com/docs/getting-started/installation/install-app/)维护；`Roaming` 下的应用数据沿用已有规则。 |
+| NVIDIA NGX | [NVIDIA NGX 编程指南](https://docs.nvidia.com/ngx/programming-guide/index.html)说明图形功能与更新模块；快照中的 `NGX/models` 有 DLSS 等功能对应的版本化分支。只解释该子树，不扩展到整个 NVIDIA 数据根。 |
+| Codex | 据本机 `previous-*` 下的依赖结构说明旧运行目录；依据 [MSIX 的 AppData 映射说明](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes)和本机布局，对 Windows 应用包中已核对的分支分别提供说明。 |
+| DaVinci Resolve | [Blackmagic 的调色说明](https://www.blackmagicdesign.com/products/davinciresolve/color)和本机的 `.cube` 等文件确认 `Support/LUT`。同级的 `Support/plugins` 具体用途仍待核验。 |
+| Windows 调试符号 | 本机 `C:/Symbols` 符合 [Microsoft 的调试符号存储布局](https://learn.microsoft.com/windows-hardware/drivers/debugger/symbol-path)。实际符号服务器和使用者仍以调试器设置为准。 |
+
+腾讯、WPS 的大分支目前缺少具体用途与维护边界的证据，未加入本批规则。WSL 归属仍待核验。
+
+### 0.7.0 · 微信日志、Resolve 共享组件与 WPSDrive
+
+[`verified-wechat-resolve-wps-windows-0.7.0.json`](verified-wechat-resolve-wps-windows-0.7.0.json) 可合并导入 0.7.0。本批只说明用途或保护数据。
+
+| 路径 | 核验结论与边界 |
+| --- | --- |
+| `RoamingAppData/Tencent/xwechat/log` | 本机读取目录元数据，找到 `.xlog`、`.ini` 和 `.mmap` 类文件；[腾讯 Mars](https://github.com/Tencent/mars)将 Xlog 说明为日志组件。只解释日志子树，不读取日志正文，不把 Xlog 通用配置当作微信实际保留周期。 |
+| `ProgramData/Blackmagic Design/DaVinci Resolve/Support/plugins` | 已安装的 Blackmagic Design DaVinci Resolve `20.2.20010` 的 Windows Installer 文件表包含该路径，44 个文件的名称和长度与磁盘逐一匹配（42 个 `.bin`、2 个 `.dll`）。说明为已部署的共享程序资源；没有把 `.bin` 逐项归为 AI 模型，也不覆盖其他插件或渲染缓存位置。[Blackmagic Design 支持入口](https://www.blackmagicdesign.com/support/family/davinci-resolve-and-fusion) |
+| `UserProfile/WPSDrive` | Windows 的 `WPSCloudProvider` 在该路径下登记了同步根，足以确认用途。已枚举的文件没有返回可用于确认同步完成的 Cloud Files 状态，未据此推断文件上传完成或未完成。只保护父目录，不替子项判定状态。[Windows 同步根](https://learn.microsoft.com/uwp/api/windows.storage.provider.storageprovidersyncrootmanager) · [Windows 占位文件状态](https://learn.microsoft.com/windows/win32/api/cfapi/ne-cfapi-cf_placeholder_state) |
+
+归属未确认的 `LocalAppData/wsl` 沿用原分类。
+
+### 0.7.0 · 微信运行环境和 WPS 扩展组件
+
+[`verified-wechat-wps-extensions-windows-0.7.0.json`](verified-wechat-wps-extensions-windows-0.7.0.json) 可在 0.7.0 中合并导入。本批根据官方资料及本机进程、数字签名、目录结构核验。只读取必要的元数据，不读取微信、网页或 WPS 文档正文。
+
+| 范围 | 本轮确认的用途与证据 |
+| --- | --- |
+| `RoamingAppData/kingsoft/wps/addons` | WPS Office 扩展组件及其本机数据。运行中的 WPS 进程从 `pool` 加载了插件管理组件，抽查的 PDF、云办公和视频组件二进制通过金山签名核验。`pool` 按版本化程序依赖保护；`data` 含本机运行数据和内嵌组件资料，仍按混合数据保护。具体子目录作用未证实的 `listV3` 等维持原分类。[WPS 加载项官方文档](https://open.wps.cn/documents/app-integration-dev/wps365/client/wpsoffice/wps-integration-mode/wps-addin-development/addin-overview) 说明产品的扩展机制，不规定本机路径。 |
+| `RoamingAppData/Tencent/xwechat/radium` | 本机 `WeChatAppEx` 进程明确引用该路径。`users` 可见小程序资源及持久状态，`web/profiles` 可见 IndexedDB、Local Storage 和缓存等。分别说明和保护两支；不把整个目录当缓存。[微信小程序本地存储](https://developers.weixin.qq.com/miniprogram/dev/api/storage/wx.setStorage.html) · [微信 web-view](https://developers.weixin.qq.com/miniprogram/dev/component/web-view.html) |
+| `RoamingAppData/Tencent/xwechat/xplugin` | 微信客户端扩展组件及管理数据。[腾讯 Windows 组件更新清单](https://dldir1v6.qq.com/weixin/Windows/XPlugin/updateConfigWin.xml)中列有 `RadiumWMPF`、`WeChatOCR` 和 `XFilesOfficeReader`，本机对应二进制的腾讯签名有效。`Plugins` 子树按版本化程序依赖保护，不推断 `info`、`config` 中各文件的具体用途。 |
+
+本批没有新增清理候选。微信日志、WPSDrive 和归属未确认的 WSL 分支仍使用原有分类。
+
+### 0.7.0 · 企业微信与 Lenovo 组件
+
+[`verified-wxwork-lenovo-windows-0.7.0.json`](verified-wxwork-lenovo-windows-0.7.0.json) 可在 0.7.0 中合并导入。官方资料用于核对产品和功能；Windows 目录的具体归属还核对了本机进程、签名、安装清单或快捷方式。
+
+| 路径 | 核验范围 |
+| --- | --- |
+| `RoamingAppData/Tencent/WXWork` | 本机活动进程 `WXWork.exe`、`wecom-agent.exe` 或 `WXWorkWeb.exe` 引用了这里。腾讯签名的 `libcef.dll`、`WeChatAppEx.exe` 和功能二进制分别对应嵌入式网页、小程序、OCR、邮箱、微盘、文档转换和 Flutter 运行依赖；`Log` 只说明用途，`wwmapp` 只说明观察到的会议 WebView 及混合状态。具体用途未核验的 `AIModel` 不改分类。[企业微信](https://work.weixin.qq.com/) · [Chromium Embedded Framework](https://bitbucket.org/chromiumembedded/cef/src/master/README.md) |
+| `ProgramData/Lenovo/LeAppStore` | 快捷方式指向有效 Lenovo 签名的应用商店通知程序。`cicada` 下三份 `.exe` 的原始文件名均为 `StoreInstaller.exe`，并通过 Lenovo 签名核验；同级 `logs` 为诊断资料。没有判定安装包版本是否已废弃，也未归类 `LStoreSoftsCache` 的内部数据。[联想应用商店](https://lestore.lenovo.com/) |
+| `ProgramData/Lenovo/LVAPRCU` | 根据 `AddinManifest.xml`、Lenovo 签名目录和 `VoiceLocalSearch.exe` 的产品信息核验 `Addins/VoiceAddinSearch` 为联想语音本地快搜加载项。其目录内存在数据库，未打开数据库，也未判定它是可重建索引；`AddinDatas` 等同级分支继续待核验。[联想语音](https://lva.lenovo.com.cn/) |
+
+本批不扩充清理范围，也不更改归属未确认的 WSL 目录。
+
+### 0.7.0 · 抖音直播伴侣、CapCut 与夸克
+
+[`verified-mate-capcut-quark-windows-0.7.0.json`](verified-mate-capcut-quark-windows-0.7.0.json) 是可合并导入的规则包。目录用途以本机安装登记、签名、目录结构和文件元数据核验；官方文档用于确认产品及功能，不据此推断所有 Windows 路径或文件的保留周期。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `RoamingAppData/webcast_mate` | 本机启动程序为有效签名的抖音直播伴侣。`gift` 的抽查目录同时包含媒体素材和动效配置或渲染资源；`gecko_cache/resources` 中可见资源包及元数据，`WatchDog` 和 `logs` 可见崩溃转储与日志。`model` 的具体用途未核验。[直播伴侣官网](https://streamingtool.douyin.com/) · [抖音直播互动能力](https://open.douyin.com/platform/resource/docs/ability/douyin-live-sdk/introduction/) |
+| `LocalAppData/CapCut` | 本机登记和签名确认是 CapCut 桌面版。`User Data/Cache` 下区分特效资源、图像相关条目和资源数据库，`Resources` 可见字体、场景及调色文件；未读取数据库，也未将同级 `Videos` 归为可清理或可重建。[CapCut 桌面版](https://www.capcut.com/tools/desktop-video-editor) |
+| `LocalAppData/Quark` | 本机安装登记的程序为阿里巴巴签名的 `quark.exe`。`Default` 是浏览器配置；`quark-agent/resources` 已确认的子项包括 Python 和 Node.js 包、Python 运行时及包管理器。智能体的 `cache`、任务分支和其他用户数据未细分，现有浏览器清理分类沿用原规则。[夸克帮助](https://www.quark.cn/documents/help/get-started) · [Chromium 用户数据目录说明](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) |
+
+没有新增清理候选。WSL 归属未核验的目录仍保持原分类。
+
+### 0.7.0 · 微信开发者工具、百度网盘与 Devin
+
+[`verified-devtools-netdisk-devin-windows-0.7.0.json`](verified-devtools-netdisk-devin-windows-0.7.0.json) 的 23 条通用规则可合并导入。另有 6 条规则只匹配核验过的本机微信开发者工具配置目录，生成的 JSON 留在 `.work/batch-wechat-baidu-devin-070/local-devtools-profile-rules.json`，不把本机配置标识写入通用规则。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `LocalAppData/微信开发者工具/User Data` | 本机安装登记与腾讯签名核实了工具归属；经核验的本机配置中，`WeappApplication` 的两份 `.exe` 是腾讯签名有效的 Windows 安装器。另区分 `WeappCode` 的代码和包、`WeappVendor` 与 `WeappForeignPkgs` 的依赖、`WeappPlugin` 的插件资料和 `Default` 的网页状态，不把这些目录当成可统一移除的缓存。`WeappCache` 未细分。[微信开发者工具文档](https://developers.weixin.qq.com/miniprogram/dev/devtools/devtools.html) |
+| `RoamingAppData/baidu/BaiduNetdisk` | 根据本机安装登记与发行方签名，核验了 `module` 的内嵌网页、AI 运行、图片查看、播放、语音及配套程序库。`BrowserEngine` 内还包含数据库等状态资料。未读取数据库，也不凭此判断同步状态或某个模型的用途；`AutoUpdate` 分类未改。[百度网盘](https://pan.baidu.com/) |
+| `RoamingAppData/Devin` | 本机安装代码、文件类型和目录结构支持区分桌面网页缓存、`CachedData`、内嵌浏览器分区、本地历史、ACP 消息数据库、全局状态及诊断日志。现有 `cli` 和未核验的 `WebStorage` 不改分类。[Electron 应用数据文档](https://www.electronjs.org/docs/latest/api/app) · [VS Code 本地历史](https://code.visualstudio.com/updates/v1_66#_local-history) · [Devin ACP](https://docs.devin.ai/cli/acp/zed) |
+
+这些规则只提供说明或保护；未确认的 WSL 分支继续待核验。
+
+### 0.7.0 · NVIDIA App、Magpie 与 Microsoft Edge
+
+[`verified-nvidia-magpie-edge-windows-0.7.0.json`](verified-nvidia-magpie-edge-windows-0.7.0.json) 的 32 条通用规则可合并导入。另有 1 条只匹配本机核验过的 NVIDIA 下载器子目录，保存在 `.work/batch-nvidia-magpie-edge-070/local-nvidia-downloader-rule.json`。本批只说明用途或保护资料。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `ProgramData/NVIDIA Corporation/NVIDIA App/UpdateFramework` | `ota-artifacts` 含 NVIDIA 签名有效的应用安装程序、嵌入式浏览组件和图像处理组件；`plugins` 中的更新框架 DLL 也通过 NVIDIA 签名核验。只确认更新用途，未判定版本是否过期。`UXD`、`NvBackend` 等相邻分支仍待核验。[NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/) |
+| `ProgramData/NVIDIA Corporation/Downloader` | `latest` 是安装工作集，包含 NVIDIA App、FrameView、ShadowPlay 等安装组件。另有一个标识化子目录实际存放 NVIDIA 签名有效的 NVIDIA App 安装程序，只匹配该本机目录。保留 `Downloader` 父目录的内置分类；目录名 `latest` 不代表当前公开发布版本。[NVIDIA App 更新说明](https://www.nvidia.com/en-us/software/nvidia-app/release-highlights/) |
+| `UserProfile/.config/Magpie`、`UserProfile/.cache/Magpie` | 已安装的是 yetone 的 AI 工具 Magpie。[官方目录定义](https://github.com/yetone/magpie/blob/0e10cea432560061a1b675aae694b3f2d107aca2/internal/appdir/appdir.go)区分持久资料和本机缓存；[`trash/codex-provider`](https://github.com/yetone/magpie/blob/0e10cea432560061a1b675aae694b3f2d107aca2/internal/sessions/codex_provider.go)保存切换提供方前的会话文件副本。另区分路由历史、调用留存、调用解析缓存、提供方图标和 [Bun 运行时](https://github.com/yetone/magpie/blob/0e10cea432560061a1b675aae694b3f2d107aca2/internal/plugin/bun.go)。安装目录的 `webview-profile` 确认了 `RoamingAppData/magpie-windows-amd64.exe` 是应用的 WebView2 数据目录；保留其内部原有缓存分类。`models` 等未核验分支不改动，未读取会话正文。 |
+| `LocalAppData/Microsoft/Edge` | 依据 [Microsoft 的用户数据目录说明](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/userdatadir)区分本地数据根、默认配置、扩展和网站持久存储。根据本机组件清单确认 `ProvenanceData` 是图像分类模型、`ProvenanceDataTensors` 是输入向量；另核验语言检测和中文实体抽取组件，不推断这些模型的具体功能入口。依据 Chromium 源码核验 [组件包缓存](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/component_updater/chrome_component_updater_configurator.cc)、[Widevine](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/component_updater/widevine_cdm_component_installer.cc)与[子资源过滤规则](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/component_updater/subresource_filter_component_installer.cc)。保留已有清理分类；`Edge Wallet` 和配置内的 `Default/EntityExtraction` 仍待核验。未读取浏览数据正文。 |
+
+未确认的 `LocalAppData/wsl` 维持原分类。验收逐路径比较清理候选，并单独比较 Edge 缓存和 NVIDIA Downloader 父目录。
+
+### 0.7.0 · NVIDIA 后端与日志、Magpie 模型列表、Edge Wallet
+
+[`verified-nvidia-backend-magpie-models-edge-wallet-windows-0.7.0.json`](verified-nvidia-backend-magpie-models-edge-wallet-windows-0.7.0.json) 可在 0.7.0 中合并导入。此批只补用途说明和保护。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `LocalAppData/Microsoft/Edge/User Data/Edge Wallet` | 本机版本目录的清单名为 `Edge Wallet`。结账、钱包和本地化子目录包含 HTML、脚本与语言资源。说明为浏览器界面组件；未读取存储的付款资料，也不根据文件存在判定功能当前可用。[Microsoft Edge Wallet Checkout 政策](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/edgewalletcheckoutenabled) |
+| `LocalAppData/NVIDIA Corporation/NVIDIA App/NvBackend` 与 `ProgramFiles/NVIDIA Corporation/NVIDIA App/NvBackend` | 用户目录包含配置、日志和运行资料；单独说明 `ApplicationOntology` 的 NVIDIA 签名组件及配套数据，以及 `Recommendations` 的按游戏组织的设置和翻译资料。安装目录中的 `NvBackend64.dll`、`NvBackendAPI64.dll` 等通过 NVIDIA 签名核验。`DAO` 与 `ApplicationState` 的内部用途仍待核验。[NVIDIA App FAQ：游戏推荐设置](https://www.nvidia.com/en-us/software/nvidia-app/faq/) |
+| `ProgramData/NVIDIA Corporation/NVIDIA App/UXD` 与其 `LocalAppData` 对应目录 | 实际文件为按进程命名的 `.log` 和 `.log1`，区分共享日志和当前用户日志。未读取日志正文，未判断采集内容、保留周期或上传状态。[NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/) |
+| `UserProfile/.cache/Magpie/models` | [Magpie 文件布局](https://github.com/yetone/magpie/blob/0e10cea432560061a1b675aae694b3f2d107aca2/docs/reference.md#files)和[目录源码](https://github.com/yetone/magpie/blob/0e10cea432560061a1b675aae694b3f2d107aca2/internal/catalog/live.go)明确将其用于缓存提供方返回的模型列表。核对了本机 JSON 类型和模型列表结构；这些是目录元数据，不是模型权重。 |
+| `ProgramData/NVIDIA Corporation/NVIDIA App/NvBackend` | 共享目录中的 `config.xml` 根元素是 `BackendConfiguration`，只说明共享配置用途，不推断个别配置项。 |
+
+未确认的 WSL 归属、Edge 的 `Default/EntityExtraction` 与 NVIDIA 后端中证据不足的子目录维持原分类；已有缓存和清理候选以逐路径核对为准。
+
+### 0.7.0 · AppData 中的影刀、OpenFilm 与 LLVM-MinGW
+
+[`verified-appdata-shadowbot-openfilm-winget-windows-0.7.0.json`](verified-appdata-shadowbot-openfilm-winget-windows-0.7.0.json) 的 12 条规则可合并导入。先核对 AppData 里实际待解释的子目录，占用采用快照中的递归逻辑大小，父子目录不重复计量。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `LocalAppData/ShadowBot` | [影刀官方下载](https://www.yingdao.com/download)与本机安装登记确认产品归属。`Update` 的完整安装包和补丁包均通过杭州分叉智能科技有限公司签名核验；`cache/packages` 有 wheel 和压缩归档。`CEF`、`CEF_Main` 的 `User Data` 分别包含通过 Google 签名核验的 Widevine DLL。[CEF 项目](https://github.com/chromiumembedded/cef) · [Python wheel 规范](https://packaging.python.org/en/latest/specifications/binary-distribution-format/) |
+| `LocalAppData/openfilm-desktop-updater` | 本机 `app-update.yml` 的缓存目录名和[官方 Windows 更新源](https://openfilm.dev/download/desktop/win/x64/latest.yml)吻合。根目录有安装器和差分更新块映射；`pending` 的安装器与本地 `update-info.json` 记录的 SHA-512 一致。该比对只确认本地文件与元数据一致，不判定包的发布签名或当前安装状态。[OpenFilm 桌面版](https://openfilm.dev/) · [Electron 更新器源码](https://github.com/electron-userland/electron-builder/blob/master/packages/electron-updater/src/DownloadedUpdateHelper.ts) |
+| `LocalAppData/Microsoft/WinGet/Packages/MartinStorsjo.LLVM-MinGW.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe` | 本机 WinGet 登记的包 ID、安装路径和版本 `23.1.1-20260908` 与[官方 WinGet 清单](https://github.com/microsoft/winget-pkgs/tree/master/manifests/m/MartinStorsjo/LLVM-MinGW/UCRT/23.1.1-20260908)及[上游发行包](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260908)吻合。说明为已安装的 LLVM-MinGW UCRT 便携工具链与包管理资料，只匹配该包，不改变其他 WinGet 软件分类。 |
+
+影刀 `Users` 及两处 CEF 的 `cache` 不改分类；未确认的 WSL 归属继续待核验。更新目录只说明用途，不增加清理候选。
+
+### 0.7.0 · AppData 中的 Forza Horizon 4、Steam 与 DeepSeek Harness
+
+[`verified-appdata-forza-steam-dsh-windows-0.7.0.json`](verified-appdata-forza-steam-dsh-windows-0.7.0.json) 的 16 条规则可合并导入，只补充说明和保护。
+
+| 路径 | 已核验的范围 |
+| --- | --- |
+| `LocalAppData/ForzaHorizon4` | [Steam 产品页](https://store.steampowered.com/app/1293830/Forza_Horizon_4/)与本机游戏登记确认归属。已安装程序内出现 `GraphicsCache`、`DrivatarGlobalCache` 与 CEF 标记。`scratch/GraphicsCache` 的四个 `.dat` 文件分别以车辆或赛道命名，只确认图形缓存用途，不判断内部格式或重建条件。`DrivatarGlobalCache` 确认为本机缓存分支；CEF 仅解释父目录，未读取存档或玩家记录。 |
+| `LocalAppData/Steam` | [Valve 客户端更新记录](https://store.steampowered.com/oldnews/?feed=steam_client)说明其 Chromium 内嵌浏览器；本机 Steam WebHelper 的 Valve 签名有效。根据本机文件结构与 Chromium 的[磁盘缓存结构](https://chromium.googlesource.com/chromium/src/+/HEAD/net/disk_cache/blockfile/disk_format.h)和 [JavaScript 编译缓存源码](https://chromium.googlesource.com/chromium/src/+/HEAD/content/browser/code_cache/generated_code_cache_context.cc)区分网页缓存和脚本缓存。另说明两处 Widevine、组件包缓存及 IndexedDB；未读取浏览数据。`htmlcache` 父目录和已有缓存路径仍沿用原分类。 |
+| `LocalAppData/@deepseek-aidsh-desktop-updater` | 已安装 DeepSeek Harness 的更新配置指向[官方 Windows 更新源](https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml)。根目录与 `pending` 中的两份安装器均通过 DeepSeek 签名核验，SHA-512 也分别与官方清单中的 `0.2.2-rc.5` 安装包一致；只说明更新用途，不推断两份文件各自的安装状态或是否还能移除。 |
+
+Forza 的 `LiveryCache`、`User_`、`User_PCLocalStorageDirectory` 和归属未确认的 WSL 维持原分类。此次不增加清理候选。

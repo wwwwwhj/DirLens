@@ -5,10 +5,13 @@ mod cleanup_plan;
 mod commands;
 mod db;
 mod everything;
+mod growth;
 mod model;
+mod ownership;
 mod report;
 mod rules;
 mod service;
+mod settings;
 mod software;
 
 use tauri::{Manager, path::BaseDirectory};
@@ -54,7 +57,10 @@ fn main() {
             commands::get_job_status,
             commands::cancel_job,
             commands::list_snapshots,
+            commands::compare_snapshots,
+            commands::find_directory_by_path,
             commands::query_directories,
+            commands::list_unexplained_software_groups,
             commands::get_directory_detail,
             commands::get_summary,
             commands::get_classification_summary,
@@ -64,6 +70,15 @@ fn main() {
             commands::export_report,
             commands::get_app_data_status,
             commands::clear_analysis_cache,
+            commands::get_settings,
+            commands::save_settings,
+            commands::list_explanation_rules,
+            commands::save_custom_rule,
+            commands::delete_custom_rule,
+            commands::import_custom_rules,
+            commands::export_custom_rules,
+            commands::test_path_explanation,
+            commands::reclassify_snapshot,
             commands::build_cleanup_plan,
             commands::confirm_cleanup_plan,
             commands::execute_cleanup_plan,

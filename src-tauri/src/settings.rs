@@ -1,0 +1,406 @@
+use crate::{db::Sort, model::*, rules};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Unit {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    GB,
+    MB,
+    KB,
+    B,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PercentBasis {
+    #[default]
+    Parent,
+    Volume,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AppSettings {
+    pub theme: Theme,
+    pub unit: Unit,
+    pub percent_basis: PercentBasis,
+    pub default_sort: Sort,
+    pub show_files: bool,
+    pub inspector_open: bool,
+    pub auto_rollup_sizes: bool,
+    pub snapshots_per_drive: u8,
+    pub path_software_inference: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            unit: Unit::Auto,
+            percent_basis: PercentBasis::Parent,
+            default_sort: Sort::Largest,
+            show_files: true,
+            inspector_open: true,
+            auto_rollup_sizes: true,
+            snapshots_per_drive: 3,
+            path_software_inference: true,
+        }
+    }
+}
+
+const fn enabled() -> bool {
+    true
+}
+const fn third_party() -> SystemScope {
+    SystemScope::ThirdParty
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomMatchType {
+    RootPath,
+    PathSegment,
+    PathPrefix,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    pub software_name: String,
+    pub software_category: SoftwareCategory,
+    pub match_type: CustomMatchType,
+    pub root: Option<String>,
+    pub pattern: String,
+    #[serde(default = "enabled")]
+    pub apply_to_children: bool,
+    pub purpose: Purpose,
+    #[serde(default = "third_party")]
+    pub system_scope: SystemScope,
+    pub junk_class: JunkClass,
+    pub deletability: Deletability,
+    pub risk_level: RiskLevel,
+    pub summary: String,
+    pub impact: String,
+    pub precondition: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+// The wire shape also accepts exported rules. Save and import set the timestamp on the backend.
+pub type CustomRuleInput = CustomRule;
+
+fn text(value: &mut String, field: &str, limit: usize, multiline: bool) -> Result<()> {
+    *value = value.trim().to_owned();
+    if value.is_empty()
+        || value.chars().count() > limit
+        || value
+            .chars()
+            .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
+    {
+        return Err(Error::new(
+            "custom_rule",
+            format!("{field} 必须为 1 至 {limit} 字的有效文本"),
+        ));
+    }
+    Ok(())
+}
+
+impl CustomRule {
+    fn validate(&mut self) -> Result<()> {
+        self.id = self.id.trim().to_owned();
+        if !self.id.is_empty() {
+            text(&mut self.id, "id", 120, false)?;
+        }
+        text(&mut self.software_name, "softwareName", 120, false)?;
+        text(&mut self.summary, "summary", 1000, true)?;
+        text(&mut self.impact, "impact", 1000, true)?;
+        if let Some(precondition) = &mut self.precondition {
+            text(precondition, "precondition", 1000, true)?;
+        }
+        text(&mut self.pattern, "pattern", 1024, false)?;
+        self.pattern = self.pattern.replace('\\', "/");
+        if self.match_type == CustomMatchType::RootPath {
+            if !self
+                .root
+                .as_ref()
+                .is_some_and(|root| rules::ROOTS.contains(&root.as_str()))
+            {
+                return Err(Error::new(
+                    "custom_rule",
+                    "root_path 匹配需要合法的根目录标识",
+                ));
+            }
+        } else if self.root.is_some() {
+            return Err(Error::new("custom_rule", "仅 root_path 匹配可指定 root"));
+        }
+        let valid = match self.match_type {
+            CustomMatchType::PathPrefix => valid_absolute_path(&self.pattern),
+            _ => self.pattern.split('/').all(valid_path_segment),
+        };
+        if !valid {
+            return Err(Error::new(
+                "custom_rule",
+                "匹配路径包含无效的路径段或缺少绝对路径前缀",
+            ));
+        }
+        if self.system_scope == SystemScope::SystemCore
+            && self.deletability != Deletability::DoNotDelete
+        {
+            return Err(Error::new("custom_rule", "系统核心规则必须标记为不可删除"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Import {
+    Array(Vec<CustomRuleInput>),
+    Object { rules: Vec<CustomRuleInput> },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRulesResult {
+    pub imported: u32,
+    pub total: u32,
+}
+
+const MAX_RULES: usize = 2_000;
+const MAX_JSON: usize = 32 * 1024 * 1024;
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub struct Store {
+    home: PathBuf,
+    write: Mutex<Option<String>>,
+}
+
+impl Store {
+    pub fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            write: Mutex::new(None),
+        }
+    }
+
+    pub fn rules_path(&self) -> PathBuf {
+        self.home.join("user-rules.json")
+    }
+
+    pub fn settings(&self) -> Result<AppSettings> {
+        let mut recovery = self.write.lock().expect("settings lock");
+        let path = self.home.join("settings.json");
+        let mut settings: AppSettings = match read_json(&path) {
+            Ok(value) => value.unwrap_or_default(),
+            Err(e) if matches!(e.code, "encoding" | "limits") => {
+                // 先独占创建备份并落盘。读写或权限错误不能触发覆盖。
+                let backup = self.home.join(format!(
+                    "settings.invalid-{}-{}.json",
+                    now(),
+                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                ));
+                let mut input = fs::File::open(&path)?;
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&backup)?;
+                std::io::copy(&mut input, &mut output)?;
+                output.sync_all()?;
+                drop(input);
+                let defaults = AppSettings::default();
+                write_json(&path, &defaults)?;
+                *recovery = Some(backup.to_string_lossy().into_owned());
+                defaults
+            }
+            Err(error) => return Err(error),
+        };
+        if !(2..=8).contains(&settings.snapshots_per_drive) {
+            settings.snapshots_per_drive = AppSettings::default().snapshots_per_drive;
+        }
+        Ok(settings)
+    }
+
+    pub fn recovery_backup(&self) -> Option<String> {
+        self.write.lock().expect("settings lock").clone()
+    }
+
+    pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+        if !(2..=8).contains(&settings.snapshots_per_drive) {
+            return Err(Error::new("settings", "每个驱动器需保留 2 到 8 份完整快照"));
+        }
+        let _write = self.write.lock().expect("settings lock");
+        write_json(&self.home.join("settings.json"), &settings)?;
+        Ok(settings)
+    }
+
+    pub fn custom_rules(&self) -> Result<Vec<CustomRule>> {
+        let _read = self.write.lock().expect("settings lock");
+        self.read_rules()
+    }
+
+    fn read_rules(&self) -> Result<Vec<CustomRule>> {
+        let mut rules = read_json(&self.rules_path())?.unwrap_or_else(Vec::<CustomRule>::new);
+        check_rules(&mut rules, false)?;
+        Ok(rules)
+    }
+
+    pub fn save_rule(&self, mut rule: CustomRuleInput) -> Result<CustomRule> {
+        let _write = self.write.lock().expect("settings lock");
+        let mut rules = self.read_rules()?;
+        rule.validate()?;
+        set_identity(
+            &mut rule,
+            &rules.iter().map(|rule| rule.id.clone()).collect(),
+        );
+        merge(&mut rules, rule.clone());
+        check_rules(&mut rules, false)?;
+        write_json(&self.rules_path(), &rules)?;
+        Ok(rule)
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<()> {
+        let _write = self.write.lock().expect("settings lock");
+        let mut rules = self.read_rules()?;
+        let count = rules.len();
+        rules.retain(|rule| rule.id != id);
+        if rules.len() != count {
+            write_json(&self.rules_path(), &rules)?;
+        }
+        Ok(())
+    }
+
+    pub fn import_rules(&self, json: &str, replace: bool) -> Result<ImportRulesResult> {
+        if json.len() > MAX_JSON {
+            return Err(Error::new("limits", "导入规则 JSON 超出大小上限"));
+        }
+        let mut incoming = match serde_json::from_str(json)? {
+            Import::Array(rules) | Import::Object { rules } => rules,
+        };
+        check_rules(&mut incoming, true)?;
+        let _write = self.write.lock().expect("settings lock");
+        let mut rules = if replace {
+            Vec::new()
+        } else {
+            self.read_rules()?
+        };
+        let imported = incoming.len() as u32;
+        let mut ids: HashSet<_> = rules
+            .iter()
+            .chain(&incoming)
+            .map(|rule| rule.id.clone())
+            .collect();
+        for mut rule in incoming {
+            set_identity(&mut rule, &ids);
+            ids.insert(rule.id.clone());
+            merge(&mut rules, rule);
+        }
+        check_rules(&mut rules, false)?;
+        write_json(&self.rules_path(), &rules)?;
+        Ok(ImportRulesResult {
+            imported,
+            total: rules.len() as u32,
+        })
+    }
+
+    pub fn export_rules(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(&self.custom_rules()?)?)
+    }
+}
+
+fn check_rules(rules: &mut [CustomRule], allow_empty_id: bool) -> Result<()> {
+    if rules.len() > MAX_RULES {
+        return Err(Error::new("limits", "自定义规则最多 2000 条"));
+    }
+    let mut ids = HashSet::new();
+    for rule in rules {
+        rule.validate()?;
+        if !(allow_empty_id && rule.id.is_empty())
+            && (rule.id.is_empty() || !ids.insert(rule.id.as_str()))
+        {
+            return Err(Error::new("custom_rule", "规则 ID 必须非空且唯一"));
+        }
+    }
+    Ok(())
+}
+
+fn set_identity(rule: &mut CustomRule, ids: &HashSet<String>) {
+    rule.updated_at = now();
+    if rule.id.is_empty() {
+        loop {
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            rule.id = format!("custom-{}-{seq}", rule.updated_at);
+            if !ids.contains(rule.id.as_str()) {
+                break;
+            }
+        }
+    }
+}
+
+fn merge(rules: &mut Vec<CustomRule>, rule: CustomRule) {
+    if let Some(current) = rules.iter_mut().find(|current| current.id == rule.id) {
+        *current = rule;
+    } else {
+        rules.push(rule);
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    use std::io::Read;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Allow a concurrent same-directory replacement while holding a read handle on Windows.
+    let mut contents = Vec::new();
+    file.take(MAX_JSON as u64 + 1).read_to_end(&mut contents)?;
+    if contents.len() > MAX_JSON {
+        return Err(Error::new("limits", "本地配置 JSON 超出大小上限"));
+    }
+    Ok(Some(serde_json::from_slice(&contents)?))
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec_pretty(value)?;
+    if data.len() > MAX_JSON {
+        return Err(Error::new("limits", "本地配置 JSON 超出大小上限"));
+    }
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}-{}-{seq}.tmp", now(), std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let result = file.write_all(&data).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    Ok(result?)
+}

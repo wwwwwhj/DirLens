@@ -73,6 +73,7 @@ impl ProviderStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveInfo {
+    pub volume_id: String,
     pub scope: String,
     pub letter: String,
     pub label: String,
@@ -90,6 +91,7 @@ pub struct NativeRow {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    pub volume_id: String,
     pub id: i64,
     pub scope: String,
     pub started: u64,
@@ -104,10 +106,19 @@ pub struct Snapshot {
     pub volume_total_bytes: Option<String>,
     pub volume_used_bytes: Option<String>,
     pub size_source: String,
+    pub missing_size_count: u32,
+}
+impl Snapshot {
+    pub fn can_rollup(&self) -> bool {
+        self.current
+            && self.state == "complete"
+            && (self.size_source == "none" || self.missing_size_count > 0)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
+    pub path_evidence: bool,
     pub id: i64,
     pub parent_id: Option<i64>,
     pub parent_bytes: Option<String>,
@@ -123,7 +134,9 @@ pub struct Directory {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FileSort {
     SizeDesc,
+    SizeAsc,
     NameAsc,
+    NameDesc,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,6 +323,30 @@ pub fn checked_scope(scope: &str) -> Result<String> {
     }
     Ok(scope.to_ascii_uppercase())
 }
+
+pub fn valid_path_segment(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !part.ends_with(['.', ' '])
+        && !part.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        && !part.chars().any(char::is_control)
+}
+
+pub fn valid_absolute_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
+        let rest = normalized[3..].trim_end_matches('\\');
+        rest.is_empty() || rest.split('\\').all(valid_path_segment)
+    } else if let Some(unc) = normalized.strip_prefix("\\\\") {
+        let mut parts = unc.trim_end_matches('\\').split('\\');
+        parts.clone().count() >= 2 && parts.all(valid_path_segment)
+    } else {
+        false
+    }
+}
+
 // Drive letters are ASCII. Path components prevent alternate prefixes and parent traversal from entering the cache.
 pub fn in_scope(root: &str, path: &Path) -> bool {
     use std::path::{Component, Prefix};

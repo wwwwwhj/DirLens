@@ -27,7 +27,9 @@ const FULL_PATH: u32 = 4;
 const SIZE: u32 = 16;
 const ATTRIBUTES: u32 = 256;
 const NAME_ASC: u32 = 1;
+const NAME_DESC: u32 = 2;
 const PATH_ASC: u32 = 3;
+const SIZE_ASC: u32 = 5;
 const SIZE_DESC: u32 = 6;
 const FIELD_FILE_SIZE: u32 = 1;
 const FIELD_FOLDER_SIZE: u32 = 2;
@@ -281,7 +283,7 @@ fn direct_file_search(path: &Path) -> Vec<u16> {
 }
 
 enum Request {
-    Status(SyncSender<ProviderStatus>),
+    Status(SyncSender<ProviderStatus>, Arc<AtomicBool>),
     Query {
         query: Query,
         cancel: Arc<AtomicBool>,
@@ -289,7 +291,7 @@ enum Request {
     },
 }
 #[derive(Clone)]
-pub struct Everything(SyncSender<Request>);
+pub struct Everything(SyncSender<Request>, Arc<AtomicBool>);
 impl Everything {
     pub fn spawn(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(4);
@@ -297,13 +299,20 @@ impl Everything {
             .name("everything-sdk2".into())
             .spawn(move || run(rx, path))
             .expect("spawn Everything worker");
-        Self(tx)
+        Self(tx, Arc::default())
     }
     pub fn status(&self) -> ProviderStatus {
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.0.try_send(Request::Status(tx)).is_ok()
-            && let Ok(status) = rx.recv_timeout(Duration::from_secs(2))
+        let queued = !self.1.swap(true, Ordering::AcqRel);
+        if queued
+            && self
+                .0
+                .try_send(Request::Status(tx, self.1.clone()))
+                .is_err()
         {
+            self.1.store(false, Ordering::Release);
+        }
+        if queued && let Ok(status) = rx.recv_timeout(Duration::from_secs(2)) {
             return status;
         }
         let mut status = ProviderStatus::new("busy");
@@ -352,7 +361,9 @@ impl Everything {
                 flags: FULL_PATH | SIZE | ATTRIBUTES,
                 sort: match sort {
                     FileSort::SizeDesc => SIZE_DESC,
+                    FileSort::SizeAsc => SIZE_ASC,
                     FileSort::NameAsc => NAME_ASC,
+                    FileSort::NameDesc => NAME_DESC,
                 },
                 files: true,
             },
@@ -423,7 +434,7 @@ fn run(rx: Receiver<Request>, path: PathBuf) {
     });
     loop {
         match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(Request::Status(reply)) => {
+            Ok(Request::Status(reply, pending)) => {
                 let status = match &worker {
                     Ok(w) => w.status(),
                     Err(e) => {
@@ -432,6 +443,7 @@ fn run(rx: Receiver<Request>, path: PathBuf) {
                         status
                     }
                 };
+                pending.store(false, Ordering::Release);
                 let _ = reply.send(status);
             }
             Ok(Request::Query {
@@ -544,10 +556,15 @@ impl Worker {
         status
     }
     fn send(&mut self, query: &Query, cancelling: bool) -> Result<()> {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| Error::new("sdk_unconfirmed", "回复 ID 已耗尽"))?;
+        loop {
+            let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }
+                .map_err(|_| Error::new("sdk_unconfirmed", "无法生成回复 ID"))?
+                .data1;
+            if nonce != 0 && nonce != self.sequence {
+                self.sequence = nonce;
+                break;
+            }
+        }
         let id = self.sequence;
         self.state = if cancelling {
             State::Cancelling(id)
@@ -652,6 +669,7 @@ impl Worker {
         };
         PENDING.set(None);
         if !matches!(self.state, State::Faulted) {
+            unsafe { (self.sdk.Everything_Reset)() };
             self.state = State::Idle;
         }
         result

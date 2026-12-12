@@ -278,7 +278,7 @@ impl Planner {
             TryLockError::WouldBlock => Error::new("plan_busy", "已有计划正在生成"),
             TryLockError::Poisoned(_) => Error::new("plan_busy", "计划服务需要重启"),
         })?;
-        let (snapshot, nodes) = db.call(move |conn| {
+        let (snapshot, nodes) = db.read(move |conn| {
             let snapshot = db::snapshot(conn, snapshot_id)?;
             if !valid_snapshot(&snapshot, now()) {
                 return Err(Error::new(
@@ -294,6 +294,7 @@ impl Planner {
                 .collect::<Result<Vec<_>>>()?;
             Ok((snapshot, nodes))
         })?;
+        crate::service::verify_volume(&snapshot)?;
         let local_root = catalog.roots.get("LocalAppData");
         let instant = now();
         let token = UserToken::current()?;
@@ -451,6 +452,7 @@ fn stale_snapshot() -> Error {
 fn check_snapshot(db: &Db, id: i64, revision: u32) -> Result<()> {
     db.call(move |conn| {
         let latest = db::snapshot(conn, id).map_err(|_| stale_snapshot())?;
+        crate::service::verify_volume(&latest)?;
         if latest.revision != revision || !valid_snapshot(&latest, now()) {
             return Err(stale_snapshot());
         }
@@ -751,7 +753,11 @@ fn inspect_files(
     let mut logs = Vec::new();
     for (index, entry) in fs::read_dir(path).map_err(|_| "unreadable")?.enumerate() {
         if index >= MAX_ENTRIES {
-            return Err("scan_limit");
+            if matches!(policy, Policy::Npm) {
+                return Err("scan_limit");
+            }
+            bump(skips, "scan_limit");
+            break;
         }
         let Ok(entry) = entry else {
             bump(skips, "unreadable");
@@ -855,7 +861,10 @@ impl CleanupPlan {
 
 pub fn hold_item(item: &PlanItem, user: &UserToken) -> std::result::Result<File, &'static str> {
     let file = open(&item.path, false, true)?;
-    verify_item(item, &file, metadata(&file)?.dwVolumeSerialNumber, user)?;
+    // Shell 需要共享删除权限，同用户仍可能在最终校验后重命名文件。
+    let parent = item.path.parent().ok_or("identity_changed")?;
+    let folder = open(parent, true, false)?;
+    verify_item(item, &file, metadata(&folder)?.dwVolumeSerialNumber, user)?;
     Ok(file)
 }
 
@@ -1243,5 +1252,81 @@ mod tests {
             crate::model::JunkClass::UserContent
         );
         assert_eq!(users.classification.deletability, Deletability::DoNotDelete);
+    }
+
+    #[test]
+    fn ai_explanation_rules_do_not_authorize_cleanup() {
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../rules/builtin.json")).unwrap();
+        let local = Path::new(r"C:\Profile\Local");
+        let mut catalog = Catalog::default();
+        catalog.roots.insert("LocalAppData".into(), local.into());
+        catalog
+            .roots
+            .insert("UserProfile".into(), r"C:\Profile".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let temporary = crate::model::TestDir::new("ai-explanation-only");
+        let db = Db::open(temporary.0.clone()).unwrap();
+        let rows = file["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["id"].as_str().unwrap().starts_with("ai-"))
+            .filter(|rule| rule["file"] != true)
+            .map(|rule| {
+                let mut path = catalog.roots[rule["root"].as_str().unwrap()].clone();
+                for part in rule["parts"].as_array().unwrap() {
+                    let part = part.as_str().unwrap();
+                    path.push(if part == "*" { "models--fixture" } else { part });
+                }
+                assert!(
+                    Policy::ALL
+                        .iter()
+                        .all(|policy| !policy.matches(local, &path)),
+                    "{}",
+                    path.display()
+                );
+                NativeRow {
+                    path,
+                    bytes: Some(1024),
+                    attributes: None,
+                }
+            })
+            .collect();
+        let rows = db::prepare(r"C:\", rows, &rules, &db.home).unwrap();
+        db.call(move |conn| {
+            let id = db::begin(conn, r"C:\", db::SOURCE, false, false, None)?;
+            db::insert(conn, id, rows)?;
+            let snapshot = db::finish(conn, id, "complete")?;
+            let page = db::page(
+                conn,
+                id,
+                snapshot.revision,
+                db::View {
+                    mode: db::Mode::All,
+                    ..db::View::default()
+                },
+                None,
+                200,
+            )?;
+            assert_eq!(page.rows.len(), 25);
+            for row in page.rows {
+                let node = db::node(conn, id, row.id)?;
+                let path = decode(&node.native);
+                assert!(
+                    matches!(
+                        allowed_policy(&node, &path, Some(local), None),
+                        Err("protected")
+                    ),
+                    "{}",
+                    path.display()
+                );
+            }
+            let summary = db::classification_summary(conn, id)?;
+            assert_eq!(summary.top_candidate_count, 0);
+            assert_eq!(summary.top_candidate_bytes.as_deref(), Some("0"));
+            Ok(())
+        })
+        .unwrap();
     }
 }

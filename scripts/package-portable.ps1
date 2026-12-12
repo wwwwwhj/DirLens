@@ -1,4 +1,8 @@
-param([string]$Release = 'src-tauri/target/release', [string]$Output = 'artifacts')
+param(
+    [string]$Release = 'src-tauri/target/release',
+    [string]$Output = 'artifacts',
+    [string]$SupplementalRules
+)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
@@ -18,6 +22,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
     }
     Copy-Item -LiteralPath README.md -Destination $stage
+    if ($SupplementalRules) {
+        Copy-Item -LiteralPath $SupplementalRules -Destination (Join-Path $stage 'supplemental-rules.json')
+    }
     Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
     Get-FileHash -LiteralPath $zip -Algorithm SHA256
 } finally {

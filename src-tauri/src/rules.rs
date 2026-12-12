@@ -1,8 +1,9 @@
 use crate::{
     model::*,
+    settings::{CustomMatchType, CustomRule},
     software::{Catalog, SoftwareRecord},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -17,9 +18,9 @@ struct RuleFile {
     platform: String,
     rules: Vec<Rule>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Rule {
+pub struct BuiltinRuleView {
     id: String,
     root: String,
     parts: Vec<String>,
@@ -43,15 +44,18 @@ struct Rule {
     #[serde(skip)]
     scope: String,
 }
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
+type Rule = BuiltinRuleView;
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Exact,
     Wildcard,
     Prefix,
+    ExplainSubtree,
 }
 const BUILTIN: &str = include_str!("../../rules/builtin.json");
-const ROOTS: &[&str] = &[
+pub const ROOTS: &[&str] = &[
     "DriveRoot",
     "Windows",
     "System",
@@ -128,7 +132,17 @@ fn parse_rules() -> Result<RuleFile> {
                         || p == ".."
                         || p.contains(['\\', '/', ':', '*', '?', '\0']))
             })
-            || (rule.mode == Mode::Wildcard) != rule.parts.iter().any(|p| p == "*")
+            || (rule.mode == Mode::Wildcard && !rule.parts.iter().any(|p| p == "*"))
+            || (!matches!(rule.mode, Mode::Wildcard | Mode::ExplainSubtree)
+                && rule.parts.iter().any(|p| p == "*"))
+            || (rule.mode == Mode::ExplainSubtree
+                && (rule.parts.is_empty()
+                    || rule.file
+                    || !matches!(
+                        (rule.strategy, rule.deletability),
+                        (Strategy::ExplainOnly, Deletability::Unknown)
+                            | (Strategy::Protected, Deletability::DoNotDelete)
+                    )))
             || (rule.mode == Mode::Prefix
                 && (rule.file || rule.deletability == Deletability::Deletable))
             || (rule.system_scope == SystemScope::SystemCore
@@ -157,12 +171,44 @@ fn parse_rules() -> Result<RuleFile> {
     Ok(file)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplanationRulesPayload {
+    pub builtin: Vec<BuiltinRuleView>,
+    pub custom: Vec<CustomRule>,
+    pub user_rules_path: String,
+    pub rule_version: String,
+}
+
+pub fn explanation_rules(
+    custom: Vec<CustomRule>,
+    user_rules_path: String,
+) -> Result<ExplanationRulesPayload> {
+    let file = parse_rules()?;
+    Ok(ExplanationRulesPayload {
+        builtin: file.rules,
+        custom,
+        user_rules_path,
+        rule_version: file.rule_version,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Software,
+    Profile,
+    Package,
+}
+
 #[derive(Default)]
 struct Trie<'a> {
     children: HashMap<String, Self>,
     wildcard: Option<Box<Self>>,
     rules: Vec<Rule>,
     software: Vec<&'a SoftwareRecord>,
+    local: Option<&'a crate::software::LocalProduct>,
+    custom: Vec<CustomRule>,
+    container: Option<Container>,
 }
 impl<'a> Trie<'a> {
     fn insert(&mut self, path: &Path) -> &mut Self {
@@ -182,12 +228,23 @@ impl<'a> Trie<'a> {
         for rule in &self.rules {
             let leaf = parts.is_empty() && rule.file == files;
             let file_parent = files && parts.len() == 1 && !rule.file;
-            if leaf || file_parent || rule.mode == Mode::Prefix {
+            if leaf || file_parent || matches!(rule.mode, Mode::Prefix | Mode::ExplainSubtree) {
                 matches.add(rule, rank, leaf);
             }
         }
+        if self.local.is_some() {
+            matches.local = self.local;
+        }
         if !self.software.is_empty() {
             matches.software = Some((&self.software, parts.is_empty() && !files));
+        }
+        if let Some(container) = self.container {
+            matches.container = Some((rank.depth, container));
+        }
+        for rule in &self.custom {
+            if parts.is_empty() || rule.apply_to_children {
+                matches.add_custom(rule, parts.is_empty(), rank.depth);
+            }
         }
         if let Some((part, rest)) = parts.split_first() {
             rank.depth += 1;
@@ -213,6 +270,10 @@ struct Matches<'r, 'a> {
     context: Option<Hit<'r>>,
     protection: Option<Hit<'r>>,
     software: Option<(&'r [&'a SoftwareRecord], bool)>,
+    local: Option<&'a crate::software::LocalProduct>,
+    container: Option<(usize, Container)>,
+    custom: Option<((bool, usize, bool), &'r CustomRule)>,
+    custom_protection: bool,
 }
 impl<'r> Matches<'r, '_> {
     fn add(&mut self, rule: &'r Rule, rank: Rank, leaf: bool) {
@@ -221,8 +282,13 @@ impl<'r> Matches<'r, '_> {
         } else {
             &mut self.context
         };
+        let specificity = |mode| match mode {
+            Mode::Prefix => 0,
+            Mode::ExplainSubtree => 1,
+            _ => 2,
+        };
         if slot.is_none_or(|(old, previous)| {
-            (rank, rule.mode != Mode::Prefix) > (old, previous.mode != Mode::Prefix)
+            (rank, specificity(rule.mode)) > (old, specificity(previous.mode))
         }) {
             *slot = Some((rank, rule));
         }
@@ -232,6 +298,20 @@ impl<'r> Matches<'r, '_> {
             self.protection = Some((rank, rule));
         }
     }
+
+    fn add_custom(&mut self, rule: &'r CustomRule, exact: bool, depth: usize) {
+        let rank = (
+            exact,
+            depth,
+            rule.match_type != CustomMatchType::PathSegment,
+        );
+        if self.custom.is_none_or(|(previous, other)| {
+            (rank, rule.updated_at, &rule.id) > (previous, other.updated_at, &other.id)
+        }) {
+            self.custom = Some((rank, rule));
+        }
+        self.custom_protection |= rule.system_scope == SystemScope::SystemCore;
+    }
 }
 
 pub struct Rules<'a> {
@@ -240,9 +320,20 @@ pub struct Rules<'a> {
     absolute: Trie<'a>,
     drive: Trie<'a>,
     names: HashMap<String, Vec<&'a SoftwareRecord>>,
+    normalized_names: HashMap<String, Vec<&'a SoftwareRecord>>,
+    segments: HashMap<String, Vec<(Vec<String>, CustomRule)>>,
 }
 impl<'a> Rules<'a> {
+    #[cfg(test)]
     pub fn load(catalog: &'a Catalog) -> Result<Self> {
+        Self::with_custom(catalog, Vec::new(), true)
+    }
+
+    pub fn with_custom(
+        catalog: &'a Catalog,
+        custom: Vec<CustomRule>,
+        infer_software: bool,
+    ) -> Result<Self> {
         let file = parse_rules()?;
         let mut result = Self {
             version: file.rule_version,
@@ -250,6 +341,8 @@ impl<'a> Rules<'a> {
             absolute: Trie::default(),
             drive: Trie::default(),
             names: HashMap::new(),
+            normalized_names: HashMap::new(),
+            segments: HashMap::new(),
         };
         for rule in file.rules {
             let mut node = if rule.root == "DriveRoot" {
@@ -268,6 +361,86 @@ impl<'a> Rules<'a> {
             }
             node.rules.push(rule);
         }
+        for rule in custom.into_iter().filter(|rule| rule.enabled) {
+            match rule.match_type {
+                CustomMatchType::PathSegment => {
+                    let parts: Vec<_> = rule.pattern.split('/').map(str::to_lowercase).collect();
+                    result
+                        .segments
+                        .entry(parts[0].clone())
+                        .or_default()
+                        .push((parts, rule));
+                }
+                CustomMatchType::PathPrefix => {
+                    result
+                        .absolute
+                        .insert(Path::new(&rule.pattern.replace('/', "\\")))
+                        .custom
+                        .push(rule);
+                }
+                CustomMatchType::RootPath => {
+                    let mut node = match rule.root.as_deref() {
+                        Some("DriveRoot") => &mut result.drive,
+                        Some(root) if catalog.roots.contains_key(root) => {
+                            result.absolute.insert(&catalog.roots[root])
+                        }
+                        _ => continue,
+                    };
+                    for part in rule.pattern.split('/') {
+                        node = node.children.entry(part.to_lowercase()).or_default();
+                    }
+                    node.custom.push(rule);
+                }
+            }
+        }
+        if infer_software {
+            for (root, kind) in [
+                ("ProgramFiles", Container::Software),
+                ("ProgramFilesX86", Container::Software),
+                ("ProgramData", Container::Software),
+                ("LocalAppData", Container::Software),
+                ("LocalLowAppData", Container::Software),
+                ("RoamingAppData", Container::Software),
+                ("UserProfile", Container::Profile),
+            ] {
+                if let Some(path) = catalog.roots.get(root) {
+                    result.absolute.insert(path).container = Some(kind);
+                }
+            }
+            for (root, child, kind) in [
+                ("ProgramFiles", "WindowsApps", Container::Package),
+                ("LocalAppData", "Packages", Container::Package),
+                ("LocalAppData", "Programs", Container::Software),
+                (
+                    "ProgramFiles",
+                    r"Steam\steamapps\common",
+                    Container::Software,
+                ),
+                (
+                    "ProgramFilesX86",
+                    r"Steam\steamapps\common",
+                    Container::Software,
+                ),
+            ] {
+                if let Some(path) = catalog.roots.get(root) {
+                    result.absolute.insert(&path.join(child)).container = Some(kind);
+                }
+            }
+            for path in [
+                r"SteamLibrary\steamapps\common",
+                r"Steam\steamapps\common",
+                "XboxGames",
+                "Games",
+                "Apps",
+            ] {
+                result.drive.insert(Path::new(path)).container = Some(Container::Software);
+            }
+        }
+        if infer_software {
+            for product in &catalog.local {
+                result.absolute.insert(&product.directory).local = Some(product);
+            }
+        }
         for record in &catalog.records {
             if let Some(location) = &record.location {
                 result.absolute.insert(location).software.push(record);
@@ -276,6 +449,14 @@ impl<'a> Rules<'a> {
                 result
                     .names
                     .entry(record.name.to_lowercase())
+                    .or_default()
+                    .push(record);
+            }
+            let name = normalized_name(&record.name);
+            if !name.is_empty() {
+                result
+                    .normalized_names
+                    .entry(name)
                     .or_default()
                     .push(record);
             }
@@ -322,6 +503,31 @@ impl<'a> Rules<'a> {
                 &mut matches,
             );
         }
+        if !self.segments.is_empty() {
+            for (start, part) in path.components().enumerate() {
+                if !matches!(part, Component::Normal(_)) {
+                    continue;
+                }
+                let Some(patterns) = parts[start]
+                    .as_deref()
+                    .and_then(|key| self.segments.get(key))
+                else {
+                    continue;
+                };
+                for (pattern, rule) in patterns {
+                    let end = start + pattern.len();
+                    if (end == parts.len() || rule.apply_to_children)
+                        && parts.get(start..end).is_some_and(|actual| {
+                            actual.iter().zip(pattern).all(|(actual, expected)| {
+                                actual.as_deref() == Some(expected.as_str())
+                            })
+                        })
+                    {
+                        matches.add_custom(rule, end == parts.len(), end);
+                    }
+                }
+            }
+        }
         let leaf = matches.leaf.map(|(_, rule)| rule);
         let context = matches.context.map(|(_, rule)| rule);
         let protection = matches.protection.map(|(_, rule)| rule);
@@ -342,10 +548,11 @@ impl<'a> Rules<'a> {
         };
         let explicit =
             subject.is_some() && subject.map(|r| r.id.as_str()) == leaf.map(|r| r.id.as_str());
+        let explained_subtree = subject.is_some_and(|rule| rule.mode == Mode::ExplainSubtree);
         let mut out = Attribution::default();
         if let Some(rule) = subject {
             out.purpose_level = Level::Supported;
-            out.purpose = if explicit {
+            out.purpose = if explicit || explained_subtree {
                 rule.purpose
             } else {
                 Purpose::Unknown
@@ -371,7 +578,9 @@ impl<'a> Rules<'a> {
                 software_category: rule.software_category,
                 summary: rule.summary.clone(),
                 impact: rule.impact.clone(),
-                precondition: explicit.then(|| rule.precondition.clone()).flatten(),
+                precondition: (explicit || explained_subtree)
+                    .then(|| rule.precondition.clone())
+                    .flatten(),
             };
             out.evidence.push(self.evidence(
                 "rule",
@@ -401,12 +610,13 @@ impl<'a> Rules<'a> {
             if matches!(out.classification.system_scope, SystemScope::Unknown) {
                 out.classification.system_scope = SystemScope::ThirdParty;
             }
-            let level = if exact && attributes.is_some() && !special {
-                Level::StrongEvidence
-            } else {
-                Level::Supported
-            };
             for record in records.iter().take(8) {
+                let registered = record.sources.iter().any(|source| !registry_hint(source));
+                let level = if exact && attributes.is_some() && !special && registered {
+                    Level::StrongEvidence
+                } else {
+                    Level::Supported
+                };
                 add_candidate(&mut out, record.id.clone(), &record.name, level);
                 for source in record.sources.iter().take(2) {
                     let scope = record
@@ -418,7 +628,11 @@ impl<'a> Rules<'a> {
                         "software",
                         source,
                         record.version.as_deref(),
-                        "位于已登记的软件安装位置。",
+                        if registry_hint(source) {
+                            "位于注册表图标或卸载程序指向的目录。"
+                        } else {
+                            "位于已登记的软件安装位置。"
+                        },
                         &scope,
                     ));
                 }
@@ -426,6 +640,61 @@ impl<'a> Rules<'a> {
             if out.classification.summary.is_empty() {
                 out.classification.summary = "位于已登记的软件安装位置，具体用途需核对。".into();
                 out.classification.impact = "移除可能使应用无法运行或丢失其本地数据。".into();
+            }
+        }
+        // 本地二进制证据不进入注册表匹配表，也不覆盖规则或已登记产品。
+        let local = matches
+            .local
+            .filter(|_| !protected && !special && matches.custom.is_none());
+        let inferred = if let Some(product) = local.filter(|_| out.candidates.is_empty()) {
+            let level = if product.signer.is_some() || product.shortcut.is_some() {
+                Level::Supported
+            } else {
+                Level::Heuristic
+            };
+            add_candidate(
+                &mut out,
+                format!("local:{}", product.name.to_lowercase()),
+                &product.name,
+                level,
+            );
+            if out.classification.system_scope == SystemScope::Unknown {
+                out.classification.system_scope = SystemScope::ThirdParty;
+            }
+            Some(product.name.clone())
+        } else if protected || matches.custom.is_some() {
+            None
+        } else {
+            matches.container.and_then(|(depth, container)| {
+                self.infer_owner(&mut out, path, &parts, depth, container, file)
+            })
+        };
+        if let Some(product) = local {
+            let exe = product.executable.to_string_lossy();
+            out.evidence.push(self.evidence(
+                "exe_product",
+                &exe,
+                product.version.as_deref(),
+                &format!("EXE 声明产品名为「{}」，与上级应用目录一致。", product.name),
+                &product.directory.to_string_lossy(),
+            ));
+            if let Some(link) = &product.shortcut {
+                out.evidence.push(self.evidence(
+                    "shortcut",
+                    &link.to_string_lossy(),
+                    None,
+                    "本机快捷方式指向此程序。",
+                    &exe,
+                ));
+            }
+            if let Some(signer) = &product.signer {
+                out.evidence.push(self.evidence(
+                    "code_signer",
+                    signer,
+                    None,
+                    "Windows 本机签名验证通过，未联网检查证书吊销状态。",
+                    &exe,
+                ));
             }
         }
         let git = !protected && parts.iter().any(|part| part.as_deref() == Some(".git"));
@@ -502,7 +771,8 @@ impl<'a> Rules<'a> {
                         "通常是 Windows 资源管理器的文件夹显示配置。".into();
                     out.classification.impact = "移除可能还原文件夹的自定义图标和显示名称。".into();
                     out.evidence.push(self.evidence("heuristic", "https://learn.microsoft.com/windows/win32/shell/how-to-customize-folders-with-desktop-ini", None, &out.classification.summary, name));
-                } else if out.strategy != Strategy::Protected
+                } else if !explained_subtree
+                    && out.strategy != Strategy::Protected
                     && let Some((purpose, summary, impact)) = heuristic(name, file)
                 {
                     out.purpose = purpose;
@@ -529,6 +799,76 @@ impl<'a> Rules<'a> {
                 }
             }
         }
+        if let Some((_, rule)) = matches.custom {
+            let protected_fields = (
+                out.classification.system_scope,
+                out.classification.junk_class,
+                out.classification.deletability,
+                out.classification.risk_level,
+                out.strategy,
+            );
+            out.purpose = rule.purpose;
+            out.purpose_level = Level::Supported;
+            out.strategy = match rule.deletability {
+                Deletability::DoNotDelete => Strategy::Protected,
+                Deletability::OfficialToolOnly => Strategy::OfficialToolOnly,
+                Deletability::ConditionalDelete | Deletability::Deletable => Strategy::ManualReview,
+                Deletability::Unknown => Strategy::ExplainOnly,
+            };
+            out.classification = Classification {
+                system_scope: rule.system_scope,
+                junk_class: rule.junk_class,
+                deletability: rule.deletability,
+                risk_level: rule.risk_level,
+                software_category: rule.software_category,
+                summary: rule.summary.clone(),
+                impact: rule.impact.clone(),
+                precondition: rule.precondition.clone(),
+            };
+            out.candidates.clear();
+            let key = normalized_name(&rule.software_name);
+            let key = if key.is_empty() {
+                rule.software_name.as_str()
+            } else {
+                &key
+            };
+            add_candidate(
+                &mut out,
+                format!("custom:{key}"),
+                &rule.software_name,
+                Level::Supported,
+            );
+            out.evidence.insert(
+                0,
+                Evidence {
+                    observed: rule.updated_at,
+                    ..self.evidence("custom_rule", &rule.id, None, &rule.summary, &rule.pattern)
+                },
+            );
+            if protected || matches.custom_protection {
+                out.classification.system_scope = SystemScope::SystemCore;
+                out.classification.junk_class = JunkClass::CoreData;
+                out.classification.deletability = Deletability::DoNotDelete;
+                out.classification.risk_level = RiskLevel::Critical;
+                out.strategy = Strategy::Protected;
+            } else if (approved && rule.deletability != Deletability::DoNotDelete)
+                || git
+                || (file
+                    && protected_fields.2 == Deletability::DoNotDelete
+                    && matches!(
+                        parts.last().and_then(Option::as_deref),
+                        Some("ext4.vhdx" | "desktop.ini")
+                    ))
+            {
+                (
+                    out.classification.system_scope,
+                    out.classification.junk_class,
+                    out.classification.deletability,
+                    out.classification.risk_level,
+                    out.strategy,
+                ) = protected_fields;
+            }
+        }
         if special
             && !matches!(
                 out.classification.deletability,
@@ -541,21 +881,30 @@ impl<'a> Rules<'a> {
                 Some("该项带有重解析或离线属性，请先核对目标和同步状态。".into());
             out.strategy = Strategy::Protected;
         }
+        if let Some(name) = inferred.filter(|_| out.purpose == Purpose::Unknown) {
+            out.classification.summary =
+                format!("属于 {name} 的程序或数据目录，内部子项用途可逐步补充。");
+        }
         if out.classification.summary.is_empty() {
             out.classification.summary = "现有路径证据不足以判断具体用途。".into();
+        }
+        if out.classification.impact.is_empty() {
             out.classification.impact = "删除影响待评估，可能丢失数据或影响应用。".into();
             out.classification.risk_level = RiskLevel::Medium;
         }
         for level in [Level::StrongEvidence, Level::Supported, Level::Heuristic] {
-            let mut names = out
+            let mut candidates = out
                 .candidates
                 .iter()
-                .filter(|candidate| candidate.level == level)
-                .map(|c| &c.name);
-            if let Some(first) = names.next() {
+                .filter(|candidate| candidate.level == level);
+            if let Some(first) = candidates.next() {
+                // 登记和规则可能使用不同别名，保留两份证据，仅比较归一后的产品。
                 out.owner_level = if level != Level::Heuristic
-                    && names.any(|name| !name.eq_ignore_ascii_case(first))
-                {
+                    && candidates.any(|other| {
+                        !other.name.eq_ignore_ascii_case(&first.name)
+                            && crate::ownership::identity(&first.id, &first.name).map(|v| v.0)
+                                != crate::ownership::identity(&other.id, &other.name).map(|v| v.0)
+                    }) {
                     out.conflicts
                         .push("多个同等级的软件候选需要人工核对".into());
                     Level::Conflicting
@@ -570,8 +919,205 @@ impl<'a> Rules<'a> {
         {
             out.strategy = Strategy::ManualReview;
         }
+        // 归属只补充说明，不改变风险、清理策略和证据等级。
+        if out.purpose_level == Level::Heuristic
+            && out.owner_level != Level::Conflicting
+            && let Some(owner) = out.candidates.iter().find(|c| c.level == out.owner_level)
+            && let Some((_, name)) = crate::ownership::identity(&owner.id, &owner.name)
+        {
+            let relation = if owner.level == Level::Heuristic {
+                "可能属于"
+            } else {
+                "关联软件为"
+            };
+            out.classification.summary =
+                format!("{relation} {name}。{}", out.classification.summary);
+        }
         out
     }
+
+    fn infer_owner(
+        &self,
+        out: &mut Attribution,
+        path: &Path,
+        parts: &[Option<Cow<'_, str>>],
+        depth: usize,
+        container: Container,
+        file: bool,
+    ) -> Option<String> {
+        let dirs = parts.get(depth..parts.len() - usize::from(file && !parts.is_empty()))?;
+        let first = dirs.first()?.as_deref()?;
+        let second = dirs.get(1).and_then(|part| part.as_deref());
+        let noise = |part: &str| {
+            heuristic(part, false).is_some()
+                || matches!(
+                    part,
+                    "common files"
+                        | "squirreltemp"
+                        | "application data"
+                        | "appdata"
+                        | "packages"
+                        | "programs"
+                        | "users"
+                        | "public"
+                        | "default"
+                        | "default user"
+                        | "all users"
+                        | "windows"
+                        | "windowsapps"
+                        | "system32"
+                        | "syswow64"
+                        | "windows defender"
+                        | "user data"
+                        | "data"
+                        | "config"
+                        | "configuration"
+                        | "settings"
+                        | "bin"
+                        | "lib"
+                        | "logs"
+                        | "dump"
+                        | "crash reports"
+                        | "extensions"
+                        | "plugins"
+                        | "updates"
+                        | "shared"
+                        | "common"
+                        | "content"
+                        | "resources"
+                        | ".git"
+                )
+        };
+        if noise(first)
+            || crate::ownership::generic_path(first)
+            || (first == "microsoft" && second == Some("windows"))
+        {
+            return None;
+        }
+        let mut original = path.components().skip(depth).map(|part| part.as_os_str());
+        let head = original.next()?.to_str()?;
+        let next = original.next().and_then(|part| part.to_str());
+        let (name, alias, matched) = match container {
+            Container::Profile if matches!(first, ".config" | ".cache") => {
+                let product = next.filter(|_| second.is_some_and(|part| !noise(part)))?;
+                (product.to_owned(), None, format!("{head}\\{product}"))
+            }
+            Container::Profile => {
+                let raw = head.strip_prefix('.')?;
+                let name = match first {
+                    ".vscode" => "Visual Studio Code",
+                    ".cursor" => "Cursor",
+                    ".gemini" => "Gemini",
+                    ".cargo" => "Cargo",
+                    ".npm" => "npm",
+                    ".gradle" => "Gradle",
+                    ".m2" => "Maven",
+                    ".docker" => "Docker",
+                    ".ollama" => "Ollama",
+                    ".android" => "Android",
+                    ".conda" => "Conda",
+                    ".rustup" => "rustup",
+                    ".kube" => "Kubernetes",
+                    _ => raw,
+                };
+                (name.to_owned(), Some(raw.to_owned()), head.to_owned())
+            }
+            Container::Package => {
+                let identity = head.split_once('_').map_or(head, |(name, _)| name);
+                let alias = identity
+                    .split_once('.')
+                    .map(|(_, product)| package_name(product));
+                (package_name(identity), alias, head.to_owned())
+            }
+            Container::Software
+                if VENDORS.contains(&first) && second.is_some_and(|part| !noise(part)) =>
+            {
+                let product = next?;
+                (
+                    format!("{head} {product}"),
+                    Some(product.to_owned()),
+                    format!("{head}\\{product}"),
+                )
+            }
+            Container::Software
+                if first == "code"
+                    && depth > 0
+                    && parts[depth - 1].as_deref() == Some("roaming") =>
+            {
+                ("Visual Studio Code".to_owned(), None, head.to_owned())
+            }
+            _ => (head.to_owned(), None, head.to_owned()),
+        };
+        if crate::ownership::generic_path(&name.to_lowercase())
+            || crate::ownership::vendor_only(&name.to_lowercase())
+        {
+            return None;
+        }
+        let key = normalized_name(&name);
+        if key.is_empty() {
+            return None;
+        }
+        let alias_key = alias.as_deref().map(normalized_name);
+        let records = self.normalized_names.get(&key).or_else(|| {
+            alias_key
+                .as_ref()
+                .and_then(|key| self.normalized_names.get(key))
+        });
+        let corroborates = |candidate: &Candidate| {
+            let known = normalized_name(&candidate.name);
+            known == key
+                || alias_key.as_ref() == Some(&known)
+                || (key == "tencentwechat" && known == "微信")
+        };
+        if out.candidates.iter().any(|candidate| {
+            !candidate.id.starts_with("rule:")
+                || !(corroborates(candidate)
+                    || records.is_some_and(|items| {
+                        items.iter().any(|record| {
+                            normalized_name(&record.name) == normalized_name(&candidate.name)
+                        })
+                    })
+                    || first == "jetbrains" && candidate.name == "JetBrains IDE"
+                    || container == Container::Package && candidate.name == "Windows")
+        }) {
+            return None;
+        }
+        out.candidates.clear();
+        let name = if let Some(records) = records {
+            for record in records.iter().take(6) {
+                add_candidate(out, record.id.clone(), &record.name, Level::Supported);
+            }
+            records[0].name.clone()
+        } else {
+            let source = format!("path:{key}");
+            let name = crate::ownership::identity(&source, &name)
+                .filter(|(id, _)| {
+                    id.starts_with("app:jetbrains.")
+                        || id == "app:google.androidstudio"
+                        || id == "app:blackmagic.resolve"
+                })
+                .map_or(name, |(_, title)| title);
+            add_candidate(out, source, &name, Level::Heuristic);
+            name
+        };
+        if out.classification.system_scope == SystemScope::Unknown {
+            out.classification.system_scope = SystemScope::ThirdParty;
+        }
+        let evidence = if records.is_some() {
+            format!("路径段「{matched}」与软件清单中的「{name}」匹配。")
+        } else {
+            format!("根据软件容器下的路径段「{matched}」推断所属软件为「{name}」。")
+        };
+        out.evidence.push(self.evidence(
+            "path_software",
+            "软件容器路径",
+            None,
+            &evidence,
+            &matched,
+        ));
+        Some(name)
+    }
+
     fn evidence(
         &self,
         kind: &str,
@@ -590,6 +1136,75 @@ impl<'a> Rules<'a> {
         }
     }
 }
+
+const VENDORS: &[&str] = &[
+    "blackmagic design",
+    "lenovo",
+    "nvidia",
+    "google",
+    "microsoft",
+    "adobe",
+    "jetbrains",
+    "tencent",
+    "bytedance",
+    "mozilla",
+    "apple",
+    "oracle",
+    "valve",
+    "epic games",
+    "riot games",
+    "nvidia corporation",
+    "amd",
+    "intel",
+    "autodesk",
+    "kingsoft",
+    "baidu",
+    "alibaba",
+    "netease",
+    "mihoyo",
+    "hoyoverse",
+    "electronic arts",
+    "ubisoft",
+    "blizzard entertainment",
+    "asus",
+    "logitech",
+    "razer",
+    "huawei",
+    "xiaomi",
+    "360",
+    "sogou",
+    "feishu",
+    "lark",
+    "anthropic",
+    "openai",
+];
+
+fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn package_name(identity: &str) -> String {
+    let mut name = String::new();
+    let mut previous = ' ';
+    for c in identity.chars() {
+        if c == '.' || c.is_uppercase() && previous.is_lowercase() {
+            name.push(' ');
+        }
+        if c != '.' {
+            name.push(c);
+        }
+        previous = c;
+    }
+    name
+}
+
+fn registry_hint(source: &str) -> bool {
+    source.ends_with(" / DisplayIcon") || source.ends_with(" / UninstallString")
+}
+
 fn is_candidate(value: Deletability) -> bool {
     matches!(
         value,
@@ -711,7 +1326,16 @@ mod tests {
         let classify = |path: &str| rules.explain(Path::new(path), None);
         let cache = r"C:\PROFILE\Local\Google\Chrome\User Data\Default\Cache";
         let at = classify(cache);
-        assert_eq!(at.classification.deletability, Deletability::Deletable);
+        assert_eq!(
+            at.classification.deletability,
+            Deletability::ConditionalDelete
+        );
+        assert_eq!(
+            classify(&format!(r"{cache}\Cache_Data"))
+                .classification
+                .deletability,
+            at.classification.deletability
+        );
         assert_eq!(
             at.classification.software_category,
             SoftwareCategory::Browser
@@ -762,6 +1386,224 @@ mod tests {
             classify(r"E:\project\.git\Cache")
                 .classification
                 .deletability,
+            Deletability::DoNotDelete
+        );
+    }
+
+    #[test]
+    fn appdata_subtree_rules_explain_only_the_documented_boundaries() {
+        let catalog = catalog();
+        let rules = Rules::load(&catalog).unwrap();
+        let yarn = r"C:\Profile\Local\Yarn\Cache\v6";
+        let plugins = r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\plugins";
+        for suffix in ["", r"\package\node_modules\package\dist"] {
+            let out = rules.explain(Path::new(&format!("{yarn}{suffix}")), Some(0));
+            assert_eq!(out.purpose, Purpose::DependencyStore);
+            assert_eq!(out.classification.junk_class, JunkClass::Unknown);
+            assert_eq!(out.classification.deletability, Deletability::Unknown);
+            assert_eq!(out.strategy, Strategy::ExplainOnly);
+            assert!(
+                out.classification
+                    .precondition
+                    .unwrap()
+                    .contains("yarn cache dir")
+            );
+        }
+        for suffix in ["", r"\my-plugin\lib"] {
+            let out = rules.explain(Path::new(&format!("{plugins}{suffix}")), Some(0x400));
+            assert_eq!(out.purpose, Purpose::Program);
+            assert_eq!(out.classification.deletability, Deletability::DoNotDelete);
+        }
+        for path in [
+            r"C:\Profile\Local\Yarn\Cache\v60\package",
+            r"C:\Profile\Local\Yarn\Data\global",
+            r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\plugins-old\lib",
+            r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\options",
+            r"C:\Profile\Local\wsl\unregistered-instance",
+        ] {
+            assert_eq!(
+                rules.explain(Path::new(path), Some(0)).purpose,
+                Purpose::Unknown,
+                "{path}"
+            );
+        }
+        let git = rules.explain(Path::new(&format!(r"{yarn}\package\.git\objects")), Some(0));
+        assert_eq!(git.classification.deletability, Deletability::DoNotDelete);
+        let disk = rules.explain_file(Path::new(&format!(r"{yarn}\package\ext4.vhdx")), Some(0));
+        assert_eq!(disk.classification.deletability, Deletability::DoNotDelete);
+    }
+
+    #[test]
+    fn ai_rules_preserve_state_and_route_model_management_to_official_tools() {
+        let catalog = catalog();
+        let rules = Rules::load(&catalog).unwrap();
+        let builtin = parse_rules().unwrap();
+        let ai_rules: Vec<_> = builtin
+            .rules
+            .iter()
+            .filter(|rule| rule.id.starts_with("ai-"))
+            .collect();
+        assert_eq!(ai_rules.len(), 28);
+        for rule in ai_rules {
+            assert!(
+                matches!(
+                    rule.deletability,
+                    Deletability::DoNotDelete | Deletability::OfficialToolOnly
+                ),
+                "{}",
+                rule.id
+            );
+            assert!(rule.precondition.is_some(), "{}", rule.id);
+        }
+
+        for (path, owner, purpose, deletability) in [
+            (
+                r"C:\Profile\.codex\sessions",
+                "Codex",
+                Purpose::UserData,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.codex\archived_sessions",
+                "Codex",
+                Purpose::UserData,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.ollama\models",
+                "Ollama",
+                Purpose::DependencyStore,
+                Deletability::OfficialToolOnly,
+            ),
+            (
+                r"C:\Profile\.ollama\models\blobs",
+                "Ollama",
+                Purpose::DependencyStore,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\Local\Programs\Ollama",
+                "Ollama",
+                Purpose::Program,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.cache\huggingface\hub",
+                "Hugging Face",
+                Purpose::DependencyStore,
+                Deletability::OfficialToolOnly,
+            ),
+            (
+                r"C:\Profile\.cache\huggingface\hub\models--org--name\snapshots",
+                "Hugging Face",
+                Purpose::DependencyStore,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.cache\huggingface\xet",
+                "Hugging Face",
+                Purpose::Mixed,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\Local\ms-playwright",
+                "Playwright",
+                Purpose::DependencyStore,
+                Deletability::OfficialToolOnly,
+            ),
+            (
+                r"C:\Profile\.cache\torch\hub\checkpoints",
+                "PyTorch",
+                Purpose::DependencyStore,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.cache\whisper",
+                "OpenAI Whisper",
+                Purpose::DependencyStore,
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.cache\modelscope\hub",
+                "ModelScope",
+                Purpose::DependencyStore,
+                Deletability::DoNotDelete,
+            ),
+        ] {
+            let at = rules.explain(Path::new(path), None);
+            assert!(
+                at.candidates
+                    .iter()
+                    .any(|c| normalized_name(&c.name) == normalized_name(owner)),
+                "{path}"
+            );
+            assert_eq!(at.purpose, purpose, "{path}");
+            assert_eq!(at.purpose_level, Level::Supported, "{path}");
+            assert_eq!(at.classification.deletability, deletability, "{path}");
+            assert_eq!(
+                at.strategy,
+                if deletability == Deletability::OfficialToolOnly {
+                    Strategy::OfficialToolOnly
+                } else {
+                    Strategy::Protected
+                },
+                "{path}"
+            );
+            assert!(
+                at.classification
+                    .precondition
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+                "{path}"
+            );
+        }
+        for (path, risk) in [
+            (r"C:\Profile\.codex\config.toml", RiskLevel::High),
+            (r"C:\Profile\.codex\auth.json", RiskLevel::Critical),
+            (r"C:\Profile\.cache\huggingface\token", RiskLevel::Critical),
+        ] {
+            let at = rules.explain_file(Path::new(path), None);
+            assert_eq!(at.purpose, Purpose::Configuration, "{path}");
+            assert_eq!(at.classification.risk_level, risk, "{path}");
+            assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+        }
+        // Descendant names such as Cache and logs must not turn persistent state into cleanup advice.
+        for path in [
+            r"C:\Profile\.codex\sessions\Cache",
+            r"C:\Profile\.codex\archived_sessions\logs",
+            r"C:\Profile\.cache\huggingface\xet\Cache",
+            r"C:\Profile\.cache\torch\hub\checkpoints\Cache",
+            r"C:\Profile\Roaming\Cursor\User\workspaceStorage\Cache",
+        ] {
+            let at = rules.explain(Path::new(path), None);
+            assert_eq!(at.strategy, Strategy::Protected, "{path}");
+            assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+        }
+        for path in [
+            r"C:\Profile\.codex-backup",
+            r"C:\Profile\.ollama-old\models",
+            r"C:\Profile\.cache\huggingface-copy\hub",
+            r"C:\Profile\Local\ms-playwright-other",
+        ] {
+            let at = rules.explain(Path::new(path), None);
+            assert!(
+                at.candidates.iter().all(|c| !c.id.starts_with("rule:ai-")),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            rules
+                .explain(
+                    Path::new(r"C:\Profile\.cache\huggingface\hub\org\repo\snapshots"),
+                    None
+                )
+                .purpose,
+            Purpose::Unknown
+        );
+        let redirected = rules.explain(Path::new(r"C:\Profile\Local\ms-playwright"), Some(0x400));
+        assert_eq!(redirected.strategy, Strategy::Protected);
+        assert_eq!(
+            redirected.classification.deletability,
             Deletability::DoNotDelete
         );
     }
@@ -833,6 +1675,216 @@ mod tests {
         assert_eq!(
             file(r"E:\App\desktop.ini").classification.deletability,
             Deletability::DoNotDelete
+        );
+    }
+
+    #[test]
+    fn local_executable_evidence_is_scoped_and_optional() {
+        let mut catalog = catalog();
+        catalog.local.push(crate::software::LocalProduct {
+            directory: r"D:\Portable\Sample".into(),
+            name: "Sample".into(),
+            version: Some("2.1".into()),
+            signer: Some("Example".into()),
+            executable: r"D:\Portable\Sample\Sample.exe".into(),
+            shortcut: Some(r"C:\Desktop\Sample.lnk".into()),
+        });
+        let path = Path::new(r"D:\Portable\Sample\Cache");
+        let rules = Rules::load(&catalog).unwrap();
+        let found = rules.explain(path, None);
+        assert_eq!(found.owner_level, Level::Supported);
+        assert_eq!(found.candidates[0].id, "local:sample");
+        for kind in ["exe_product", "shortcut", "code_signer"] {
+            assert!(found.evidence.iter().any(|e| e.kind == kind));
+        }
+        assert!(
+            rules
+                .explain(Path::new(r"D:\Portable\Sample Backup"), None)
+                .candidates
+                .is_empty()
+        );
+        let off = Rules::with_custom(&catalog, vec![], false)
+            .unwrap()
+            .explain(path, None);
+        assert!(off.candidates.is_empty());
+        assert_eq!(
+            off.classification.deletability,
+            found.classification.deletability
+        );
+        assert_eq!(off.strategy, found.strategy);
+    }
+
+    #[test]
+    fn software_container_ownership_inherits_to_directories_and_files() {
+        let mut catalog = catalog();
+        catalog
+            .roots
+            .insert("ProgramFiles".into(), r"C:\Program Files".into());
+        catalog
+            .roots
+            .insert("LocalAppData".into(), r"C:\Profile\AppData\Local".into());
+        catalog.roots.insert(
+            "RoamingAppData".into(),
+            r"C:\Profile\AppData\Roaming".into(),
+        );
+        catalog.records.push(SoftwareRecord {
+            id: "installed:webstorm".into(),
+            name: "JetBrains WebStorm".into(),
+            publisher: None,
+            version: None,
+            sources: vec!["fixture".into()],
+            installation: None,
+            location: None,
+        });
+        let rules = Rules::load(&catalog).unwrap();
+        for (path, expected_name, expected_id, level) in [
+            (
+                r"C:\Program Files\JetBrains\WebStorm\bin",
+                "JetBrains WebStorm",
+                "installed:webstorm",
+                Level::Supported,
+            ),
+            (
+                r"C:\Profile\AppData\Local\Google\Chrome\User Data\Default\Cache",
+                "Google Chrome",
+                "path:googlechrome",
+                Level::Heuristic,
+            ),
+            (
+                r"C:\Profile\AppData\Roaming\Tencent\WeChat\WeChat Files",
+                "Tencent WeChat",
+                "path:tencentwechat",
+                Level::Heuristic,
+            ),
+            (
+                r"C:\Profile\.cursor\extensions",
+                "Cursor",
+                "path:cursor",
+                Level::Heuristic,
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_8wekyb3d8bbwe\bin",
+                "Microsoft Windows Terminal",
+                "path:microsoftwindowsterminal",
+                Level::Heuristic,
+            ),
+            (
+                r"C:\Profile\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\TempState",
+                "Microsoft Windows Terminal",
+                "path:microsoftwindowsterminal",
+                Level::Heuristic,
+            ),
+            (
+                r"D:\SteamLibrary\steamapps\common\Example Game\bin",
+                "Example Game",
+                "path:examplegame",
+                Level::Heuristic,
+            ),
+        ] {
+            let file = Path::new(path).join("persisted.bin");
+            for out in [
+                rules.explain(Path::new(path), None),
+                rules.explain_file(&file, None),
+            ] {
+                assert_eq!(out.owner_level, level, "{path}: {:?}", out.candidates);
+                assert_eq!(out.candidates[0].name, expected_name);
+                assert_eq!(out.candidates[0].id, expected_id);
+                assert!(
+                    out.evidence
+                        .iter()
+                        .any(|evidence| evidence.kind == "path_software")
+                );
+            }
+        }
+        for noise in [
+            r"C:\Program Files\Common Files\Shared",
+            r"C:\Profile\AppData\Local\Temp\SquirrelTemp",
+            r"C:\Profile\AppData\Local\Microsoft\Windows\Logs",
+            r"C:\Profile\AppData\Local\Packages",
+            r"C:\Profile\.cache",
+        ] {
+            let at = rules.explain(Path::new(noise), None);
+            assert!(
+                !at.candidates
+                    .iter()
+                    .any(|owner| owner.id.starts_with("path:")),
+                "{noise}"
+            );
+        }
+        let inferred = rules.explain(Path::new(r"C:\Profile\.cursor\extensions"), None);
+        assert_eq!(
+            inferred.classification.system_scope,
+            SystemScope::ThirdParty
+        );
+        assert!(inferred.classification.summary.contains("Cursor"));
+    }
+
+    #[test]
+    fn custom_matching_respects_component_boundaries_and_system_protection() {
+        use crate::settings::Store;
+        use serde_json::json;
+
+        let temp = TestDir::new("custom-matching");
+        let store = Store::new(temp.0.clone());
+        let mut input = json!({
+            "id": "segment", "softwareName": "测试软件", "softwareCategory": "utility",
+            "matchType": "path_segment", "pattern": "Vendor/Tool", "applyToChildren": false,
+            "purpose": "cache", "junkClass": "rebuildable_cache", "deletability": "deletable",
+            "riskLevel": "low", "summary": "自定义缓存", "impact": "缓存会重建",
+        });
+        store
+            .save_rule(serde_json::from_value(input.clone()).unwrap())
+            .unwrap();
+        input["matchType"] = json!("path_prefix");
+        input["pattern"] = json!(r"C:\Profile\Local\Google\Chrome\User Data");
+        input["id"] = json!("browser");
+        store
+            .save_rule(serde_json::from_value(input.clone()).unwrap())
+            .unwrap();
+        input["pattern"] = json!(r"C:\Windows");
+        input["id"] = json!("prefix");
+        input["applyToChildren"] = json!(true);
+        store
+            .save_rule(serde_json::from_value(input.clone()).unwrap())
+            .unwrap();
+        input["id"] = json!("invalid_core");
+        input["systemScope"] = json!("system_core");
+        assert!(
+            store
+                .save_rule(serde_json::from_value(input).unwrap())
+                .is_err()
+        );
+        let catalog = catalog();
+        let rules = Rules::with_custom(&catalog, store.custom_rules().unwrap(), true).unwrap();
+        let classify = |path: &str| rules.explain(Path::new(path), None);
+        assert_eq!(
+            classify(r"D:\Work\VENDOR\tool").candidates[0].name,
+            "测试软件"
+        );
+        assert!(classify(r"D:\Work\Vendor\ToolBox").candidates.is_empty());
+        assert!(
+            rules
+                .explain_file(Path::new(r"D:\Work\Vendor\Tool\index.bin"), None)
+                .candidates
+                .is_empty()
+        );
+        let protected = classify(r"C:\Windows\System32\Example");
+        assert_eq!(protected.candidates[0].name, "测试软件");
+        assert_eq!(
+            protected.classification.system_scope,
+            SystemScope::SystemCore
+        );
+        assert_eq!(
+            protected.classification.deletability,
+            Deletability::DoNotDelete
+        );
+        assert_eq!(protected.strategy, Strategy::Protected);
+        assert!(classify(r"C:\WindowsExtra").candidates.is_empty());
+        let browser = classify(r"C:\Profile\Local\Google\Chrome\User Data");
+        assert_eq!(browser.classification.deletability, Deletability::Deletable);
+        assert_eq!(
+            browser.classification.software_category,
+            SoftwareCategory::Utility
         );
     }
 

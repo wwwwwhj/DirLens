@@ -1,4 +1,6 @@
+mod local;
 use crate::model::*;
+pub use local::LocalProduct;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -37,7 +39,11 @@ pub struct SoftwareRecord {
 pub struct Catalog {
     pub observed: u64,
     pub records: Vec<SoftwareRecord>,
+    #[serde(skip)]
+    pub local: Vec<LocalProduct>,
     pub limitations: Vec<String>,
+    #[serde(skip)]
+    pub incomplete: bool,
     #[serde(skip)]
     pub roots: BTreeMap<String, PathBuf>,
 }
@@ -75,6 +81,13 @@ pub fn path_matches(path: &Path, rule: &Path, descendants: bool) -> bool {
         }
     }
     descendants || parts.next().is_none()
+}
+
+pub fn path_key(path: &Path) -> String {
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .to_lowercase()
 }
 
 fn known(id: &GUID) -> Option<PathBuf> {
@@ -145,7 +158,108 @@ fn location(path: PathBuf) -> Option<PathBuf> {
             .all(|p| !matches!(p, Component::ParentDir)))
     .then_some(path)
 }
-pub fn collect() -> Catalog {
+
+fn registry_location(raw: &str, icon: bool, roots: &BTreeMap<String, PathBuf>) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let icon_tail = |tail: &str| {
+        let tail = tail.trim();
+        tail.is_empty()
+            || tail
+                .strip_prefix(',')
+                .is_some_and(|n| n.trim().parse::<i32>().is_ok())
+    };
+    let (file, tail) = if let Some(quoted) = raw.strip_prefix('"') {
+        quoted.split_once('"')?
+    } else {
+        // Spaces inside an unquoted path are ambiguous unless the suffix looks like options.
+        let lower = raw.to_ascii_lowercase();
+        let end = lower.match_indices('.').find_map(|(start, _)| {
+            [".exe", ".dll", ".ico"].into_iter().find_map(|extension| {
+                let tail = lower[start..].strip_prefix(extension)?;
+                let valid = if icon {
+                    icon_tail(tail)
+                } else {
+                    extension == ".exe"
+                        && (tail.is_empty()
+                            || tail.starts_with(char::is_whitespace)
+                                && tail.trim_start().starts_with(['/', '-']))
+                };
+                valid.then_some(start + extension.len())
+            })
+        })?;
+        raw.split_at(end)
+    };
+    if (icon && !icon_tail(tail))
+        || (!icon && !tail.is_empty() && !tail.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    if !valid_absolute_path(file) {
+        return None;
+    }
+    let file = Path::new(file);
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    if ext != "exe" && !(icon && matches!(ext.as_str(), "ico" | "dll")) {
+        return None;
+    }
+    if !matches!(file.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        || !file.is_absolute()
+        || matches!(
+            file.file_stem()?.to_str()?.to_ascii_lowercase().as_str(),
+            "msiexec"
+                | "cmd"
+                | "powershell"
+                | "powershell_ise"
+                | "pwsh"
+                | "rundll32"
+                | "wscript"
+                | "cscript"
+        )
+    {
+        return None;
+    }
+    install_location(file.parent()?.to_owned(), roots)
+}
+
+fn install_location(path: PathBuf, roots: &BTreeMap<String, PathBuf>) -> Option<PathBuf> {
+    let parent = location(path)?;
+    if !matches!(parent.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return None;
+    }
+    if parent
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .any(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "windows" | "system32" | "syswow64"
+            )
+        })
+        || roots
+            .values()
+            .any(|root| path_matches(&parent, root, false))
+        || ["Windows", "System"]
+            .iter()
+            .filter_map(|name| roots.get(*name))
+            .any(|root| path_matches(&parent, root, true))
+        || [
+            ("LocalAppData", "Programs"),
+            ("LocalAppData", "Packages"),
+            ("ProgramFiles", "WindowsApps"),
+            ("ProgramFiles", "Common Files"),
+            ("ProgramFilesX86", "Common Files"),
+        ]
+        .iter()
+        .filter_map(|(root, name)| roots.get(*root).map(|path| path.join(name)))
+        .any(|root| path_matches(&parent, &root, false))
+    {
+        return None;
+    }
+    Some(parent)
+}
+
+pub fn collect(infer_software: bool) -> Catalog {
     let mut catalog = Catalog {
         observed: now(),
         ..Default::default()
@@ -192,6 +306,7 @@ pub fn collect() -> Catalog {
         }
     }
     let uninstall = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+    let root_warnings = catalog.limitations.len();
     let mut records = BTreeMap::new();
     for (hive, user) in [
         (HKEY_LOCAL_MACHINE, "HKLM / 系统"),
@@ -241,11 +356,30 @@ pub fn collect() -> Catalog {
                 };
                 let publisher = record.text(w!("Publisher"));
                 let version = record.text(w!("DisplayVersion"));
-                let path = record
-                    .value(w!("InstallLocation"))
-                    .and_then(|raw| location(PathBuf::from(raw)));
+                let mut path = record.value(w!("InstallLocation")).and_then(|raw| {
+                    install_location(
+                        PathBuf::from(raw.to_str()?.trim().trim_matches('"')),
+                        &catalog.roots,
+                    )
+                });
+                let mut location_source = "";
+                if path.is_none() {
+                    for (key, label, icon) in [
+                        (w!("DisplayIcon"), " / DisplayIcon", true),
+                        (w!("UninstallString"), " / UninstallString", false),
+                    ] {
+                        if let Some(found) = record
+                            .text(key)
+                            .and_then(|raw| registry_location(&raw, icon, &catalog.roots))
+                        {
+                            path = Some(found);
+                            location_source = label;
+                            break;
+                        }
+                    }
+                }
                 let subkey = String::from_utf16_lossy(&buf[..len as usize]);
-                let source = format!("{user} / {label} 位 / Uninstall\\{subkey}");
+                let source = format!("{user} / {label} 位 / Uninstall\\{subkey}{location_source}");
                 let signature = format!(
                     "{}\0{}\0{}\0{}",
                     name.to_lowercase(),
@@ -299,7 +433,9 @@ pub fn collect() -> Catalog {
                         .InstalledLocation()
                         .and_then(|p| p.Path())
                         .ok()
-                        .and_then(|p| location(PathBuf::from(OsString::from_wide(&p))));
+                        .and_then(|p| {
+                            install_location(PathBuf::from(OsString::from_wide(&p)), &catalog.roots)
+                        });
                     catalog.records.push(SoftwareRecord {
                         id: format!("package:{full}"),
                         name: name.to_string_lossy(),
@@ -323,6 +459,9 @@ pub fn collect() -> Catalog {
                 error.code().0
             )),
         }
+        if infer_software {
+            catalog.local = local::collect(&catalog);
+        }
         unsafe {
             CoUninitialize();
         }
@@ -331,6 +470,7 @@ pub fn collect() -> Catalog {
             .limitations
             .push(format!("MSIX/AppX COM 初始化失败 ({:#x})", init.0));
     }
+    catalog.incomplete = catalog.limitations.len() > root_warnings || catalog.records.is_empty();
     catalog.records.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -341,4 +481,63 @@ pub fn collect() -> Catalog {
         .limitations
         .push("仅系统登记和当前用户包。缺少登记或安装位置无法判定卸载、残留或归属。".into());
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_fallback_extracts_application_directories_and_rejects_shared_roots() {
+        let roots = BTreeMap::from([
+            ("Windows".into(), PathBuf::from(r"C:\Windows")),
+            ("ProgramFiles".into(), PathBuf::from(r"C:\Program Files")),
+            (
+                "LocalAppData".into(),
+                PathBuf::from(r"C:\Profile\AppData\Local"),
+            ),
+        ]);
+        for path in [
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Profile\AppData\Local\Programs",
+            r"\\server\share\app",
+        ] {
+            assert!(install_location(path.into(), &roots).is_none());
+        }
+        for (source, icon, expected) in [
+            (
+                r#""C:\Program Files\Demo\demo.exe",0"#,
+                true,
+                r"C:\Program Files\Demo",
+            ),
+            (
+                r"C:\Program Files\Demo\uninstall.exe /quiet",
+                false,
+                r"C:\Program Files\Demo",
+            ),
+            (r"D:\Apps\Demo\icon.dll,-3", true, r"D:\Apps\Demo"),
+        ] {
+            assert_eq!(
+                registry_location(source, icon, &roots),
+                Some(expected.into())
+            );
+        }
+        for (source, icon) in [
+            ("msiexec.exe /x {guid}", false),
+            (r#""C:\Windows\System32\msiexec.exe" /x {guid}"#, false),
+            (r"D:\system32\app.ico,0", true),
+            (r"D:\Apps\cmd.exe /c something", false),
+            (r"D:\Apps\PowerShell.exe -Command something", false),
+            (r"C:\Program Files\demo.exe", true),
+            (r"C:\Profile\AppData\Local\Programs\demo.exe", true),
+            (r"C:\Widgets\..\demo.exe,0", true),
+            (r"C:\tool.exe", false),
+        ] {
+            assert!(
+                registry_location(source, icon, &roots).is_none(),
+                "{source}"
+            );
+        }
+    }
 }

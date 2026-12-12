@@ -17,6 +17,10 @@ if (!output.toLowerCase().startsWith(resolve('.work').toLowerCase() + '\\')) {
 mkdirSync(output);
 const home = join(output, 'app-data');
 mkdirSync(home);
+// 固定隔离配置，手动补算步骤不能与自动任务争用同一个快照。
+const settingsHome = mode === 'fixture' ? join(home, 'fixture-only') : home;
+if (settingsHome !== home) mkdirSync(settingsHome);
+writeFileSync(join(settingsHome, 'settings.json'), JSON.stringify({theme: 'light', autoRollupSizes: false, showFiles: true, inspectorOpen: true}));
 const RESULT = join(output, 'flow.json');
 const test = {mode, fixtures: mode === 'fixture', results: {}, host: {node: process.version, platform: process.platform, arch: process.arch}};
 let child, socket, sampler;
@@ -284,7 +288,18 @@ try {
   if (mode === 'fixture') {
     await seek('.grid-marker button', '加载更多子目录');
     assert(await click('.grid-marker button', '加载更多子目录'));
-    await seek(nameSelector, `${branch.path}\\子目录 128`, 'title');
+    const secondPagePath = branch.path + '\\子目录 128';
+    await interactPath(secondPagePath);
+    await until(() => js((path) => document.querySelector('.selected-heading .path')?.title === path &&
+      Boolean(document.querySelector('#note-text')), secondPagePath), '第二页目录详情未显示');
+    assert(await fill('#note-text', '第二页标注'));
+    assert(await click('.annotation button[type=submit]'));
+    await until(async () => (await latest()).revision > snap.revision, '第二页标注未保存');
+    snap = await latest();
+    await until(() => js((path) => document.querySelector('[aria-selected=true] .row-name')?.title === path &&
+      document.querySelector('#note-text')?.value === '第二页标注' && !document.querySelector('.draft-info'),
+      secondPagePath), '保存后未恢复第二页选中行和标注');
+    test.results.secondPageSelection = true;
   }
   await interactPath(branchFile.path);
   assert.equal(await js(() => document.querySelector('[data-kind=file][aria-selected=true]')?.dataset.depth), '1');
@@ -320,25 +335,25 @@ try {
     const rendered = await js(() => document.querySelectorAll('[data-virtual-row]').length);
     assert(rendered > 0 && rendered < 40);
     test.results.virtualized = {snapshotDirectories: snap.count, mountedRows: rendered};
-    assert(await click('[aria-label="全部收起"]'));
+    assert(await click('.collapse-all'));
     await interactPath(`${scope}合成测试目录 000002`, true);
     await seek('.grid-marker button', '加载更多文件（已载 100 / 共 105）');
     assert(await click('.grid-marker button', '加载更多文件'));
     await seek(nameSelector, '历史记录 104.log');
-    assert(await click('[aria-label="全部收起"]'));
+    assert(await click('.collapse-all'));
     await interactPath(branch.path, true);
     await interactPath(branch.path);
     await screenshot('fixture-tree-light.png');
   }
-  assert(await click('[aria-label="详情面板"]'));
-  assert.equal(await js(() => Boolean(document.querySelector('#details'))), false);
-  assert(await click('[aria-label="详情面板"]'));
+  assert(await click('.panel-toggle'));
+  await until(() => js(() => document.querySelector('#details')?.hidden), '详情面板未关闭');
+  assert(await click('.panel-toggle'));
   assert(await setTheme());
   await until(async () => await theme() === 'dark', '深色模式未启用');
   if (mode === 'fixture') await screenshot('fixture-tree-dark.png');
   if (mode === 'real') {
     assert(await click('[aria-label="视图"] button', '垃圾与缓存'));
-    await until(async () => (await text('.summary-size')).includes('顶层候选估算'), '分类汇总未显示');
+    await until(async () => (await text('.classification-size')).includes('顶层候选估算'), '分类汇总未显示');
     const junk = await page(snap, {...view, mode: 'junk', sort: 'largest'});
     assert(snap.sizeIndexed && junk.rows.length > 0 && junk.rows[0].bytes !== null);
     await until(() => js((path) => document.querySelector('[role="grid"] .row-name')?.title === path,
@@ -354,8 +369,9 @@ try {
     };
     await screenshot('real-junk-dark.png');
     assert(await click('[aria-label="视图"] button', '按软件'));
-    await until(() => js(() => Boolean(document.querySelector('.catalog-list button'))), '软件清单未显示');
-    assert(await click('.catalog-list button'));
+    assert(await click('.catalog-registration summary'));
+    await until(() => js(() => Boolean(document.querySelector('.catalog-list button:enabled'))), '软件清单未显示');
+    assert(await click('.catalog-list button:enabled'));
     await until(() => text('[role="grid"]'), '关联软件结果未显示');
     assert(await click('[aria-label="视图"] button', '待解释'));
     await until(() => js(() => Boolean(document.querySelector('[role="grid"]'))), '待解释视图未切换');
@@ -386,7 +402,7 @@ try {
   test.results.filterUiMs = Math.round(performance.now() - filterAt);
   assert(await click('.clear-filter'));
   await waitTree();
-  assert(await click('[aria-label="全部收起"]') || await waitTree());
+  assert(await click('.collapse-all') || await waitTree());
   await interactPath(branch.path);
   await until(() => js(() => Boolean(document.querySelector('#note-text'))), '目录标注未显示');
   let preview;

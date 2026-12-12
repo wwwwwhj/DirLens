@@ -1,7 +1,8 @@
 import type {
   CleanupItemState, Deletability, JunkClass, Level, Purpose, RiskLevel, SoftwareCategory, Strategy,
-  SystemScope,
+  MatchType, PercentBasis, Sort, SystemScope, Unit,
 } from './ipc';
+export type {PercentBasis, Unit} from './ipc';
 
 export const zh = {
   purpose: {
@@ -24,6 +25,15 @@ export const zh = {
     conflicting: '存在冲突',
     unknown: '未知',
   } satisfies Record<Level, string>,
+  sort: {
+    largest: '占用从大到小', smallest: '占用从小到大',
+    name: '名称 A→Z', name_desc: '名称 Z→A', deletability: '可清理优先',
+  } satisfies Record<Sort, string>,
+  unit: {auto: '自动', GB: 'GB', MB: 'MB', KB: 'KB', B: 'B'} satisfies Record<Unit, string>,
+  percentBasis: {parent: '占父目录', volume: '占磁盘已用'} satisfies Record<PercentBasis, string>,
+  matchType: {
+    root_path: '已知根目录 + 路径', path_segment: '连续路径段', path_prefix: '绝对路径前缀',
+  } satisfies Record<MatchType, string>,
   strategy: {
     protected: '保护范围',
     official_tool_only: '如需维护，请使用官方工具',
@@ -92,6 +102,7 @@ export const zh = {
     unknown: '未能核实',
   } satisfies Record<CleanupItemState, string>,
   cleanupReason: {
+    cancelled: '已取消', volume_changed: '磁盘已变化', database_busy: '缓存正忙', database: '缓存读取失败',
     protected: '保护目录', conflict: '归因冲突', annotation: '用户标注排除',
     outside_rule: '路径不在规则范围', unknown: '用途未知', locked_or_unreadable: '占用或无法访问',
     special_file: '特殊文件或链接', unreadable: '元数据不可用', not_owner: '当前用户不是所有者',
@@ -100,10 +111,12 @@ export const zh = {
     unsupported_volume: '卷类型未支持', case_sensitive: '目录区分大小写',
     in_use: '文件正在使用', missing: '文件已不存在', identity_changed: '文件身份或元数据已变化',
     recycle_unavailable: 'Windows 未授权回收此项', recycle_evidence_missing: '缺少回收站项证据',
-    recycle_capacity: '回收站剩余配额无法确认或不足', recycle_settings: '无法核对回收站设置',
+    recycle_capacity_unknown: '无法确认回收站配额，请在回收站属性中为该卷设置自定义大小后重试',
+    recycle_capacity: '回收站剩余配额不足', recycle_settings: '无法核对回收站设置',
     plan_expired: '计划已过期', plan_snapshot_stale: '快照已变化', cleanup_init: '无法初始化回收任务',
   },
   provider: {
+    reply_window: '无法创建索引回复窗口',
     ready: '已连接',
     fixture: '开发模式 · 合成数据',
     loading: '索引加载中',
@@ -123,7 +136,7 @@ export const zh = {
     identity_unknown: '目录身份未知',
   },
   coverage: '覆盖当前 Everything 索引可见范围。排除项、未索引卷和采集期间的变化可能造成缺项。',
-  size: {indexed: '索引逻辑大小', rolled_up: '从文件索引汇总', not_indexed: '大小未索引'},
+  size: {indexed: '索引逻辑大小', rolled_up: '从文件索引汇总', partial: '部分估算，可能未计入全部文件', not_indexed: '大小未索引'},
   sizeSource: {
     everything_folder_index: 'Everything 目录索引',
     everything_file_rollup: 'Everything 文件汇总',
@@ -131,8 +144,13 @@ export const zh = {
   },
   evidence: {
     known_folder: '系统已知目录',
+    custom_rule: '自定义规则',
+    path_software: '路径识别',
     rule: '用途规则',
     software: '软件登记',
+    exe_product: '程序版本信息',
+    shortcut: '快捷方式目标',
+    code_signer: '签名发布者',
     name_hint: '名称线索',
     heuristic: '路径启发式',
     user: '用户标注',
@@ -144,8 +162,14 @@ export const date = (value: number) => dateTime.format(value);
 const integer = new Intl.NumberFormat('zh-CN');
 export const count = (value: number | bigint) => integer.format(value);
 const divisors = {GB: 1024n ** 3n, MB: 1024n ** 2n, KB: 1024n, B: 1n};
-export type Unit = keyof typeof divisors | 'auto';
-export type PercentBasis = 'parent' | 'volume';
+export function options<T extends string>(dict: Record<T, string>) {
+  return (Object.keys(dict) as T[]).map((value) => ({value, label: dict[value]}));
+}
+
+export function ownerLevel(level: Level, candidateId?: string, pathEvidence = false) {
+  return level === 'heuristic' && (candidateId?.startsWith('path:') || pathEvidence) ?
+    zh.evidence.path_software : zh.level[level];
+}
 
 function decimal(numerator: bigint, denominator: bigint) {
   const rounded = (numerator * 100n + denominator / 2n) / denominator;
@@ -155,11 +179,12 @@ function decimal(numerator: bigint, denominator: bigint) {
 
 export function formatBytes(value: string | null, unit: Unit = 'auto') {
   if (value === null) return '--';
-  const n = BigInt(value);
+  const raw = BigInt(value);
+  const n = raw < 0n ? -raw : raw;
   const target = unit === 'auto' ?
     (Object.keys(divisors) as (keyof typeof divisors)[]).find((key) => n >= divisors[key]) ?? 'B' :
     unit;
-  return `${target === 'B' ? count(n) : decimal(n, divisors[target])} ${target}`;
+  return `${raw < 0n ? '-' : ''}${target === 'B' ? count(n) : decimal(n, divisors[target])} ${target}`;
 }
 
 export function formatPercent(part: string | null, total: string | null) {
@@ -168,13 +193,20 @@ export function formatPercent(part: string | null, total: string | null) {
 }
 
 export function percentWidth(part: string | null, total: string | null) {
-  if (part === null || total === null || BigInt(total) === 0n) return 0;
+  if (part === null || total === null || BigInt(total) <= 0n || BigInt(part) <= 0n) return 0;
   const ratio = BigInt(part) * 10_000n / BigInt(total);
   return Number(ratio > 10_000n ? 10_000n : ratio) / 100;
+}
+
+export function percentHint(part: string | null, total: string | null, basis: string) {
+  if (part === null) return '此项大小未索引';
+  if (total === null) return `${basis}大小未知，无法计算占比`;
+  if (BigInt(total) === 0n) return `${basis}大小为 0，无法计算占比`;
+  return undefined;
 }
 export function errorText(issue: unknown) {
   if (issue && typeof issue === 'object' && 'detail' in issue && typeof issue.detail === 'string') {
     return issue.detail;
   }
-  return String(issue);
+  return issue instanceof Error ? issue.message : String(issue);
 }

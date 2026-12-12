@@ -24,6 +24,23 @@ impl Format {
         }
     }
 }
+// 旧接口用空数组代表全快照。文件有独立的参数类型，不能回落到这个默认值。
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Selection {
+    Directories(Vec<i64>),
+    File(FileSelection),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileSelection {
+    pub parent_id: Option<i64>,
+    pub path: String,
+    pub sort: FileSort,
+    pub offset: u32,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Export {
@@ -62,17 +79,10 @@ pub fn export(
         }
         Ok(info)
     })?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .map_err(|e| Error::new("export_target", format!("报告需要新的本地文件名 ({e})")))?;
-
-    let result = (|| {
+    write_report(target, |output| {
         let meta = serde_json::json!({"snapshot": info, "coverage": db::COVERAGE, "reportedAt": now(), "selection": if all { "snapshot" } else { "selected" }});
         let mut count = 0;
         let mut last = 0;
-        let output = BufWriter::new(file);
         let mut output = match format {
             Format::Json => {
                 let mut output = output;
@@ -126,7 +136,7 @@ pub fn export(
                 break;
             }
             last = *ids.last().expect("non-empty batch");
-            let nodes = db.call(move |conn| {
+            let nodes = db.read(move |conn| {
                 if db::snapshot(conn, id)?.revision != revision {
                     return Err(Error::new("snapshot_stale", "导出时快照或标注发生变化"));
                 }
@@ -179,7 +189,7 @@ pub fn export(
                 Err(Error::new("snapshot_stale", "导出时快照或标注发生变化"))
             }
         })?;
-        let mut output = match output {
+        let output = match output {
             Writer::Csv(csv) => csv
                 .into_inner()
                 .map_err(|e| Error::new("io", e.to_string()))?,
@@ -188,6 +198,79 @@ pub fn export(
                 output
             }
         };
+        Ok((output, count))
+    })
+}
+
+pub fn export_file(
+    service: &crate::service::Service,
+    id: i64,
+    revision: u32,
+    selected: FileSelection,
+    format: Format,
+    target: &Path,
+) -> Result<Export> {
+    // 文件来自实时索引。保存对话框打开期间排序位置可能已经变化，必须核对路径。
+    let page =
+        service.directory_files(id, selected.parent_id, selected.sort, selected.offset, 1)?;
+    let file = page
+        .rows
+        .into_iter()
+        .next()
+        .filter(|row| row.path == selected.path)
+        .ok_or_else(|| Error::new("file_changed", "文件列表已变化，请刷新后重新选择文件"))?;
+    let info = service.db.call(move |conn| db::snapshot(conn, id))?;
+    if !info.current || info.state != "complete" || info.revision != revision {
+        return Err(Error::new("snapshot_stale", "快照已变化，请重新选择文件"));
+    }
+    write_report(target, |mut output| {
+        match format {
+            Format::Json => {
+                let data = serde_json::json!({
+                    "metadata": {"snapshot": info, "selection": "file", "reportedAt": now(),
+                        "coverage": "所选文件的实时索引信息，不包含文件内容。"},
+                    "files": [file]
+                });
+                serde_json::to_writer(&mut output, &data)?;
+            }
+            Format::Csv => {
+                let mut csv = csv::Writer::from_writer(&mut output);
+                let class = &file.attribution.classification;
+                csv.write_record([
+                    "文件路径",
+                    "索引逻辑大小（字节）",
+                    "大小状态",
+                    "作用说明",
+                    "删除影响",
+                    "文件证据 JSON",
+                ])?;
+                csv.write_record([
+                    csv_cell(&file.path),
+                    file.bytes.unwrap_or_default(),
+                    file.size_state.to_owned(),
+                    csv_cell(&class.summary),
+                    csv_cell(&class.impact),
+                    serde_json::to_string(&file.attribution)?,
+                ])?;
+                csv.flush()?;
+            }
+        }
+        Ok((output, 1))
+    })
+}
+
+fn write_report(
+    target: &Path,
+    write: impl FnOnce(BufWriter<fs::File>) -> Result<(BufWriter<fs::File>, u32)>,
+) -> Result<Export> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| Error::new("export_target", format!("报告需要新的本地文件名 ({e})")))?;
+
+    let result = (|| {
+        let (mut output, count) = write(BufWriter::new(file))?;
         output.flush()?;
         output.get_ref().sync_all()?;
         Ok(Export {
@@ -195,7 +278,6 @@ pub fn export(
             count,
         })
     })();
-
     if result.is_err() {
         let _ = fs::remove_file(target);
     }
@@ -238,6 +320,46 @@ mod tests {
             assert!(super::csv_cell(cell).starts_with('\''));
         }
         assert_eq!(super::csv_cell("C:\\目录"), "C:\\目录");
+    }
+
+    #[test]
+    fn single_file_export_checks_the_index_and_never_expands_to_all() {
+        let temp = TestDir::new("file-report");
+        let service =
+            crate::service::Service::new(temp.0.clone(), temp.0.join("missing.dll"), true).unwrap();
+        let info = service
+            .db
+            .call(|conn| {
+                let id = db::begin(conn, "C:\\", db::SOURCE, false, false, None)?;
+                db::finish(conn, id, "complete")
+            })
+            .unwrap();
+        let save = |offset, format: Format| {
+            let selection = serde_json::from_value(serde_json::json!({
+                "parentId": null, "path": "C:\\b.bin", "offset": offset, "sort": "NAME_ASC"
+            }))
+            .unwrap();
+            let Selection::File(file) = selection else {
+                panic!("文件不能解释为目录列表")
+            };
+            let target = temp.0.join(format!("single.{}", format.extension()));
+            export_file(&service, info.id, info.revision, file, format, &target).map(|_| target)
+        };
+        assert_eq!(save(0, Format::Json).unwrap_err().code, "file_changed");
+        let output = save(1, Format::Json).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(data["metadata"]["selection"], "file");
+        assert_eq!(data["files"].as_array().unwrap().len(), 1);
+        assert_eq!(data["files"][0]["path"], "C:\\b.bin");
+        assert!(data.get("directories").is_none());
+        let output = save(1, Format::Csv).unwrap();
+        let mut csv = csv::Reader::from_path(output).unwrap();
+        let rows = csv
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&rows[0][0], "C:\\b.bin");
     }
 
     #[test]

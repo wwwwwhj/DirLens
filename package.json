@@ -1,6 +1,6 @@
 {
   "name": "folder-inspector",
-  "version": "0.1.0",
+  "version": "0.7.4",
   "private": true,
   "type": "module",
   "scripts": {"dev": "vite", "typecheck": "tsc --noEmit", "build": "tsc --noEmit && vite build", "tauri": "tauri"},

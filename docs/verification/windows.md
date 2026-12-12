@@ -1,4 +1,4 @@
-# Windows V0.2 验收矩阵
+# Windows V0.7.4 验收矩阵
 
 使用同一台 Windows x64 电脑的普通用户桌面启动应用与 Everything 完整版默认实例。机器需要已有 WebView2 Runtime、Rust MSVC 工具链、`node_modules` 和离线 Cargo 缓存。验收数据和报告写入仓库 `.work/`，测试完保留少量截图和汇总，清理本轮的解包、报告、WebView2 状态及 SQLite 目录。
 
@@ -12,7 +12,7 @@
 ## 离线构建和原生测试
 
 ```powershell
-$env:CARGO_HOME = 'E:\codespace\self\shit-clean\.work\build-cargo'
+$env:CARGO_HOME = (Resolve-Path .work/build-cargo).Path
 $env:npm_config_offline = 'true'
 $env:npm_config_cache = (Resolve-Path .work/npm).Path
 npm run typecheck

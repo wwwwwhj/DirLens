@@ -256,6 +256,8 @@ fn recycle_available(item: &PlanItem) -> std::result::Result<(), &'static str> {
     match capacity {
         Some(mib) if used + needed <= u128::from(mib) * 1024 * 1024 => Ok(()),
         None if bin.i64NumItems == 0 && item.logical_bytes <= 1024 * 1024 => Ok(()),
+        // 缺省配额不能从卷容量可靠推断，避免在无提示的情况下挤出已有回收项。
+        None => Err("recycle_capacity_unknown"),
         _ => Err("recycle_capacity"),
     }
 }
@@ -299,10 +301,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         if !item
             .as_ref()
             .and_then(|item| shell_path(item, SIGDN_FILESYSPATH))
-            .is_some_and(|path| {
-                path.as_os_str()
-                    .eq_ignore_ascii_case(self.item.path.as_os_str())
-            })
+            .is_some_and(|path| crate::software::path_matches(&path, &self.item.path, false))
         {
             return reject("identity_changed", E_ACCESSDENIED);
         }

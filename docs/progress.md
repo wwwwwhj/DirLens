@@ -1,4 +1,22 @@
-# V0.1 实施与验收进度
+# 目录说明器实施与验收进度
+
+## 2026-12-13 · V0.7.4 复审修订
+
+针对 2843afa 复审。多步读取在同一 SQLite 事务内完成，目录翻页按新版本的游标恢复。软件占用按原始路径区分大小写，增长按产品 ID 分组。目录列表保留路径识别标记。采集任务异常退出时将采集中快照标记为失败。
+
+本轮 Rust 测试 44 项通过，5 项默认忽略。全目标 Clippy 严格检查和前端构建通过。Windows 10 万目录合成验收通过，新增检查覆盖第 129 个子目录保存标注后的选中行和详情恢复。未运行真实 Everything、回收站和安装器流程。
+
+## 2026-12-13 · V0.7.4 审查修订
+
+基于提交 07101e6，统一快照增长与软件占用的候选裁决，修正目录采集截断、补算大小写冲突、跨页选择、预览过期和路径定位。重新识别使用独立写连接，保留事务回滚。Windows 验收流程使用隔离设置，关闭自动补算以验证手动流程。
+
+补充包移除了开发机专用 npm 路径，Codex 运行时父目录以 followup 包为准。下方历史验收数量仅对应当时版本。回收站缺少显式配额时继续保守限制，原因和处理方法见 README。
+
+本次验证通过前端生产构建、Rust 41 项测试和 Clippy 全目标零警告检查。另有 5 项默认忽略的实机或交互测试未运行。Windows 调试版使用 100,000 条合成目录完成手动补算、分页、主题切换、标注保存、取消与重启恢复，结果为 `PASS_LOGIC_ONLY`。本轮未验证真实 Everything、原生回收与安装卸载。34 个命令在构建清单、注册表、窗口权限和前端调用中一致。362 条内置规则与 199 条补充规则的 ID 无重复。
+
+保留已核验的版本限定路径，避免扩大到未经核验的版本。补充包与内置包有三个目标重合，删除建议均为禁止删除，覆盖范围或说明不同。保留原始计划和设计文件。SDK 回复使用随机 ID 降低猜测风险，未把它视为发送方身份认证。
+
+## V0.1 实施与验收进度
 
 执行第 00–07 轮。实施依据为 `docs/implementation-plan.md`，原始 `docs/windows-folder-inspector-codex-plan.md` 保留且内容相同。
 
@@ -129,3 +147,133 @@
 - 安装器已构建，未在本轮普通账户写入安装登记或开始菜单。本轮独立默认实例受控状态测试为 `BLOCKED_ENV`，现有真实会话用于常规验收，未替换用户运行的 Everything 实例。早期受控补验另见上文。
 - Vite 仍提示主 JS chunk 超过 500 kB，npm 仍提示现有 `ELECTRON_MIRROR` 配置键。构建通过，发布文件未签名。
 - 复现命令和验收边界见 [Windows V0.2 验收矩阵](verification/windows.md)。
+
+## 2026-12-10 · AI 工具与模型目录说明
+
+规则版升级为 `2026.12.10.3`，schema 仍为 2。新增 28 条规则，内置规则总数从 332 增至 360，覆盖 Codex（5）、Ollama（6）、Hugging Face（9）、Playwright（2）、PyTorch（3）、Whisper（1）和 ModelScope（2）；另补充原有 Cursor 混合目录与 User 状态目录的保留指引。用途、删除影响和官方管理方法继续使用原有 `summary`、`impact`、`precondition` 和 `source` 字段展示、保存及导出。
+
+新增规则中 25 条为 `do_not_delete`，3 条为 `official_tool_only`。会话、配置、凭据、模型内容、版本引用、上传暂存和浏览器客户端引用分别解释。模型及数据集不作为垃圾计入清理容量；管理命令只作为指引展示。环境变量及 Python API 的覆盖位置需在实际运行环境人工核对，没有增加路径探测、迁移、命令执行或清理策略。四类清理策略、执行实现及规则匹配生产代码均保持不变。
+
+验证为 `PASS_LOGIC_ONLY`：规则模块 6 项测试、AI 规则清理拒绝测试和现有四类策略边界测试通过，`cargo fmt --check` 通过。仅新增 2 项回归，覆盖路径组件与通配符边界、状态及凭据保护、重解析属性；25 个新增目录规则样例全部被清理授权检查拒绝，分类汇总清理候选为 0。JSON 数量与 UTF-8 检查通过，原有规则仅修改 `cursor-data` 和 `cursor-user`，其余保留。
+
+未执行真实软件清理、官方管理命令或 GUI 验收，也未重新打包发行文件。使用新构建后，已有快照可通过规则管理中的「重新识别当前快照」应用新知识，或重新采集。默认路径、环境变量覆盖和版本差异的边界见 [知识库说明](../rules/README.md)。
+
+## 2026-12-10 · V0.4.0 预览构建
+
+按用户要求将 npm、Cargo、Tauri 及项目锁文件中的版本统一为 `0.4.0`，更新随包 README 和安装验收脚本的默认产物名称。使用已有依赖与本机 NSIS 3.11 构建 Windows x64 便携版和当前用户安装包，包含规则版 `2026.12.10.3` 的 360 条说明规则。
+
+`node node_modules/@tauri-apps/cli/tauri.js build --ci --no-bundle` 通过，覆盖 TypeScript 类型检查、Vite 生产构建和 Rust Release 构建。随后两份打包脚本通过。解压 ZIP 后核对 EXE 的 ProductVersion 与 FileVersion 均为 `0.4.0`，EXE、Everything SDK DLL 及两份许可与构建目录中的文件 SHA-256 全部匹配，随包说明包含正确版本与规则数量。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `artifacts/folder-inspector-0.4.0-windows-x64.zip` | 5,175,608 | `03ded1df5e25b0b692d6dfbae6982765d37a9568c0dc11d9fe2483bd25790808` |
+| `artifacts/folder-inspector-0.4.0-windows-x64-setup.exe` | 3,648,394 | `85f7589288077940840d98a555516dbb97f7c7bcd68ae1b541e4a1711aaa859f` |
+
+已解压的便携程序位于 `artifacts/folder-inspector-0.4.0-windows-x64/folder-inspector.exe`，校验清单为 `artifacts/SHA256SUMS-0.4.0.txt`。本轮未进行实际安装、卸载、GUI 全流程或真实清理验收，未重复上一轮已通过的规则回归。构建仍有现存的 JS chunk 大小和 npm `ELECTRON_MIRROR` 配置提示，产物均未签名。
+
+## 2026-12-10 · V0.5.0 预览构建
+
+本版包含「待解释」页的占用排序、同类子目录合并和从选中路径创建自定义解释规则。TypeScript、Vite 和 Rust Release 构建通过，使用 NSIS 3.11 生成当前用户安装包。便携版解压后核对 EXE 版本为 `0.5.0`，并比对 EXE、Everything SDK 和许可文件的 SHA-256。已启动解压后的 Release 程序，确认「待解释」页可打开，默认按占用降序并启用合并，规则编辑入口可见。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `artifacts/folder-inspector-0.5.0-windows-x64.zip` | 5,178,872 | `34f7b24114fd08774707254f6257f8ba5ab3b31323690480531d6dfc878ed63c` |
+| `artifacts/folder-inspector-0.5.0-windows-x64-setup.exe` | 3,651,715 | `944b46cc910d417953239d019e3e47fc26ff1e493c651c7af6a37aef0037c1c3` |
+
+已解压的便携程序位于 `artifacts/folder-inspector-0.5.0-windows-x64/folder-inspector.exe`。两份产物均为未签名构建，本轮未实际运行安装包。
+
+## 2026-12-10 · V0.6.0 预览构建
+
+本版包含同盘快照对比、目录和软件变化榜，以及仅一次可见的目录列表。TypeScript、Vite 和 Rust Release 构建通过，使用 NSIS 3.11 生成当前用户安装包。已核对便携 EXE 的文件版本和产品版本均为 `0.6.0`，并比对 ZIP 中的 EXE、Everything SDK 和许可文件。使用解压后的 Release 程序和独立合成快照验证了目录去重、软件净增长、可见性变化、手动换选快照和跨盘拒绝。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `artifacts/folder-inspector-0.6.0-windows-x64.zip` | 5,224,849 | `7faf0ef6e5a257aaeea9a5d3c48fab8e39675742cb2f741d45baf3b214d622c8` |
+| `artifacts/folder-inspector-0.6.0-windows-x64-setup.exe` | 3,681,530 | `5b97bafbcfcdab65baab2eb95fd0bc05a4ab4596680efa474c641064335cb4ea` |
+
+已解压的便携程序位于 `artifacts/folder-inspector-0.6.0-windows-x64/folder-inspector.exe`。两份产物均为未签名构建，本轮未实际运行安装包。
+
+## 2026-12-10 · V0.7.0 预览构建
+
+本版包含规则版 `2026.12.10.4` 的 362 条说明规则，补充了 Yarn Classic 缓存和 JetBrains 用户插件子树，并在「待解释」中增加按软件分组。未确认归属的 WSL 目录继续待核验，自动清理范围保持不变。
+
+TypeScript、Vite 和 Rust Release 构建通过，使用 NSIS 3.11 生成当前用户安装包。核对程序的文件版本和产品版本均为 `0.7.0`，ZIP 和安装包提取出的 EXE、Everything SDK 与许可文件均与 Release 构建一致。分别启动两份包解出的程序，以独立的合成快照验证软件分组、清除分组和打开规则草稿。未在当前 Windows 账户实际安装或卸载。
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `artifacts/folder-inspector-0.7.0-windows-x64.zip` | 5,258,268 | `a614ebcde6de63f6d118381a3dbc3a4d8098a518bb0634cc2c40dcf6cbf8163d` |
+| `artifacts/folder-inspector-0.7.0-windows-x64-setup.exe` | 3,696,998 | `65376b4aeca9189332ea3960d0784df10b7f31eca824577adbd9b0418a183072` |
+
+已解压的便携程序位于 `artifacts/folder-inspector-0.7.0-windows-x64/folder-inspector.exe`，校验清单位于 `artifacts/SHA256SUMS-0.7.0.txt`。两份产物均未签名。
+
+### 0.7.0 · C 盘快照批量补规则
+
+用 0.7.0 重新识别现有快照，按软件汇总待解释目录；排序时在同组内跳过已被上级覆盖的大小。核对官方资料后，将 21 条规则作为可合并导入的 [0.7.0 补充规则](../rules/verified-windows-0.7.0.json) 保存，并通过应用导入实际用户配置。新规则仅提供说明或保护。
+
+2026 年 12 月 10 日 15:37 的 C 盘快照（ID 5）重新识别完成，目录数仍为 300,924，修订号从 24 更新至 25。按未折叠目录数，待解释从 91,121 条降到 66,553 条；其中 18,060 条由 0.7.0 原有的 Yarn、JetBrains 子树规则解释，6,508 条由本批规则解释。21 条补充规则中，20 条在该快照产生归因，`Writerside2024.3/options` 没有命中。前后清理候选分类路径集合相同，WSL 待核验分支的分类不变。
+
+### 0.7.0 · 按占用和 AI 优先核验
+
+根据同一快照的目录大小倒序与单独的 AI 目录清单，补充 Office 即点即用程序、Codex 运行依赖与应用数据、Devin、Antigravity、Claude Code，以及本机非默认的 npm 缓存。20 条[补充规则](../rules/verified-ai-and-size-windows-0.7.0.json)全部命中；先在相同 Windows 用户的快照副本核验，再通过 0.7.0 合并到本机配置并重新识别原快照。
+
+C 盘快照（ID 5）修订号从 25 更新至 26，目录数仍为 300,924，未折叠的待解释目录由 66,553 条降到 59,568 条，减少的 6,985 条均命中新规则。清理候选路径集合与 WSL 的未确认分类均与修改前一致。
+
+### 0.7.0 · 高占用与 AI 目录第二轮补充
+
+按相同优先级核对 Android Studio、Adobe Camera Raw、Postman、NVIDIA NGX、Codex 旧运行依赖及 Windows 应用包数据，再补充 DaVinci Resolve 的 LUT 和本机调试符号路径。[本批规则包](../rules/verified-followup-windows-0.7.0.json)共 22 条，新增 21 条并更新 1 条既有规则，均在快照中命中。先以当前 Windows 用户身份验证快照副本，再合并到本机并通过 0.7.0 重新识别。
+
+C 盘快照（ID 5）修订号从 26 更新至 27，目录数仍为 300,924，未折叠的待解释目录由 59,568 条降到 58,056 条。清理候选路径集没有变化，WSL 未确认分支的分类与修改前一致。DaVinci Resolve 的 `Support/plugins` 及腾讯、WPS 未核实的大分支继续待解释。
+
+### 0.7.0 · 定向核验微信日志、Resolve 共享组件与 WPSDrive
+
+[三条补充规则](../rules/verified-wechat-resolve-wps-windows-0.7.0.json)分别说明微信 `xwechat/log`、Resolve `Support/plugins` 和 `WPSDrive`。微信只读取文件元数据；Resolve 以本机 Blackmagic Design 安装包文件表核对 44 个文件；WPSDrive 以 Windows 的 `WPSCloudProvider` 登记确认归属。未确认 WPS 文件的同步完成状态，也未触发同步。
+
+以当前 Windows 用户身份在副本验证后，已合并到本机并重新识别原 C 盘快照（ID 5）。修订号从 27 更新到 28，目录数仍为 300,924；未折叠的待解释目录由 58,056 降至 58,050。清理候选路径集合和 WSL 未确认分类均不变。
+
+### 0.7.0 · 微信运行环境和 WPS 扩展组件
+
+根据 C 盘快照优先核对微信 `radium`、`xplugin` 和 WPS `addons`。将 9 条[用途及保护规则](../rules/verified-wechat-wps-extensions-windows-0.7.0.json)合并到本机，规则证据为运行中进程的路径关联、官方组件清单和代表性二进制的有效签名。WPS `listV3` 等证据不足的分支维持原分类。
+
+先以同一个 Windows 用户在快照副本验证，再用 0.7.0 重新识别原 C 盘快照（ID 5）。修订号从 28 更新至 29，目录数仍为 300,924。9 条规则全部命中，未折叠的待解释目录从 58,050 降到 49,697；清理候选路径集合、WSL 分类、微信日志和 WPSDrive 分类均与修改前一致。
+
+### 0.7.0 · 企业微信与 Lenovo 组件
+
+按原 C 盘快照（ID 5）的占用核验 `RoamingAppData/Tencent/WXWork`、`ProgramData/Lenovo/LeAppStore` 和 `ProgramData/Lenovo/LVAPRCU`，将 16 条[说明与保护规则](../rules/verified-wxwork-lenovo-windows-0.7.0.json)合并到本机。核验包括企业微信活动进程及腾讯签名二进制、联想应用商店安装器签名、联想语音本地快搜的安装清单与签名程序，不读取凭据、聊天或数据库内容。
+
+快照副本验收通过后，用 0.7.0 重新识别原快照，修订号从 29 更新到 30，目录数保持 300,924。16 条规则全部命中，未折叠的待解释目录由 49,697 降至 48,630。清理候选路径集合、未确认的 WSL 分支，以及企业微信 `AIModel`、Lenovo `LStoreSoftsCache` 和 `AddinDatas` 的分类均保持不变。
+
+### 0.7.0 · 抖音直播伴侣、CapCut 与夸克
+
+按占用核验 `%APPDATA%\webcast_mate`、`%LOCALAPPDATA%\CapCut` 和 `%LOCALAPPDATA%\Quark`，将 20 条[说明及保护规则](../rules/verified-mate-capcut-quark-windows-0.7.0.json)合并到本机。新增说明涵盖直播礼物动效和应用资源包、CapCut 编辑资源和资源数据库、夸克浏览器配置和智能体运行依赖。未核验具体用途的直播伴侣 `model`、CapCut `Videos` 和夸克智能体 `cache` 未改动。
+
+快照副本验收通过后，用 0.7.0 重新识别原 C 盘快照（ID 5）。修订号从 30 更新到 31，目录数仍为 300,924。20 条规则全部命中，未折叠的待解释目录由 48,630 降至 39,665。清理候选路径集合和未确认的 WSL 分支分类保持不变。
+
+### 0.7.0 · 微信开发者工具、百度网盘与 Devin
+
+按占用核验微信开发者工具的安装组件、代码与插件资料，百度网盘本机模块，以及 Devin 桌面编辑器的缓存、历史、ACP 数据库和诊断日志。29 条规则中，23 条保存在[通用规则包](../rules/verified-devtools-netdisk-devin-windows-0.7.0.json)，6 条只匹配本机微信开发者工具配置目录。应用签名、安装文件和目录结构可核对；未读取本地项目、会话或网盘数据库内容。
+
+以当前 Windows 用户在快照副本验收后，用 0.7.0 将 29 条规则合并到本机并重新识别原 C 盘快照（ID 5）。修订号从 31 更新到 32，目录数仍为 300,924；29 条规则全部命中，未折叠的待解释目录由 39,665 降至 37,785。清理候选路径集合、WSL 分类及保留待核验的相邻分支与修改前一致。
+
+### 0.7.0 · NVIDIA App、Magpie 与 Microsoft Edge
+
+按 C 盘待解释目录占用核验 NVIDIA App 的更新产物、NVIDIA Downloader 的安装工作集、Magpie 的 Codex 会话副本和 Bun 运行时，以及 Edge 的默认配置、持久存储和浏览器组件。33 条规则中，32 条保存在[通用规则包](../rules/verified-nvidia-magpie-edge-windows-0.7.0.json)，另 1 条精确匹配本机核验的 NVIDIA App 安装程序所在目录。依据和边界见[规则说明](../rules/README.md)。
+
+在快照副本验收后，用 0.7.0 合并规则并重新识别 2026-12-10 15:37 的原 C 盘快照（ID 5）。修订号从 32 更新到 33，目录数仍为 300,924。33 条全部命中，共覆盖 3,508 个目录；未折叠的待解释目录由 37,785 降至 34,856。清理候选逐路径比较，新增与移除均为 0；Edge 的 43 个原有缓存或诊断路径、NVIDIA Downloader 的父目录及归属未确认的 WSL 分类均保持不变。
+
+### 0.7.0 · NVIDIA 后端与日志、Magpie 模型列表、Edge Wallet
+
+新增 [9 条规则](../rules/verified-nvidia-backend-magpie-models-edge-wallet-windows-0.7.0.json)，区分 NVIDIA App 的 `NvBackend` 安装程序与用户状态、`UXD` 日志、Magpie 的提供方模型列表，以及 Edge Wallet 的版本化界面资源。通过官方资料、本机签名、文件类型和组件清单核验；未读取 NVIDIA 日志、后端数据库或浏览器付款资料。
+
+快照副本验收通过后，用 0.7.0 合并规则并重新识别原 C 盘快照（ID 5，修订号 33 → 34，目录数仍为 300,924）。9 条规则全部命中，共覆盖 231 个目录；未折叠的待解释目录由 34,856 降至 34,790。清理候选新增和移除均为 0；Edge 原有缓存和诊断路径、未确认的 WSL、`DAO`、`ApplicationState` 和 `Default/EntityExtraction` 分类均未改动。
+
+### 0.7.0 · AppData 中的影刀、OpenFilm 与 LLVM-MinGW
+
+先查 AppData 实际待解释的大子目录。合并的 [12 条规则](../rules/verified-appdata-shadowbot-openfilm-winget-windows-0.7.0.json)说明影刀签名的更新包、Python 依赖和内嵌浏览器组件，OpenFilm 桌面更新目录，以及 WinGet 安装的 LLVM-MinGW UCRT 便携工具链。核验使用厂商资料、安装登记、包签名或更新元数据，不根据更新文件推断可删除状态。
+
+快照副本验收通过后，用 0.7.0 重新识别原 C 盘快照（ID 5，修订号 34 → 35，目录数仍为 300,924）。12 条规则全部命中，266 个目录退出「待解释」：影刀 17、OpenFilm 2、LLVM-MinGW 247。当前用户 AppData 的未折叠待解释目录由 20,118 降至 19,852，全盘由 34,790 降至 34,524。清理候选新增和移除均为 0；其他 WinGet 路径、影刀 `Users` 与原有 CEF 缓存、归属未确认的 WSL 维持原分类。
+
+### 0.7.0 · AppData 中的 Forza Horizon 4、Steam 与 DeepSeek Harness
+
+新增 [16 条规则](../rules/verified-appdata-forza-steam-dsh-windows-0.7.0.json)，核验 Forza Horizon 4 的车辆和赛道图形缓存、Steam 内嵌浏览器的网页及脚本缓存、组件和 IndexedDB，以及 DeepSeek Harness 的桌面更新资料。Forza 程序标记、Steam WebHelper 签名、Chromium 源码、DeepSeek 官方清单和安装器签名用于核对用途；未读取存档或浏览数据正文。
+
+快照副本验收通过后，用 0.7.0 重新识别原 C 盘快照（ID 5，修订号 35 → 36，目录数仍为 300,924）。16 条规则全部命中，30 个目录退出「待解释」：Forza Horizon 4 5 个、Steam 23 个、DeepSeek Harness 2 个。AppData 待解释目录由 19,852 降至 19,822，全盘由 34,524 降至 34,494。清理候选新增和移除均为 0；Steam 的 7 个既有缓存路径、未确认的 WSL 和 Forza 用户存储等分支仍沿用原分类。

@@ -1,10 +1,14 @@
 param(
-    [string]$Installer = 'artifacts/folder-inspector-0.2.0-windows-x64-setup.exe',
+    [string]$Installer = '',
     [string]$Output = ('.work/installed-' + [guid]::NewGuid().ToString('N'))
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
+if (-not $Installer) {
+    $version = (Get-Content -Raw -Encoding utf8 src-tauri/tauri.conf.json | ConvertFrom-Json).version
+    $Installer = "artifacts/folder-inspector-$version-windows-x64-setup.exe"
+}
 $exe = (Resolve-Path -LiteralPath $Installer).Path
 $folder = [IO.Path]::GetFullPath($Output)
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FolderInspectorDesktop'

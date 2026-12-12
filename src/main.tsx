@@ -2,17 +2,22 @@ import {
   Button, Checkbox, ConfigProvider, Input, Modal, Segmented, Select, Switch, message, theme,
 } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
-import {useEffect, useState} from 'react';
+import {Component, useMemo, useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
+import {createPortal} from 'react-dom';
 import {createRoot} from 'react-dom/client';
+import {version} from '../package.json';
 import {QueryClient, QueryClientProvider, useQuery, useQueryClient} from '@tanstack/react-query';
 import {
-  api, branchView, type Annotation, type ClassificationSummary, type Directory, type DriveInfo,
-  type Job, type Provider, type Snapshot, type View,
+  api, branchView, type Annotation, type AppSettings, type ClassificationSummary, type CustomRule,
+  type Directory, type DriveInfo, type GroupBytes, type ProgramEvidence, type Purpose, type PurposeUsage, type Job, type Snapshot, type Sort, type View,
 } from './ipc';
-import {Icon, Pill, TreeGrid, type Expansion, type GridItem} from './Inventory';
-import {Inspector} from './Inspector';
+import {Icon, Pill, TreeGrid, WidthHandle, UsageMeter, directoryKey, type Expansion, type GridItem} from './Inventory';
+import {Inspector, type AnnotationDrafts} from './Inspector';
+import {GrowthView} from './GrowthView';
+import {RulesManager, ruleDraft} from './RulesManager';
+import {SettingsPage, defaultSettings} from './SettingsPage';
 import {
-  count, date, errorText, formatBytes, formatPercent, label, percentWidth, zh,
+  count, date, errorText, formatBytes, formatPercent, label, options, percentHint, percentWidth, zh,
   type PercentBasis, type Unit,
 } from './zh';
 import './style.css';
@@ -25,204 +30,402 @@ const navigation = [
   {id: 'junk', text: '垃圾与缓存', icon: 'layers'},
   {id: 'software', text: '按软件', icon: 'apps'},
   {id: 'unknown', text: '待解释', icon: 'info'},
+  {id: 'growth', text: '快照对比', icon: 'growth'},
 ] as const;
-type Tab = typeof navigation[number]['id'];
-const filters = [
-  {id: 'junk', text: '垃圾', view: {junkClass: 'junk'}},
-  {id: 'suspected_junk', text: '疑似垃圾', view: {junkClass: 'suspected_junk'}},
+const maintenance = [
+  {id: 'rules', text: '软件解释', icon: 'rules'},
+  {id: 'settings', text: '设置', icon: 'settings'},
+] as const;
+const navSections = [['浏览与分析', navigation], ['维护与配置', maintenance]] as const;
+type AnalysisTab = typeof navigation[number]['id'];
+type BrowseTab = Exclude<AnalysisTab, 'growth'>;
+type Tab = AnalysisTab | typeof maintenance[number]['id'];
+const categories = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'] as const;
+const quickFilters = [
   {id: 'deletable', text: '可清理', view: {deletability: 'deletable'}},
   {id: 'do_not_delete', text: '不可删除', view: {deletability: 'do_not_delete'}},
   {id: 'system', text: '系统文件', view: {systemOnly: true}},
-  {id: 'unknown', text: '未知', view: {junkClass: 'unknown'}},
+  {id: 'unknown', text: '分类未知', view: {junkClass: 'unknown'}},
 ] as const satisfies ReadonlyArray<{id: string; text: string; view: Partial<View>}>;
+const filters = [...categories.map((id) => ({id, text: zh.junkClass[id], view: {junkClass: id}})), ...quickFilters];
 type Filter = typeof filters[number]['id'];
 const defaultScope = 'C:\\';
-const units: {label: string; value: Unit}[] = [
-  {label: '自动', value: 'auto'},
-  ...(['GB', 'MB', 'KB', 'B'] as const).map((value) => ({label: value, value})),
-];
+const units = options(zh.unit);
+const panelDuration = 260;
+const isCurrent = (snapshot?: Snapshot) => snapshot?.current === true && snapshot.state === 'complete';
+const canRollup = (snapshot?: Snapshot) => snapshot?.current && snapshot.state === 'complete' &&
+  (snapshot.sizeSource === 'none' || snapshot.missingSizeCount > 0);
 
 function App() {
   const [driveChoice, setDriveChoice] = useState<string>();
   const [tab, setTab] = useState<Tab>('directory');
+  const [browseTab, setBrowseTab] = useState<BrowseTab>('directory');
+  const [draft, setDraft] = useState<CustomRule>();
+  const [connectionRequest, setConnectionRequest] = useState(0);
   const [jobId, setJobId] = useState<number | null>(null);
   const [starting, setStarting] = useState(false);
   const [snapshotChoice, setSnapshotChoice] = useState<number | null>(null);
-  const [diagnostic, setDiagnostic] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [unit, setUnit] = useState<Unit>('auto');
-  const [basis, setBasis] = useState<PercentBasis>('parent');
-  const [dark, setDark] = useState(() => localStorage.getItem('workbench-theme') === 'dark');
-  const [issue, notify] = message.useMessage();
+  const annotationDrafts = useRef<AnnotationDrafts>(new Map());
+  const startingJob = useRef(false);
+  const completedJob = useRef<number>(undefined);
+  const consideredInventory = useRef<number>(undefined);
+  const autoRollups = useRef(new Set<string>());
+  const [desiredSettings, setDesiredSettings] = useState<AppSettings>();
+  const queuedSettings = useRef<AppSettings>(undefined);
+  const settingsQueue = useRef(Promise.resolve());
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const [reportTarget, setReportTarget] = useState<HTMLSpanElement | null>(null);
+  const panelToggle = useRef<HTMLButtonElement>(null);
+  const [issue, notify] = message.useMessage({maxCount: 2});
   const client = useQueryClient();
+  const preferences = useQuery({queryKey: ['settings'], queryFn: api.settings, staleTime: Infinity});
+  const settings = desiredSettings ?? preferences.data ?? defaultSettings;
+  const {inspectorOpen, unit, percentBasis: basis} = settings;
+  const dark = settings.theme === 'dark' || settings.theme === 'system' && systemDark;
   const provider = useQuery({queryKey: ['provider'], queryFn: api.provider});
-  const drives = useQuery({queryKey: ['drives'], queryFn: api.drives});
+  const drives = useQuery({queryKey: ['drives'], queryFn: api.drives, refetchOnWindowFocus: 'always'});
   const scope = driveChoice ?? (drives.data?.some((drive) => drive.scope === defaultScope) ?
     defaultScope : drives.data?.[0]?.scope ?? defaultScope);
   const job = useQuery({
     queryKey: ['job', jobId], queryFn: () => api.job(jobId!), enabled: jobId !== null,
-    refetchInterval: (query) => query.state.data?.finished ? false : 300,
+    refetchInterval: (query) => query.state.status === 'error' || query.state.data?.finished ? false : 300,
   });
   const active = starting || (jobId !== null && !job.data?.finished && !job.error);
-  const snapshots = useQuery({queryKey: ['snapshots', scope], queryFn: () => api.snapshots(scope),
+  const snapshots = useQuery({queryKey: ['snapshots', scope], queryFn: () => api.snapshots(scope), refetchOnWindowFocus: 'always',
     refetchInterval: ({state}) => {
       if (!active) return false;
       const current = job.data;
       return current?.kind === 'inventory' && current.scope === scope &&
         !state.data?.find((item) => item.id === current.snapshotId)?.count ? 100 : 600;
     }});
-  const activePreview = active && job.data?.scope === scope ? job.data.snapshotId : null;
+  const activePreview = active && job.data?.kind === 'inventory' && job.data.scope === scope ? job.data.snapshotId : null;
   const snapshot = snapshots.data?.find((item) => item.id === (snapshotChoice ?? activePreview)) ??
     snapshots.data?.find((item) => item.current) ?? snapshots.data?.[0];
   const ready = provider.data?.state === 'ready' || provider.data?.state === 'fixture';
+  const connectionLabel = provider.data?.state === 'ready' ? 'Everything 已连接' : provider.data ?
+    label(zh.provider, provider.data.state) : provider.error ? 'Everything 检测失败' : 'Everything 连接检测';
   const fixture = provider.data?.state === 'fixture' || snapshot?.source.includes('合成');
-  const run = async (work: () => Promise<unknown>) => {
+  const run = useCallback(async (work: () => Promise<unknown>) => {
     try {await work();} catch (error) {void issue.error(errorText(error));}
-  };
-  const startJob = (work: () => Promise<number>) => void run(async () => {
+  }, [issue]);
+  const startJob = useCallback((work: () => Promise<number>) => void run(async () => {
+    if (startingJob.current) return;
+    startingJob.current = true;
     setStarting(true);
-    try {setJobId(await work());} finally {setStarting(false);}
-  });
+    try {setJobId(await work());} finally {startingJob.current = false; setStarting(false);}
+  }), [run]);
+  const changeSettings = (patch: Partial<AppSettings>) => {
+    const base = queuedSettings.current ?? client.getQueryData<AppSettings>(['settings']);
+    if (!base) return;
+    const next = {...base, ...patch};
+    queuedSettings.current = next;
+    setDesiredSettings(next);
+    // Send full settings in order so rapid changes cannot overwrite one another.
+    settingsQueue.current = settingsQueue.current.then(async () => {
+      try {
+        const stored = await api.saveSettings(next);
+        client.setQueryData(['settings'], stored);
+        if (patch.pathSoftwareInference !== undefined) {
+          void client.invalidateQueries({queryKey: ['grid-files']});
+          void client.invalidateQueries({queryKey: ['software-summary']});
+        }
+      } catch (error) {void issue.error(errorText(error));}
+      finally {
+        if (queuedSettings.current === next) {
+          queuedSettings.current = undefined;
+          setDesiredSettings(undefined);
+        }
+      }
+    });
+  };
+  useEffect(() => {
+    const preference = window.matchMedia('(prefers-color-scheme: dark)');
+    const update = () => setSystemDark(preference.matches);
+    preference.addEventListener('change', update);
+    return () => preference.removeEventListener('change', update);
+  }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    localStorage.setItem('workbench-theme', dark ? 'dark' : 'light');
   }, [dark]);
   useEffect(() => {
-    if (!job.data?.finished) return;
-    for (const key of ['snapshots', 'catalog', 'app-data', 'drives']) {
+    const done = job.data;
+    if (!done?.finished || completedJob.current === done.id) return;
+    completedJob.current = done.id;
+    const keys = ['snapshots', 'catalog', 'app-data', 'drives'];
+    if (done.kind === 'rollup' || done.kind === 'reclassify') {
+      keys.push('grid', 'grid-files', 'detail', 'classification', 'software-summary');
+    }
+    if (done.kind === 'software') keys.push('software-summary');
+    if (done.kind === 'cleanup' || done.kind === 'software') keys.push('grid-files');
+    for (const key of keys) {
       void client.invalidateQueries({queryKey: [key]});
     }
-    if (job.data.kind === 'cleanup') void client.invalidateQueries({queryKey: ['grid-files']});
-    if (job.data.state === 'complete' && job.data.kind === 'inventory') setSnapshotChoice(null);
-  }, [client, job.data?.finished, job.data?.state, job.data?.kind]);
+    if (done.state === 'complete') {
+      if (done.kind === 'inventory' && done.scope === scope) setSnapshotChoice(null);
+      if (done.kind === 'reclassify' || done.kind === 'rollup') {
+        void issue.success(done.kind === 'reclassify' ? '快照已使用最新规则重新识别' : '目录大小补算完成');
+      }
+    }
+  }, [client, issue, job.data, scope]);
+  useEffect(() => {
+    const done = job.data;
+    if (active || !done?.finished || done.kind !== 'inventory' || done.state !== 'complete' ||
+      !done.scope || done.snapshotId === null || !preferences.data || provider.isPending ||
+      consideredInventory.current === done.id) return;
+    if (!settings.autoRollupSizes || provider.data?.fileSize !== true) {
+      consideredInventory.current = done.id;
+      return;
+    }
+    const jobScope = done.scope;
+    let obsolete = false;
+    void run(async () => {
+      const refreshed = await client.fetchQuery({
+        queryKey: ['snapshots', jobScope], queryFn: () => api.snapshots(jobScope), staleTime: 0,
+      });
+      const collected = refreshed.find(({id}) => id === done.snapshotId);
+      if (obsolete) return;
+      consideredInventory.current = done.id;
+      if (!collected || !canRollup(collected)) return;
+      const generation = `${collected.id}:${collected.revision}`;
+      if (autoRollups.current.has(generation)) return;
+      autoRollups.current.add(generation);
+      startJob(() => api.rollupSizes(collected.id));
+    });
+    return () => {obsolete = true;};
+  }, [active, client, job.data, preferences.data, provider.data?.fileSize, provider.isPending, run,
+    settings.autoRollupSizes, startJob]);
   const currentDrive = drives.data?.find((drive) => drive.scope === scope);
   const volumeUsed = snapshot ? snapshot.volumeUsedBytes : currentDrive?.usedBytes ?? null;
   const snapshotState = snapshot ? `${count(snapshot.count)} 个目录 · ` +
-    label(zh.state, snapshot.state) : snapshots.isError ? '采集记录读取失败' : '尚无采集记录';
-  const rollupAvailable = snapshot?.state === 'complete' && snapshot.sizeSource === 'none' &&
-    provider.data?.fileSize === true;
-  return <ConfigProvider locale={zhCN} theme={{algorithm: dark ? theme.darkAlgorithm :
-    theme.defaultAlgorithm, token: {colorPrimary: dark ? '#b7bff5' : '#18181b',
-    colorTextLightSolid: dark ? '#171821' : '#ffffff',
-    colorBgContainer: dark ? '#141519' : '#ffffff',
-    colorTextPlaceholder: dark ? '#9ca3af' : '#6b7280',
-    colorBorder: dark ? '#353943' : '#e1e3e9', borderRadius: 7, fontSize: 13,
-    fontFamily: 'Segoe UI, Microsoft YaHei UI, system-ui, sans-serif'}}}>
+    label(zh.state, snapshot.state) : snapshots.isPending ? '正在读取采集记录…' :
+    snapshots.isError ? '采集记录读取失败' : '尚无采集记录';
+  const rollupAvailable = Boolean(snapshot && canRollup(snapshot) && provider.data?.fileSize === true);
+  const browsing = tab !== 'rules' && tab !== 'settings' && tab !== 'growth';
+  const comparing = tab === 'growth';
+  const navigate = (next: Tab) => {
+    if (next !== 'rules' && next !== 'settings' && next !== 'growth') setBrowseTab(next);
+    if (next === 'rules' && tab !== 'rules') setDraft(undefined);
+    if (next === 'settings' && tab !== 'settings') setConnectionRequest(0);
+    setTab(next);
+  };
+  const refreshSoftware = () => startJob(api.refreshSoftware);
+  const collect = () => {setSnapshotChoice(null); startJob(() => api.start(scope));};
+  const diagnose = () => {void provider.refetch(); void drives.refetch();};
+  const openConnection = () => {
+    setTab('settings'); setConnectionRequest((request) => request + 1);
+  };
+  const reclassify = () => {
+    if (snapshot && isCurrent(snapshot)) startJob(() => api.reclassifySnapshot(snapshot.id));
+  };
+  const success = (text: string) => void issue.success(text);
+  const appTheme = useMemo(() => ({algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
+    token: {
+      colorPrimary: dark ? '#0A84FF' : '#007AFF',
+      colorPrimaryHover: dark ? '#409CFF' : '#0066D6',
+      colorPrimaryActive: dark ? '#0070E0' : '#0055B3',
+      colorPrimaryText: dark ? '#78BAFF' : '#005BBF',
+      colorPrimaryBg: dark ? 'rgba(10, 132, 255, 0.20)' : 'rgba(0, 122, 255, 0.11)',
+      colorTextLightSolid: '#FFFFFF',
+      colorBgContainer: dark ? '#161618' : '#FFFFFF',
+      colorBgElevated: dark ? '#2B2B2F' : '#FFFFFF',
+      colorBorder: dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.12)',
+      colorBorderSecondary: dark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.065)',
+      colorText: dark ? '#F5F5F7' : '#1D1D1F',
+      colorTextSecondary: dark ? '#A5A5AA' : '#626268',
+      colorTextTertiary: dark ? '#A5A5AA' : '#626268',
+      colorTextPlaceholder: dark ? '#A5A5AA' : '#626268',
+      colorLink: dark ? '#78BAFF' : '#005BBF',
+      colorLinkHover: dark ? '#A8D4FF' : '#0055B3',
+      borderRadius: 9, fontSize: 13,
+      fontFamily: 'var(--font-sans)',
+      motionDurationFast: '140ms', motionDurationMid: '220ms', motionDurationSlow: '320ms',
+      motionEaseOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      motionEaseInOut: 'cubic-bezier(0.25, 0.1, 0.25, 1)',
+    },
+    components: {
+      Select: {optionSelectedFontWeight: 600},
+      Segmented: {itemHoverColor: 'var(--text)', itemHoverBg: 'var(--bg-hover)'},
+      Table: {rowHoverBg: 'var(--bg-hover)', headerBorderRadius: 12},
+      Pagination: {itemActiveColor: 'var(--accent-ink)', itemActiveColorHover: 'var(--accent-ink)'},
+    },
+  }), [dark]);
+  return <ConfigProvider locale={zhCN} theme={appTheme}>
     {notify}
     <div className="app">
       <aside className="rail" aria-label="导航与驱动器">
-        <div className="brand"><span className="brand-icon"><Icon name="folder" /></span>
-          <strong>目录说明器</strong></div>
-        <nav aria-label="视图" className="rail-nav">
-          {navigation.map((item) => <button key={item.id} type="button"
-            aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}>
-            <Icon name={item.icon} /><span>{item.text}</span>
-          </button>)}
-        </nav>
-        <section className="drive-section" aria-label="驱动器">
-          <h2>驱动器</h2>
-          {drives.isPending ? <p className="secondary rail-hint">正在读取卷信息…</p> :
-            !drives.data?.length && <p className="secondary rail-hint" role="status">
-              {drives.error ? errorText(drives.error) : '未发现可用驱动器'}
-            </p>}
-          {drives.data?.map((drive) => <DriveCard key={drive.scope} drive={drive} unit={unit}
-            active={scope === drive.scope} select={() => {
-              setDriveChoice(drive.scope); setSnapshotChoice(null);
-            }} />)}
-        </section>
-        <section className="snapshot-picker" aria-label="采集记录">
+        <div className="brand">
+          <span className="brand-icon"><Icon name="folder" /></span>
+          <strong>目录说明器</strong><span className="brand-version numbers">{version}</span>
+        </div>
+        <div className="rail-scroll">
+          <nav aria-label="视图" className="rail-nav">
+            {navSections.map(([title, items]) => (
+              <div className="rail-nav-group" key={title} role="group" aria-label={title}>
+                <h2>{title}</h2>
+                {items.map((item) => <button key={item.id} type="button"
+                  aria-current={tab === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
+                  <Icon name={item.icon} /><span>{item.text}</span>
+                </button>)}
+              </div>
+            ))}
+          </nav>
+          <section className="drive-section" aria-label="驱动器">
+            <h2>驱动器</h2>
+            {drives.isPending ? <p className="secondary rail-hint">正在读取卷信息…</p> :
+              !drives.data?.length && <p className="secondary rail-hint" role="status">
+                {drives.error ? errorText(drives.error) : '未发现可用驱动器'}
+              </p>}
+            {drives.data?.map((drive) => <DriveCard key={drive.scope} drive={drive} unit={unit}
+              active={scope === drive.scope} select={() => {
+                setDriveChoice(drive.scope); setSnapshotChoice(null);
+                void drives.refetch();
+                void client.invalidateQueries({queryKey: ['snapshots', drive.scope]});
+              }} />)}
+          </section>
+        </div>
+        {!comparing && <section className="snapshot-picker" aria-label="采集记录">
           <label htmlFor="snapshot">采集记录</label>
           <Select id="snapshot" aria-label="采集记录" value={snapshot?.id}
             placeholder="尚无记录" popupMatchSelectWidth={false} onChange={setSnapshotChoice}
             options={(snapshots.data ?? []).map((entry) => ({value: entry.id,
-              label: `${date(entry.finished ?? entry.started)}${entry.current ? ' · 当前' :
+              label: `${date(entry.finished ?? entry.started)}${entry.volumeId === '' ? ' · 旧版·卷未核验' : entry.current ? ' · 当前' :
                 entry.state === 'complete' ? '' : ` · ${label(zh.state, entry.state)}`}`}))} />
-        </section>
+        </section>}
         <div className="rail-bottom">
-          <button className="connection" onClick={() => setDiagnostic(true)}>
-            <span className="status-dot" data-ready={ready} />
-            <span>{provider.data?.state === 'ready' ? 'Everything 已连接' : provider.data ?
-              label(zh.provider, provider.data.state) : 'Everything 连接检测'}</span>
+          <button className="connection" title={connectionLabel} onClick={openConnection}>
+            <span className="status-dot" data-ready={ready} data-live={provider.data?.state === 'ready'} aria-hidden="true" />
+            <span>{connectionLabel}</span>
           </button>
-          <button className="icon-button" aria-label="切换深色模式" aria-pressed={dark}
-            title={dark ? '切换浅色模式' : '切换深色模式'} onClick={() => setDark(!dark)}>
-            <Icon name={dark ? 'sun' : 'moon'} />
+          <button className="icon-button theme-toggle" aria-label="切换深色模式" aria-pressed={dark} disabled={!preferences.data}
+            title={dark ? '切换浅色模式' : '切换深色模式'} onClick={() => changeSettings({theme: dark ? 'light' : 'dark'})}>
+            <span className="theme-icons"><Icon name="moon" /><Icon name="sun" /></span>
           </button>
         </div>
       </aside>
       <div className="workbench">
         <header className="work-header">
           <div className="workspace-title">
-            <h1>{navigation.find((item) => item.id === tab)?.text}</h1>
-            <div className="workspace-caption"><strong className="numbers">{scope}</strong>
-              <span>{snapshotState}</span>
+            <h1>{[...navigation, ...maintenance].find((item) => item.id === tab)?.text}</h1>
+            <div className="workspace-caption"><strong className="scope-pill numbers">{scope}</strong>
+              <span className="snapshot-caption" title={comparing ? undefined : snapshotState}>{comparing ?
+                `${count(snapshots.data?.filter((item) => item.state === 'complete' && item.volumeId !== '').length ?? 0)} 份完整快照` :
+                snapshotState}</span>
               {fixture && <Pill value="fixture">合成数据</Pill>}
             </div>
           </div>
-          <div className="workspace-actions">
-            {rollupAvailable && <Button className="rollup" disabled={active || !ready}
+          {(browsing || comparing) && <div className="workspace-actions">
+            {browsing && rollupAvailable && snapshot && <Button className="rollup" disabled={active || !ready}
+              title={snapshot.missingSizeCount ? `${count(snapshot.missingSizeCount)} 个目录缺少完整大小` : undefined}
               onClick={() => startJob(() => api.rollupSizes(snapshot.id))}>
-              补算目录大小（不扫盘）
+              补算目录大小{snapshot.missingSizeCount > 0 && ` (${count(snapshot.missingSizeCount)})`}
             </Button>}
-            <Button type="primary" data-action="inventory" disabled={active || !ready}
-              onClick={() => {setSnapshotChoice(null); startJob(() => api.start(scope));}}>
+            {browsing && snapshot && <span className="report-slot" ref={setReportTarget} />}
+            <Button type={snapshot || comparing ? 'primary' : 'default'} data-action="inventory" disabled={active || !ready}
+              title={!ready ? connectionLabel : undefined} onClick={collect}>
               采集目录
             </Button>
-            <button className="icon-button panel-toggle" aria-label="详情面板" aria-controls="details"
-              title={inspectorOpen ? '收起详情面板' : '展开详情面板'} aria-pressed={inspectorOpen}
-              onClick={() => setInspectorOpen(!inspectorOpen)}><Icon name="panel" /></button>
-          </div>
+            {browsing && snapshot && <button ref={panelToggle} className="icon-button panel-toggle" aria-label="选中时显示详情面板" aria-controls="details"
+              title={inspectorOpen ? '关闭自动显示详情' : '选中时显示详情'} aria-pressed={inspectorOpen}
+              disabled={!preferences.data}
+              onClick={() => changeSettings({inspectorOpen: !inspectorOpen})}><Icon name="panel" /></button>}
+          </div>}
         </header>
         {(active || job.data?.error || job.error) && <JobProgress
-          job={starting ? undefined : job.data} active={active}
+          dismiss={() => setJobId(null)} job={starting ? undefined : job.data} active={active}
           error={job.error ? errorText(job.error) : undefined} cancel={() => void run(async () => {
             if (jobId !== null) client.setQueryData(['job', jobId], await api.cancel(jobId));
           })} />}
-        <Workspace key={`${scope}:${snapshot?.id ?? 'empty'}`} snapshot={snapshot} scope={scope}
-          tab={tab} ready={ready} active={active} unit={unit} basis={basis} setUnit={setUnit}
-          setBasis={setBasis} volumeUsed={volumeUsed}
-          showInspector={inspectorOpen} closeInspector={() => setInspectorOpen(false)} run={run}
-          refresh={() => startJob(api.refreshSoftware)} directoryTab={() => setTab('directory')}
-          success={(text) => void issue.success(text)} trackJob={setJobId} />
-        <footer><span>{zh.coverage}</span>{snapshot &&
-          <span>{zh.sizeSource[snapshot.sizeSource]}</span>}</footer>
+        {!snapshot && tab === 'software' && <SoftwareRegistration active={active} refresh={refreshSoftware} />}
+        {!snapshot && browsing && <main className="inventory-start">
+          <div role="status">
+            <span className="item-symbol"><Icon name={ready ? 'drive' : 'info'} /></span>
+            {snapshots.isPending ? <h2>{snapshotState}</h2> : snapshots.error ? <>
+              <h2>无法读取 {scope} 的采集记录</h2>
+              <p>{errorText(snapshots.error)}</p>
+              <Button loading={snapshots.isFetching} onClick={() => void snapshots.refetch()}>重新读取</Button>
+            </> : active ? <h2>正在等待任务结果…</h2> : provider.isPending ?
+              <h2>正在检测 Everything 连接…</h2> : ready ? <>
+                <h2>开始分析 {scope}</h2>
+                <p>从 Everything 索引读取目录，查看占用和删除风险。<br />采集不会更改文件。</p>
+                <Button type="primary" onClick={collect}>采集 {scope} 目录</Button>
+              </> : <>
+                <h2>暂时无法采集 {scope}</h2>
+                <p>{connectionLabel}。{provider.data?.state === 'disconnected' ?
+                  '请启动 Everything 完整版的默认实例，等索引加载完成后重新检测。' :
+                  '请在连接诊断中查看 Everything 的索引和组件状态。'}</p>
+                <div className="panel-actions">
+                  <Button type="primary" loading={provider.isFetching} onClick={diagnose}>重新检测</Button>
+                  <Button onClick={openConnection}>连接诊断</Button>
+                </div>
+              </>}
+          </div>
+        </main>}
+        {snapshot && <Workspace key={`${scope}:${snapshot.id}`} snapshot={snapshot} scope={scope}
+          annotationDrafts={annotationDrafts.current} tab={browseTab} visible={browsing} ready={ready} active={active} settings={settings}
+          settingsLoaded={Boolean(preferences.data)} changeSettings={changeSettings} volumeUsed={volumeUsed}
+          run={run} refresh={refreshSoftware} directoryTab={() => navigate('directory')}
+          reportTarget={reportTarget} restorePanelFocus={() => panelToggle.current?.focus({preventScroll: true})}
+          success={success} trackJob={setJobId} maintain={(item, fromUnexplained) => {
+            setDraft(ruleDraft(item, fromUnexplained));
+            setTab('rules');
+          }} />}
+        {comparing && <GrowthView key={scope} snapshots={snapshots.data ?? []} unit={unit} busy={active}
+          pending={snapshots.isPending} issue={snapshots.error ? errorText(snapshots.error) : undefined}
+          refresh={() => void snapshots.refetch()} />}
+        {tab === 'rules' && <RulesManager initial={draft} active={active} canReclassify={isCurrent(snapshot)}
+          reclassify={reclassify} run={run} success={success} />}
+        {tab === 'settings' && <SettingsPage settings={settings} change={changeSettings}
+          loaded={Boolean(preferences.data)} saving={Boolean(desiredSettings)}
+          issue={preferences.error ? errorText(preferences.error) : undefined} retry={() => void preferences.refetch()}
+          provider={provider.data} diagnosing={provider.isFetching}
+          providerIssue={provider.error ? errorText(provider.error) : undefined}
+          diagnose={diagnose}
+          connectionRequest={connectionRequest} active={active} canReclassify={isCurrent(snapshot)}
+          refreshSoftware={refreshSoftware} reclassify={reclassify} clear={async () => {
+            await api.clear();
+            annotationDrafts.current.clear();
+            setSnapshotChoice(null);
+            await client.invalidateQueries({queryKey: ['snapshots']});
+            await client.invalidateQueries({queryKey: ['app-data']});
+            success('分析缓存已清除');
+          }} />}
+        {browsing && <footer><span>{zh.coverage}</span>{snapshot &&
+          <span>{zh.sizeSource[snapshot.sizeSource]}</span>}</footer>}
       </div>
     </div>
-    {diagnostic && <Diagnostics provider={provider.data} pending={provider.isFetching} unit={unit}
-      refresh={() => {void provider.refetch(); void drives.refetch();}} active={active}
-      clear={() => run(async () => {
-        await api.clear();
-        setSnapshotChoice(null);
-        await client.invalidateQueries();
-      })}
-      close={() => setDiagnostic(false)} />}
   </ConfigProvider>;
 }
 
 function DriveCard({drive, active, unit, select}: {
   drive: DriveInfo; active: boolean; unit: Unit; select: () => void;
 }) {
-  const usage = formatPercent(drive.usedBytes, drive.totalBytes);
+  const usage = formatPercent(drive.usedBytes, drive.totalBytes).replace(/\.00%$/, '%');
+  const percent = percentWidth(drive.usedBytes, drive.totalBytes);
   const driveName = {fixed: '本地卷', removable: '可移动卷', network: '网络卷', other: '无卷标'};
   return <button className="drive-card" data-drive={drive.letter} aria-pressed={active}
     onClick={select}
-    title={`${drive.letter}: · ${drive.label || '无卷标'} · 已用 ${formatBytes(drive.usedBytes, 'B')}`}>
-    <span className="drive-name"><Icon name="drive" />
-      <strong className="numbers">{drive.letter}:</strong>
-      <span>{drive.label || driveName[drive.driveType]}</span></span>
+    title={`${drive.letter}: · ${drive.label || '无卷标'} · 已用 ${formatBytes(drive.usedBytes, 'B')} / 总容量 ${formatBytes(drive.totalBytes, 'B')}`}>
+    <span className="drive-name">
+      <strong className="drive-letter numbers">{drive.letter}:</strong>
+      <span className="drive-label">{drive.label || driveName[drive.driveType]}</span>
+      <strong className="drive-percent numbers">{usage}</strong>
+    </span>
     <span className="drive-usage numbers"><span>{formatBytes(drive.usedBytes, unit)}</span>
       <span> / {formatBytes(drive.totalBytes, unit)}</span></span>
-    <span className="meter" role="img" aria-label={`卷已用 ${usage}`}>
-      <span style={{width: `${percentWidth(drive.usedBytes, drive.totalBytes)}%`}} />
+    <span className="meter drive-meter" data-band={percent >= 90 ? 'high' : percent >= 75 ? 'mid' : 'low'}
+      role="img" aria-label={`卷已用 ${usage}`}>
+      <span style={{width: `${percent}%`}} />
     </span>
   </button>;
 }
 
-function JobProgress({job, active, cancel, error}: {
+function JobProgress({job, active, cancel, error, dismiss}: {
+  dismiss: () => void;
   job?: Job; active: boolean; cancel: () => void; error?: string;
 }) {
   const task = job?.kind === 'cleanup' ? '正在移入 Windows 回收站' :
     job?.kind === 'rollup' ? '正在从文件索引补算目录大小' :
+    job?.kind === 'reclassify' ? '正在使用最新规则重新识别快照' :
     job?.kind === 'software' ? '正在读取软件登记' : '正在采集目录';
   const state = job?.state === 'cancelling' ? '正在请求取消' :
     job?.state === 'publishing' ? '正在发布快照' : job ? task : '正在启动任务…';
@@ -230,14 +433,15 @@ function JobProgress({job, active, cancel, error}: {
   const total = job?.listedTotal ?? null;
   return <div className="job-strip" data-error={Boolean(problem && job?.state !== 'cancelled')}
     role="status">
-    <span>{problem ?? state}</span>
-    {active && job?.kind !== 'software' && <>
-      <span className="numbers">
-        {count(job?.downloaded ?? 0)}{total !== null ? ` / ${count(total)}` : ''}
-      </span>
-      {total !== null && <span className="meter" aria-hidden="true"><span style={{
+    <span className="job-label">{problem ?? state}</span>
+    {!active && <Button size="small" onClick={dismiss}>关闭</Button>}
+    {active && <>
+      <span className="meter job-meter" aria-hidden="true">{total !== null && <span style={{
         width: `${percentWidth(String(job?.downloaded ?? 0), String(total))}%`,
-      }} /></span>}
+      }} />}</span>
+      {job?.kind !== 'software' && <span className="job-count numbers">
+        {count(job?.downloaded ?? 0)}{total !== null ? ` / ${count(total)}` : ''}
+      </span>}
     </>}
     {active && <Button size="small" disabled={!job || job.finished !== null ||
       job.state === 'cancelling' ||
@@ -246,47 +450,124 @@ function JobProgress({job, active, cancel, error}: {
 }
 
 type WorkspaceProps = {
-  snapshot?: Snapshot; scope: string; tab: Tab; ready: boolean; active: boolean; unit: Unit;
-  basis: PercentBasis; setUnit: (unit: Unit) => void; setBasis: (basis: PercentBasis) => void;
-  volumeUsed: string | null; showInspector: boolean; closeInspector: () => void;
+  annotationDrafts: AnnotationDrafts; snapshot: Snapshot; scope: string; tab: BrowseTab; visible: boolean; ready: boolean; active: boolean;
+  settings: AppSettings; settingsLoaded: boolean; changeSettings: (patch: Partial<AppSettings>) => void;
+  volumeUsed: string | null;
   run: (work: () => Promise<unknown>) => Promise<void>; refresh: () => void;
   directoryTab: () => void; success: (message: string) => void;
-  trackJob: (jobId: number) => void;
+  reportTarget: HTMLElement | null; restorePanelFocus: () => void;
+  trackJob: (jobId: number) => void; maintain: (item: GridItem, fromUnexplained?: boolean) => void;
 };
-function Workspace({snapshot, scope, tab, ready, active, unit, basis, setUnit, setBasis, volumeUsed,
-  showInspector, closeInspector, run, refresh, directoryTab, success, trackJob}: WorkspaceProps) {
+function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, active, settings, settingsLoaded,
+  changeSettings, volumeUsed, run, refresh, directoryTab, reportTarget, restorePanelFocus,
+  success, trackJob, maintain}: WorkspaceProps) {
   const client = useQueryClient();
-  const [showFiles, setShowFiles] = useState(true);
-  const [expanded, setExpanded] = useState<Expansion>(new Map());
-  const [focus, setFocus] = useState<Directory>();
+  const {unit, percentBasis: basis} = settings;
+  const showFiles = settings.showFiles && isCurrent(snapshot);
   const [selected, setSelected] = useState<GridItem>();
+  const [sortChoice, setSortChoice] = useState<Partial<Record<BrowseTab, Sort>>>({});
+  const sort = sortChoice[tab] ?? (tab === 'unknown' ? 'largest' : settings.defaultSort);
+  const [selectionTab, setSelectionTab] = useState(tab);
+  const [selectionSort, setSelectionSort] = useState(sort);
+  // 导出和清理都依赖当前选中项，切换结果集时不能沿用上一页的目录。
+  if (selectionTab !== tab || selectionSort !== sort) {
+    setSelectionTab(tab);
+    setSelectionSort(sort);
+    setSelected(undefined);
+  } else if (!showFiles && selected?.kind === 'file') {
+    setSelected(undefined);
+  }
+  const showInspector = visible && settings.inspectorOpen && Boolean(selected);
+  const [retainInspector, setRetainInspector] = useState(showInspector);
+  useEffect(() => {
+    if (showInspector) {
+      setRetainInspector(true);
+      return;
+    }
+    // Keep the content present during the exit, then reset the panel's local forms.
+    const timer = window.setTimeout(() => setRetainInspector(false), panelDuration);
+    return () => window.clearTimeout(timer);
+  }, [showInspector]);
+  const [rowHeight, setRowHeight] = useState(() => {
+    const saved = Number(localStorage.getItem('treeRowHeight'));
+    return [28, 36, 48].includes(saved) ? saved : 36;
+  });
+  const [expanded, setExpanded] = useState<Expansion>(new Map());
+  // 折叠分支不再参与查询，重新打开时再恢复其内部展开的目录。
+  const folded = useRef(new Map<number, Directory[]>());
+  const resetTree = () => {
+    folded.current.clear();
+    setExpanded(new Map());
+  };
+  const [focus, setFocus] = useState<Directory>();
   const [search, setSearch] = useState('');
   const [term, setTerm] = useState('');
-  const [quick, setQuick] = useState<{tab: Tab; value: Filter}>();
-  const [sortChoice, setSortChoice] = useState<Partial<Record<Tab, View['sort']>>>({});
-  const sort = sortChoice[tab] ??
-    (tab === 'junk' && snapshot?.sizeIndexed ? 'largest' : 'name');
-  const [software, setSoftware] = useState<string | null>(null);
-  const [report, setReport] = useState(false);
-  const [reportAll, setReportAll] = useState(false);
+  const [quick, setQuick] = useState<{tab: BrowseTab; value: Filter}>();
+  const sortBy = (value: Sort) => setSortChoice((prior) => ({...prior, [tab]: value}));
+  const bySoftware = useQuery({
+    queryKey: ['software-summary', snapshot?.id, snapshot?.revision],
+    queryFn: () => api.summary(snapshot!.id, true),
+    enabled: Boolean(snapshot && tab === 'software'),
+  });
+  const [softwareId, setSoftware] = useState<string | null>(null);
+  const [purpose, setPurpose] = useState<Purpose | null>(null);
+  const products = bySoftware.data?.groupBytes ?? [];
+  const currentProduct = products.find(([id]) => id === softwareId) ?? products[0];
+  const software = currentProduct?.[0] ?? null;
+  const registration = bySoftware.data?.registered;
+  const reviewIds = new Set(!registration || bySoftware.data?.catalogIncomplete ? [] :
+    bySoftware.data?.snapshotRegistered?.filter((id) => !Object.hasOwn(registration, id)));
+  const selectedPurpose = softwareId === software ? purpose : null;
+  const chooseProduct = (id: string) => {
+    setSoftware(id);
+    setPurpose(null);
+    setSelected(undefined);
+  };
+  const [groupUnexplained, setGroupUnexplained] = useState(true);
+  const [unexplainedSoftware, setUnexplainedSoftware] = useState<{value: string; label: string}>();
+  const [report, setReport] = useState<{item?: GridItem; all: boolean}>();
+  if (report?.item?.kind === 'file' && !showFiles) setReport(undefined);
   const [exporting, setExporting] = useState(false);
+  const clearSelection = useCallback(() => {
+    setSelected(undefined);
+    setReport((current) => current?.all ? {all: true} : undefined);
+  }, []);
+  const locationRequest = useRef(0);
+  const mainPane = useRef<HTMLElement>(null);
   useEffect(() => {
-    const timer = setTimeout(() => setTerm(search.trim()), 170);
+    const next = search.trim();
+    if (next === term) return;
+    const timer = setTimeout(() => {setTerm(next); setSelected(undefined);}, 170);
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [search, term]);
   const filter = quick?.tab === tab ? quick.value : undefined;
-  const chooseFilter = (value: Filter) => setQuick(filter === value ? undefined : {tab, value});
+  const chooseFilter = (value: Filter) => {
+    setSelected(undefined);
+    setQuick(filter === value ? undefined : {tab, value});
+  };
   const hierarchical = tab === 'directory' && !term && !filter;
   const mode = tab === 'junk' ? 'junk' : tab === 'unknown' ? 'unexplained' : 'all';
   const view: View = {
     ...branchView(hierarchical ? focus?.id ?? null : null), search: term, sort,
     mode: hierarchical ? 'branch' : mode, software: tab === 'software' ? software : null,
+    ...(tab === 'software' ? {purpose: selectedPurpose} : {}),
+    ...(tab === 'unknown' && groupUnexplained ? {groupUnexplained: true} : {}),
+    ...(tab === 'unknown' && unexplainedSoftware ? {unexplainedSoftware: unexplainedSoftware.value} : {}),
     ...filters.find((item) => item.id === filter)?.view,
   };
+  const groupView: View = {...view, sort: 'name', groupUnexplained: undefined, unexplainedSoftware: undefined};
+  const unexplainedGroups = useQuery({
+    queryKey: ['unexplained-software', snapshot?.id, snapshot?.revision, groupView],
+    queryFn: () => api.unexplainedSoftware(snapshot!, groupView),
+    enabled: Boolean(snapshot && visible && tab === 'unknown'),
+  });
   const detailId = selected?.kind === 'directory' ? selected.entry.id : null;
   const detail = useQuery({queryKey: ['detail', snapshot?.id, detailId, snapshot?.revision],
     queryFn: () => api.detail(snapshot!.id, detailId!),
-    enabled: Boolean(snapshot && showInspector && detailId !== null)});
+    enabled: Boolean(snapshot && visible && (showInspector || tab === 'unknown') && detailId !== null)});
+  const detailedDirectory = detail.data?.directory;
+  const draftUnexplained = selected?.kind === 'directory' && detailedDirectory?.id === selected.entry.id ?
+    () => maintain({...selected, entry: detailedDirectory}, true) : undefined;
   const fileParentId = selected?.kind === 'file' ? selected.parentId : null;
   const fileParent = useQuery({
     queryKey: ['detail', snapshot?.id, fileParentId, snapshot?.revision],
@@ -294,138 +575,385 @@ function Workspace({snapshot, scope, tab, ready, active, unit, basis, setUnit, s
     enabled: Boolean(snapshot && showInspector && fileParentId !== null),
   });
   const inspected = selected?.kind === 'file' && fileParent.data ?
-    {...selected, parentBytes: fileParent.data.directory.bytes} : selected;
+    {...selected, parentBytes: fileParent.data.directory.sizeState === 'partial' ? null : fileParent.data.directory.bytes} : selected;
   const focused = useQuery({
     queryKey: ['detail', snapshot?.id, focus?.id, snapshot?.revision],
     queryFn: () => api.detail(snapshot!.id, focus!.id),
     enabled: Boolean(snapshot && focus && hierarchical),
   });
-  const summary = useQuery({queryKey: ['classification', snapshot?.id, snapshot?.revision],
-    queryFn: () => api.classificationSummary(snapshot!.id),
-    enabled: snapshot?.state === 'complete'});
-  const bySoftware = useQuery({
-    queryKey: ['software-summary', snapshot?.id, snapshot?.revision],
-    queryFn: () => api.summary(snapshot!.id, true),
-    enabled: Boolean(snapshot && tab === 'software'),
-  });
-  const toggle = (entry: Directory) => setExpanded((prior) => {
-    if (!prior.has(entry.id)) return new Map(prior).set(entry.id, entry);
-    const closed = new Set([entry.id]);
-    const remaining: Expansion = new Map();
-    // The parent is always opened before its descendants.
-    for (const [id, item] of prior) {
-      if (id === entry.id || (item.parentId !== null && closed.has(item.parentId))) closed.add(id);
-      else remaining.set(id, item);
+  const showSummary = (tab === 'directory' || tab === 'junk') && snapshot.state === 'complete';
+  const summary = useQuery({queryKey: ['classification', snapshot.id, snapshot.revision],
+    queryFn: () => api.classificationSummary(snapshot.id), enabled: showSummary});
+  const classifications = showSummary ? summary.data : undefined;
+  const visibleFilters = (classifications ? quickFilters : filters)
+    .filter(({id}) => tab !== 'junk' || id !== 'unknown');
+  const selectDirectory = (entry: Directory) => ({key: directoryKey(entry.id), kind: 'directory' as const, entry});
+  const toggle = (entry: Directory) => {
+    const next = new Map(expanded);
+    if (next.delete(entry.id)) {
+      setSelected((current) => current && withinDirectory(current.entry.path, entry.path) ?
+        selectDirectory(entry) : current);
+      const descendants: Directory[] = [];
+      // The parent is always opened before its descendants.
+      const closed = new Set([entry.id]);
+      for (const [id, item] of next) {
+        if (item.parentId !== null && closed.has(item.parentId)) {
+          closed.add(id);
+          descendants.push(item);
+          next.delete(id);
+        }
+      }
+      folded.current.set(entry.id, descendants);
+    } else {
+      next.set(entry.id, entry);
+      for (const child of folded.current.get(entry.id) ?? []) next.set(child.id, child);
+      folded.current.delete(entry.id);
     }
-    return remaining;
-  });
+    setExpanded(next);
+  };
   const save = (revision: number, annotation: Annotation) => run(async () => {
     if (!snapshot || detailId === null) return;
-    await api.annotation(snapshot.id, detailId, revision, annotation);
+    try {
+      await api.annotation(snapshot.id, detailId, revision, annotation);
+    } catch (error) {
+      if ((error as {code?: string})?.code === 'annotation_conflict') {
+        await client.invalidateQueries({queryKey: ['detail', snapshot.id, detailId]});
+      }
+      throw error;
+    }
+    if (annotationDrafts.get(detailId)?.annotation === annotation) annotationDrafts.delete(detailId);
     await client.invalidateQueries({queryKey: ['snapshots', scope]});
     await client.invalidateQueries({queryKey: ['detail', snapshot.id, detailId]});
     success('已保存本机标注');
   });
   const scopeSnapshot = tab === 'software' && software === null ? undefined : snapshot;
-  const canExport = Boolean(snapshot && snapshot.state !== 'collecting' &&
-    (detailId !== null || snapshot.state === 'complete'));
-  const clearFilter = () => {setQuick(undefined); setSearch(''); setTerm('');};
-  function jump(directory?: Directory) {
+  const canExport = search.trim() === term && snapshot.state !== 'collecting' &&
+    (detailId !== null || snapshot.state === 'complete');
+  const reportItem = report?.item;
+  const wholeReport = report?.all === true;
+  const reportingFile = !wholeReport && reportItem?.kind === 'file';
+  const clearFilter = () => {
+    setSelected(undefined);
+    setPurpose(null); setQuick(undefined); setSearch(''); setTerm(''); setUnexplainedSoftware(undefined);
+  };
+  type Place = {
+    directory?: Directory; target?: Directory; search?: string; filter?: Filter;
+    expanded?: Expansion; folded?: Map<number, Directory[]>;
+  };
+  const [past, setPast] = useState<Place[]>([]);
+  const [future, setFuture] = useState<Place[]>([]);
+  const [reveal, setReveal] = useState<Directory>();
+  const currentPlace = (): Place => ({
+    directory: focus, expanded, folded: new Map(folded.current),
+    search: tab === 'directory' ? term : '', filter: tab === 'directory' ? filter : undefined,
+    target: tab === 'directory' && selected?.kind === 'directory' ? selected.entry : undefined,
+  });
+  function visit(place: Place) {
+    locationRequest.current += 1;
     directoryTab();
-    setFocus(directory);
-    setExpanded(new Map());
-    clearFilter();
+    setSelectionTab('directory');
+    setSelectionSort(sortChoice.directory ?? settings.defaultSort);
+    setFocus(place.directory);
+    setExpanded(place.expanded ?? new Map());
+    folded.current = new Map(place.folded);
+    setSearch(place.search ?? '');
+    setTerm(place.search ?? '');
+    setQuick(place.filter ? {tab: 'directory', value: place.filter} : undefined);
+    setUnexplainedSoftware(undefined);
+    const item = place.target ?? (place.search || place.filter ? undefined : place.directory);
+    setSelected(item ? selectDirectory(item) : undefined);
+    setReveal(place.target?.id === place.directory?.id ? undefined : place.target);
+    requestAnimationFrame(() => mainPane.current?.querySelector<HTMLElement>('.treegrid')?.focus({preventScroll: true}));
   }
-  return <div className="workspace" data-inspector={showInspector}>
-    <main className="main-pane" aria-label="目录工作区">
+  function jump(directory?: Directory, target?: Directory) {
+    const place = currentPlace();
+    setPast((history) => [...history.slice(-49), place]);
+    setFuture([]);
+    visit({directory, target});
+  }
+  const previous = past.length ? () => {
+    setFuture([...future, currentPlace()]);
+    setPast(past.slice(0, -1));
+    visit(past[past.length - 1]);
+  } : undefined;
+  const next = future.length ? () => {
+    setPast([...past, currentPlace()]);
+    setFuture(future.slice(0, -1));
+    visit(future[future.length - 1]);
+  } : undefined;
+  useEffect(() => () => {locationRequest.current += 1;}, [tab, visible, snapshot.revision]);
+  // 列表会缩短超过 640 个字符的路径，复制和编写规则必须使用完整值。
+  const fullDirectory = async (entry: Directory) => entry.path.endsWith('…') ?
+    (await api.detail(snapshot.id, entry.id)).directory : entry;
+  function locateDirectory(entry: Directory) {
+    const request = ++locationRequest.current;
+    void run(async () => {
+      const parent = entry.parentId === null ? undefined : (await api.detail(snapshot.id, entry.parentId)).directory;
+      if (request === locationRequest.current) jump(parent, entry);
+    });
+  }
+  const copyText = (text: string | Promise<string>) => void run(async () => {
+    await navigator.clipboard.writeText(await text);
+    success('已复制到剪贴板');
+  });
+  const menuFor = (item: GridItem) => [
+    ...(item.kind === 'directory' ? [
+      {key: 'enter', label: '进入目录', onClick: () => jump(item.entry)},
+      {key: 'locate', label: '在目录树中定位', onClick: () => locateDirectory(item.entry)},
+    ] : [{key: 'parent', label: '进入所在目录', onClick: () => goToPath(parentPath(item.entry.path, scope))}]),
+    {key: 'name', label: '复制名称', onClick: () => copyText(item.entry.name)},
+    {key: 'path', label: '复制完整路径', onClick: () => copyText(item.kind === 'directory' ? fullDirectory(item.entry).then((entry) => entry.path) : item.entry.path)},
+    {key: 'summary', label: '复制用途说明', onClick: () => copyText(item.entry.attribution.summary)},
+    ...(item.kind === 'directory' ? [{key: 'rule', label: '编写目录规则', onClick: () => void run(async () => maintain({...item, entry: await fullDirectory(item.entry)}, tab === 'unknown'))}] : []),
+  ];
+  const focusedDirectory = focused.data?.directory ?? focus;
+  const located = hierarchical && focusedDirectory ? selectDirectory(focusedDirectory) : inspected;
+  const location = located?.kind === 'file' ? parentPath(located.entry.path, scope) : located?.kind === 'directory' && detail.data?.directory.id === located.entry.id ?
+    detail.data.directory.path : located?.entry.path ?? scope;
+  const goToPath = (input: string) => {
+    const raw = input.trim().replace(/^"(.*)"$/, '$1').replaceAll('/', '\\');
+    const path = raw.replace(/\\+$/, '') + (/^[a-z]:\\*$/i.test(raw) ? '\\' : '');
+    if (!path.toLowerCase().startsWith(scope.toLowerCase())) {
+      void run(async () => {throw new Error('请输入当前磁盘的完整目录路径。');});
+      return;
+    }
+    if (path.toLowerCase() === scope.toLowerCase()) {jump(); return;}
+    const known = [...expanded.values(), fileParent.data?.directory].find((entry) => entry?.path === path);
+    if (known) {jump(known); return;}
+    if (!snapshot) return;
+    const request = ++locationRequest.current;
+    void run(async () => {
+      const parentId = located?.kind === 'file' ? located.parentId : located?.entry.parentId;
+      if (parentId != null && (located?.kind === 'file' ? location : parentPath(location, scope)) === path) {
+        const parent = await api.detail(snapshot.id, parentId);
+        if (request === locationRequest.current) jump(parent.directory);
+        return;
+      }
+      const entry = await api.findDirectory(snapshot.id, path);
+      if (request === locationRequest.current) jump(entry);
+    });
+  };
+  const goBack = hierarchical && focusedDirectory ?
+    () => goToPath(parentPath(focusedDirectory.path, scope)) : undefined;
+  const collapseAll = () => {
+    if (selected) {
+      const ancestor = [...expanded.values()].find((entry) => withinDirectory(selected.entry.path, entry.path));
+      if (ancestor) setSelected(selectDirectory(ancestor));
+    }
+    resetTree();
+  };
+  return <div className="workspace" data-software={tab === 'software'} hidden={!visible} data-inspector={showInspector}
+    style={{'--panel-duration': `${panelDuration}ms`} as CSSProperties}>
+    {visible && reportTarget && createPortal(
+      <Button className="report-button" icon={<Icon name="export" />} disabled={!canExport}
+        onClick={() => setReport({item: selected, all: !selected})}>导出报告</Button>, reportTarget,
+    )}
+    <div className="control-deck">
       <div className="view-tools">
         <div className="view-tools-primary">
           <Input className="search" aria-label="搜索目录" prefix={<Icon name="search" />} allowClear
             placeholder="搜索目录名或路径" value={search} maxLength={256}
             onChange={(event) => setSearch(event.target.value)} />
-          <Select aria-label="排序" value={sort}
-            onChange={(sort) => setSortChoice({...sortChoice, [tab]: sort})} options={[
-            {value: 'name', label: '按名称'}, {value: 'largest', label: '按大小'},
-          ]} />
-          <div className="tree-actions">
-            <label className="file-switch"><Switch size="small" aria-label="显示文件"
-              checked={showFiles} onChange={setShowFiles} /><span>显示文件</span></label>
-            <button className="icon-button" aria-label="全部收起" title="全部收起"
-              disabled={!expanded.size || !hierarchical} onClick={() => setExpanded(new Map())}>
-              <Icon name="collapse" />
-            </button>
-          </div>
-          <Button className="report-button" icon={<Icon name="export" />} disabled={!canExport}
-            onClick={() => {setReportAll(detailId === null); setReport(true);}}>导出报告</Button>
+          <Select<Sort> aria-label="排序" value={sort} onChange={sortBy} options={options(zh.sort)} />
+          {tab === 'directory' && <div className="tree-actions">
+            <Select<number> aria-label="目录行高" className="row-density" value={rowHeight} disabled={!hierarchical}
+              options={[{value: 28, label: '紧凑'}, {value: 36, label: '标准'}, {value: 48, label: '舒适'}]}
+              onChange={(height) => {setRowHeight(height); localStorage.setItem('treeRowHeight', String(height));}} />
+            {isCurrent(snapshot) ? <label className="file-switch" title={hierarchical ? undefined : '清除筛选后可在目录树中显示文件'}>
+              <Switch size="small" aria-label="显示文件" disabled={!settingsLoaded || !hierarchical}
+                checked={showFiles} onChange={(showFiles) => changeSettings({showFiles})} /><span>显示文件</span>
+            </label> : <span className="secondary" title="实时文件不属于历史快照">仅显示目录</span>}
+            <Button className="collapse-all" icon={<Icon name="collapse" />}
+              disabled={!expanded.size || !hierarchical} onClick={collapseAll}>
+              收起全部 ({count(hierarchical ? expanded.size : 0)})
+            </Button>
+          </div>}
         </div>
         <div className="view-tools-display">
           <Segmented<Unit> size="small" aria-label="占用单位" title="1 GB = 1024 MB · 1 MB = 1024 KB"
-            value={unit} onChange={setUnit} options={units} />
-          <Segmented<PercentBasis> size="small" aria-label="百分比口径" value={basis} onChange={setBasis}
+            disabled={!settingsLoaded} value={unit} onChange={(unit) => changeSettings({unit})} options={units} />
+          <Segmented<PercentBasis> size="small" aria-label="百分比口径" value={basis} disabled={!settingsLoaded}
+            onChange={(percentBasis) => changeSettings({percentBasis})}
             options={[{label: '占父目录 %', value: 'parent'}, {label: '占磁盘已用 %', value: 'volume'}]} />
         </div>
       </div>
-      {tab === 'software' && <SoftwareCatalog active={active} refresh={refresh}
-        chosen={software} choose={setSoftware} groups={bySoftware.data?.groups ?? []} />}
-      {summary.data ? <Classifications info={summary.data} unit={unit} /> :
-        tab === 'junk' && snapshot && <div className="summary-strip" role="status">{
+      {classifications ? <Classifications info={classifications} unit={unit} filter={filter} choose={chooseFilter} /> :
+        tab === 'junk' && <div className="classification-status" role="status">{
           summary.error ? errorText(summary.error) : snapshot.state === 'complete' ? '正在汇总分类…' :
             '采集完成后显示清理候选估算'}</div>}
-      <div className="filter-line">
-        {hierarchical && focus && <nav className="breadcrumb" aria-label="聚焦路径">
-          <button onClick={() => jump()}>{scope}</button><Icon name="chevron" />
-          <span title={focus.path}>{focus.name}</span>
-        </nav>}
-        <div className="quick-filters" aria-label="快捷筛选">
-          {filters.map((item) => <button key={item.id} data-filter={item.id}
+      <div className="context-strip">
+        <Breadcrumb previous={previous} next={next} active={visible} scope={scope} path={location} go={goToPath} back={goBack} />
+        <div className="quick-filters" role="group" aria-label="快捷筛选">
+          {visibleFilters.map((item) => <button key={item.id} data-filter={item.id}
             className="filter-chip" aria-pressed={filter === item.id}
-            disabled={tab === 'junk' && item.id === 'unknown'}
             onClick={() => chooseFilter(item.id)}>{item.text}</button>)}
-          {(filter || search) && <button className="clear-filter" onClick={clearFilter}>
+          {(filter || search || (tab === 'software' && selectedPurpose) || (tab === 'unknown' && unexplainedSoftware)) && <button className="clear-filter" onClick={clearFilter}>
             清除筛选
           </button>}
         </div>
       </div>
-      <TreeGrid snapshot={scopeSnapshot} scope={scope} view={view} hierarchical={hierarchical}
-        showFiles={showFiles} canFetchFiles={ready && !active} expanded={expanded} toggle={toggle}
-        selected={selected?.key} select={setSelected} unit={unit} basis={basis} used={volumeUsed}
-        focus={focus ? focused.data?.directory ?? focus : undefined}
-        empty={!snapshot ? '采集目录后可浏览索引结果' : tab === 'software' && software === null ?
+    </div>
+      {tab === 'software' && <SoftwareCatalog active={active} refresh={refresh}
+        chosen={software} choose={chooseProduct} groups={products} reviewIds={reviewIds} pathOnly={bySoftware.data?.pathOnly ?? []}
+        status={bySoftware.error ? errorText(bySoftware.error) : snapshot && bySoftware.isPending ?
+          '正在汇总软件占用…' : '当前快照没有关联软件'}
+        unit={unit} basis={basis} used={volumeUsed} />}
+    <main ref={mainPane} className="main-pane" aria-label="目录工作区">
+      {tab === 'software' && currentProduct && <SoftwareBreakdown group={currentProduct}
+        programs={bySoftware.data?.localPrograms?.[currentProduct[0]] ?? []}
+        versions={registration?.[currentProduct[0]]} review={reviewIds.has(currentProduct[0])}
+        incomplete={Boolean(bySoftware.data?.catalogIncomplete)}
+        items={bySoftware.data?.softwarePurposes?.[currentProduct[0]] ?? []} selected={selectedPurpose}
+        unit={unit} inferred={bySoftware.data?.pathOnly?.includes(currentProduct[0]) ?? false}
+        choose={(value) => {setSoftware(currentProduct[0]); setPurpose(value); setSelected(undefined);}} />}
+      <TreeGrid menuFor={menuFor} reveal={reveal} finishReveal={() => setReveal(undefined)} rowHeight={rowHeight} snapshot={scopeSnapshot} scope={scope} view={view} hierarchical={hierarchical}
+        showFiles={showFiles} canFetchFiles={visible && ready && !active} expanded={expanded} toggle={toggle}
+        selected={selected} select={setSelected} clearSelection={clearSelection} unit={unit} basis={basis} used={volumeUsed}
+        focus={focusedDirectory} sortBy={sortBy} enter={jump} back={goBack}
+        unexplained={tab === 'unknown' ? {
+          group: (group) => {setGroupUnexplained(group); setSelected(undefined);}, draft: draftUnexplained,
+          software: unexplainedSoftware,
+          chooseSoftware: (group) => {setUnexplainedSoftware(group); setSelected(undefined);},
+          softwareOptions: (unexplainedGroups.data ?? []).map(([value, name]) => ({
+            value, label: value === 'unknown' ? '归属不明' : value === 'conflicting' ? '归属冲突' : name,
+          })),
+          softwareLoading: unexplainedGroups.isFetching,
+          softwareRetry: unexplainedGroups.isError ? () => void unexplainedGroups.refetch() : undefined,
+          issue: detail.error ? errorText(detail.error) : undefined,
+          retry: () => void detail.refetch(),
+          pending: detail.isFetching,
+        } : undefined}
+        empty={tab === 'software' && software === null ?
           '选择一项软件查看关联目录' : hierarchical ? '当前范围没有可显示的目录或文件' :
-            '没有符合条件的目录'} />
+            tab === 'unknown' ? (term || filter || unexplainedSoftware ? '没有符合筛选条件的待解释目录' : '当前快照没有待解释目录') :
+              '没有符合条件的目录'} />
     </main>
-    {showInspector && <Inspector item={inspected} detail={detail.data} snapshot={snapshot}
-      pending={detail.isFetching} issue={detail.error ? errorText(detail.error) : undefined}
-      unit={unit} used={volumeUsed} scope={scope} close={closeInspector} save={save} trackJob={trackJob}
-      focus={() => {
-        if (selected?.kind === 'directory') jump(detail.data?.directory ?? selected.entry);
-      }} />}
-    <Modal title="导出目录报告" open={report} onCancel={() => setReport(false)} footer={null}>
-      <p>报告包括本机路径、分类、证据和已保存的标注。</p>
-      <Checkbox disabled={detailId === null || snapshot?.state !== 'complete'} checked={reportAll}
-        onChange={(event) => setReportAll(event.target.checked)}>导出整个完整快照</Checkbox>
+    <div className="inspector-shell" inert={!showInspector}>
+      <WidthHandle panel />
+      {visible && (showInspector || retainInspector) ? <Inspector item={inspected} detail={detail.data} snapshot={snapshot}
+        pending={detail.isFetching} issue={detail.error ? errorText(detail.error) : undefined}
+        unit={unit} basis={basis} used={volumeUsed} scope={scope} close={() => {
+          restorePanelFocus(); changeSettings({inspectorOpen: false});
+        }}
+        active={active} drafts={annotationDrafts} save={save} trackJob={trackJob} maintain={tab === 'unknown' ? draftUnexplained : maintain}
+        focus={() => {
+          if (selected?.kind === 'directory') jump(detail.data?.directory ?? selected.entry);
+        }} /> : <div id="details" hidden />}
+    </div>
+    <Modal className="export-modal" title={reportingFile ? '导出文件报告' : '导出目录报告'}
+      open={visible && Boolean(report)} onCancel={() => {if (!exporting) setReport(undefined);}} footer={null}>
+      <p>{reportingFile ? '仅导出这个文件的路径、索引大小和分类信息，不含文件内容。' :
+        wholeReport ? '包含此快照中所有目录的路径、分类、证据和已保存的标注，不受当前筛选限制。' :
+          '仅导出这个目录的路径、分类、证据和已保存的标注。'}</p>
+      <div className="export-scope">
+        <p><strong>{wholeReport ? '整个快照' : reportingFile ? '所选文件' : '所选目录'}</strong>
+          <span className="numbers">{wholeReport ? scope + ' · ' + count(snapshot.count) + ' 个目录' : reportItem?.entry.path}</span></p>
+        {reportItem && snapshot.state === 'complete' && <Checkbox disabled={exporting} checked={wholeReport}
+          onChange={(event) => setReport({item: reportItem, all: event.target.checked})}>导出整个快照</Checkbox>}
+      </div>
       <div className="modal-actions">{(['json', 'csv'] as const).map((format) =>
-        <Button key={format} loading={exporting} onClick={() => void run(async () => {
-          if (!snapshot) return;
+        <Button key={format} type={format === 'json' ? 'primary' : 'default'} icon={<Icon name="export" />}
+          loading={exporting} onClick={() => void run(async () => {
+          if (!report || exporting) return;
+          // 只有明确选择整份快照时才发送空数组，选中项失效时不能放大导出范围。
+          const selection = wholeReport ? [] : !reportItem ? undefined : reportItem.kind === 'file' ? {
+            parentId: reportItem.parentId, path: reportItem.entry.path, sort: reportItem.sort, offset: reportItem.offset,
+          } : [reportItem.entry.id];
+          if (!selection) return;
           setExporting(true);
           try {
-            const selection = reportAll || detailId === null ? [] : [detailId];
             const result = await api.export(snapshot, selection, format);
-            if (result) {setReport(false); success(`已导出 ${count(result.count)} 项`);}
+            if (result) {setReport(undefined); success(`已导出 ${count(result.count)} 项`);}
           } finally {setExporting(false);}
         })}>{format.toUpperCase()}</Button>)}</div>
     </Modal>
   </div>;
 }
 
-function Classifications({info, unit}: {info: ClassificationSummary; unit: Unit}) {
+function withinDirectory(path: string, directory: string) {
+  return path.toLowerCase().startsWith(`${directory.replace(/\\+$/, '').toLowerCase()}\\`);
+}
+
+function parentPath(path: string, scope: string) {
+  const directory = path.replace(/\\+$/, '');
+  return path.slice(0, Math.max(scope.length, directory.lastIndexOf('\\')));
+}
+
+function Breadcrumb({scope, path, go, back, previous, next, active}: {
+  previous?: () => void; next?: () => void; active: boolean;
+  scope: string; path: string; go: (path: string) => void; back?: () => void;
+}) {
+  const rail = useRef<HTMLDivElement>(null);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable=true]')) return;
+      if (event.defaultPrevented || document.querySelector('.ant-modal-wrap:not([style*="display: none"])')) return;
+      if (event.ctrlKey && event.key.toLowerCase() === 'l') setEditing(true);
+      else if (event.altKey && event.key === 'ArrowLeft' && previous) previous();
+      else if (event.altKey && event.key === 'ArrowRight' && next) next();
+      else if (event.altKey && event.key === 'ArrowUp' && back) back();
+      else return;
+      event.preventDefault();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [active, previous, next, back]);
+  useEffect(() => {
+    if (rail.current) rail.current.scrollLeft = rail.current.scrollWidth;
+  }, [path]);
+  const segments = path.slice(scope.length).split('\\').filter(Boolean);
+  return <nav className="breadcrumb" aria-label="当前位置">
+    <button type="button" disabled={!previous} onClick={previous} aria-label="后退" title="后退 · Alt + ←"><Icon name="back" /></button>
+    <button type="button" disabled={!next} onClick={next} aria-label="前进" title="前进 · Alt + →"><Icon name="enter" /></button>
+    {back && <button type="button" className="breadcrumb-back" aria-label="返回上一级" onClick={back} title="返回上一级 · Backspace">
+      <Icon name="back" />
+    </button>}
+    {editing ? <input className="path-input" autoFocus aria-label="输入目录路径" defaultValue={path}
+      onFocus={(event) => event.target.select()} onBlur={() => setEditing(false)}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Enter') {go(event.currentTarget.value); setEditing(false);}
+        if (event.key === 'Escape') setEditing(false);
+      }} /> : <div ref={rail} className="breadcrumb-path">
+      {segments.length ? <button className="numbers" onClick={() => go(scope)}>{scope}</button> :
+        <span className="numbers" aria-current="location">{scope}</span>}
+      {segments.map((part, index) => {
+        const target = `${scope}${segments.slice(0, index + 1).join('\\')}`;
+        return <span className="breadcrumb-part" key={target}><Icon name="chevron" />
+          {index === segments.length - 1 ? <span aria-current="location" title={path}>{part}</span> :
+            <button onClick={() => go(target)} title={target}>{part}</button>}
+        </span>;
+      })}
+    </div>}
+    {!editing && <button type="button" className="edit-path" onClick={() => setEditing(true)}
+      title="输入目录路径 · Ctrl + L">输入路径</button>}
+  </nav>;
+}
+
+function Classifications({info, unit, filter, choose}: {
+  info: ClassificationSummary; unit: Unit; filter?: Filter; choose: (value: Filter) => void;
+}) {
   const groups = new Map(info.junkClass);
-  const categories = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'] as const;
-  return <section className="summary-strip" aria-label="分类汇总">
-    <div className="summary-counts">{categories
-      .map((name) => <div key={name}><Pill value={name}>{zh.junkClass[name]}</Pill>
-        <strong className="numbers">{count(groups.get(name) ?? 0)}</strong></div>)}</div>
-    <div className="summary-size" title={formatBytes(info.topCandidateBytes, 'B')}>
+  return <section className="classification-ribbon" aria-label="分类汇总">
+    <div className="classification-breakdown">
+      <ul className="classification-legend" aria-label="清理分类目录数">
+        {categories.map((name) => <li key={name} data-category={name}>
+          <button type="button" data-filter={name} aria-pressed={filter === name}
+            title={`筛选${zh.junkClass[name]} · 快照共 ${count(groups.get(name) ?? 0)} 个目录`}
+            onClick={() => choose(name)}>
+            <span className="category-dot" aria-hidden="true" />{zh.junkClass[name]}
+            <strong className="numbers">{count(groups.get(name) ?? 0)}</strong>
+          </button>
+        </li>)}
+      </ul>
+      <div className="classification-bar" aria-hidden="true">
+        {categories.map((name) => <span key={name} data-category={name}
+          style={{flexGrow: groups.get(name) ?? 0}} />)}
+      </div>
+    </div>
+    <div className="classification-size" title={`整个快照中不重复的顶层候选目录合计 · ${formatBytes(info.topCandidateBytes, 'B')}，实际可清理文件以预览为准`}>
       <span>顶层候选估算</span>
       <strong className="numbers">{formatBytes(info.topCandidateBytes, unit)}</strong>
       {info.topCandidatesMissingSize > 0 && <small>
@@ -435,29 +963,133 @@ function Classifications({info, unit}: {info: ClassificationSummary; unit: Unit}
   </section>;
 }
 
-function SoftwareCatalog({active, refresh, chosen, choose, groups}: {
-  active: boolean; refresh: () => void; chosen: string | null; choose: (id: string | null) => void;
-  groups: [string, string, number][];
+function SoftwareBreakdown({group, items, selected, choose, unit, inferred, versions, review, incomplete, programs}: {
+  programs: ProgramEvidence[];
+  versions?: string[]; review: boolean; incomplete: boolean;
+  group: GroupBytes; items: PurposeUsage[]; selected: Purpose | null; choose: (value: Purpose | null) => void;
+  unit: Unit; inferred: boolean;
+}) {
+  const [, name, n, total] = group;
+  return <section className="purpose-panel" aria-label="软件用途占用">
+    <div className="purpose-title">
+      <strong title={name}>{name}</strong>
+      {inferred && <span>路径推测</span>}
+      <span>{count(n)} 个目录</span>
+      <b className="numbers">{formatBytes(total, unit)}</b>
+    </div>
+    <div className="registration-evidence" data-review={review}>
+      {group[0] === 'shared:review' ? '多个产品的归属证据同等可信。占用只在这里计算一次，详情中可查看全部候选。' :
+        versions ? '本机登记' + (versions.length ? ' · ' + versions.join('、') : ' · 未提供版本') :
+        incomplete ? '本机清单读取不完整，暂无法核对登记。' :
+        review ? '登记待核对 · 快照曾匹配软件登记，当前清单未匹配。请核对改名、迁移或卸载情况，勿据此删除。' :
+        '未匹配本机登记 · 便携软件和独立组件也可能没有登记。'}
+    </div>
+    {programs.length > 0 && <div className="registration-evidence local-programs"
+      title="最近一次本机清单中匹配到的程序。签名仅使用本机信任数据，未联网检查吊销状态。">
+      {programs.map(({version, signer, shortcut}, index) => <span key={index}>
+        {['本机 EXE', version, shortcut && '快捷方式指向', signer && '签名者 ' + signer].filter(Boolean).join(' · ')}
+      </span>)}
+    </div>}
+    <div className="purpose-options" role="group" aria-label="按用途筛选目录">
+      <button aria-pressed={!selected} onClick={() => choose(null)}>全部用途</button>
+      {items.map(([key, amount, bytes]) => <button key={key} aria-pressed={selected === key}
+        title={zh.purpose[key] + ' · ' + count(amount) + ' 个目录 · ' + formatBytes(bytes, 'B')}
+        onClick={() => choose(selected === key ? null : key)}>
+        <span>{key === 'unknown' ? '用途未知' : zh.purpose[key]}</span>
+        <b className="numbers">{formatBytes(bytes, unit)}</b>
+        <UsageMeter label="软件占用" part={bytes} total={total} />
+      </button>)}
+    </div>
+    <small>占用已跨软件去重，父项扣除已归属子项。下方目录大小包含子项，不能直接相加。</small>
+  </section>;
+}
+
+function SoftwareCatalog({active, refresh, chosen, choose, groups, pathOnly, status, unit, basis, used, reviewIds}: {
+  reviewIds: Set<string>;
+  active: boolean; refresh: () => void; chosen: string | null; choose: (id: string) => void;
+  groups: GroupBytes[]; pathOnly: string[]; status: string; unit: Unit; basis: PercentBasis; used: string | null;
+}) {
+  const [order, setOrder] = useState<'bytes' | 'count' | 'review'>('bytes');
+  const sorted = order === 'review' ? [...groups].sort((a, b) => Number(reviewIds.has(b[0])) - Number(reviewIds.has(a[0]))) :
+    order === 'bytes' ? groups : [...groups].sort((a, b) => b[2] - a[2]);
+  const inferred = new Set(pathOnly);
+  const list = useRef<HTMLDivElement>(null);
+  const [start, setStart] = useState(0);
+  const pageSize = 40;
+  const last = Math.max(0, Math.ceil(sorted.length / pageSize) - 1) * pageSize;
+  const offset = Math.min(start, last);
+  useEffect(() => {
+    const index = sorted.findIndex(([id]) => id === chosen);
+    setStart(index < 0 ? 0 : Math.floor(index / pageSize) * pageSize);
+  }, [chosen, order, groups]);
+  useEffect(() => {
+    list.current?.querySelector('[data-selected="true"]')?.scrollIntoView({block: 'nearest'});
+  }, [chosen, offset, order]);
+  const basisLabel = basis === 'volume' ? '磁盘已用' : '已统计软件合计';
+  const total = basis === 'volume' ? used : groups.some((group) => group[3] !== null) ?
+    String(groups.reduce((sum, group) => sum + BigInt(group[3] ?? 0), 0n)) : null;
+  return <section className="catalog" aria-label="软件占用">
+    <div className="catalog-tools">
+      <Select aria-label="选择关联软件" placeholder="搜索软件" value={chosen ?? undefined}
+        showSearch={{optionFilterProp: 'label'}} onChange={choose}
+        options={sorted.map(([value, name, n]) => ({value, label: `${name}${inferred.has(value) ? '（路径推测）' : ''} · ${count(n)} 项`}))} />
+      <Segmented<'bytes' | 'count' | 'review'> size="small" aria-label="软件排序" value={order === 'review' && !reviewIds.size ? 'bytes' : order}
+        onChange={(value) => {
+          setOrder(value);
+          const first = groups.find(([id]) => reviewIds.has(id));
+          if (value === 'review' && first) choose(first[0]);
+        }}
+        options={[{label: '总占用', value: 'bytes'}, {label: '目录数', value: 'count'},
+          ...(reviewIds.size ? [{label: '待核对 ' + reviewIds.size, value: 'review' as const}] : [])]} />
+    </div>
+    {last > 0 && <div className="catalog-pages">
+        <Button size="small" disabled={!offset} onClick={() => setStart(offset - pageSize)}>上一页</Button>
+        <span className="numbers">{offset / pageSize + 1} / {last / pageSize + 1}</span>
+        <Button size="small" disabled={offset >= last} onClick={() => setStart(offset + pageSize)}>下一页</Button>
+    </div>}
+    <div ref={list} key={offset} className="software-groups" aria-label="软件占用与目录数">
+      {sorted.slice(offset, offset + pageSize).map(([id, name, n, bytes]) => <button type="button" key={id} className="software-group"
+        data-selected={chosen === id} aria-pressed={chosen === id}
+        onClick={() => choose(id)} title={`${name} · ${formatBytes(bytes, 'B')}`}>
+        <span className="software-group-name">{reviewIds.has(id) && <small>待核对 · </small>}{inferred.has(id) && <small>路径推测 · </small>}{name}</span>
+        <span className="software-usage numbers" title={percentHint(bytes, total, basisLabel)}>
+          <span><b>{formatBytes(bytes, unit)}</b><span>{formatPercent(bytes, total)}</span></span>
+          <UsageMeter part={bytes} total={total} label={basisLabel} />
+        </span>
+        <span className="numbers">{count(n)} 个目录</span>
+      </button>)}
+      {!sorted.length && <p className="secondary" role="status">{status}</p>}
+    </div>
+    <SoftwareRegistration active={active} refresh={refresh} chosen={chosen} choose={choose} groups={groups} />
+  </section>;
+}
+
+function SoftwareRegistration({active, refresh, chosen, choose, groups}: {
+  groups?: GroupBytes[];
+  active: boolean; refresh: () => void; chosen?: string | null; choose?: (id: string) => void;
 }) {
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState('');
+  const [open, setOpen] = useState(false);
+  const [term, setTerm] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => {setOffset(0); setTerm(search);}, 250);
+    return () => clearTimeout(timer);
+  }, [search]);
   const catalog = useQuery({
-    queryKey: ['catalog', offset, search], queryFn: () => api.software(offset, search),
+    queryKey: ['catalog', offset, term], queryFn: () => api.software(offset, term), enabled: open,
   });
-  return <section className="catalog" aria-label="软件登记">
+  return <details className="catalog-registration" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>本机软件登记</summary>
     <div className="catalog-tools">
       <Input aria-label="搜索软件登记" placeholder="搜索软件登记" value={search} maxLength={256}
-        onChange={(event) => {setOffset(0); setSearch(event.target.value);}} />
+        onChange={(event) => setSearch(event.target.value)} />
       <Button size="small" disabled={active} onClick={refresh}>刷新软件清单</Button>
-      <Select aria-label="选择关联软件" placeholder="快照关联软件" value={chosen ?? undefined}
-        allowClear showSearch={{optionFilterProp: 'label'}}
-        onChange={(value) => choose(value ?? null)}
-        options={groups.map(([value, name, n]) => ({value, label: `${name} · ${count(n)} 项`}))} />
     </div>
     <div className="catalog-list">
       {catalog.data?.records.map((entry) => <button key={entry.id}
         title={[entry.publisher, entry.version, entry.installation].filter(Boolean).join(' · ')}
-        aria-pressed={chosen === entry.id} onClick={() => choose(entry.id)}>{entry.name}</button>)}
+        disabled={!choose || !entry.groupId || !groups?.some(([id]) => id === entry.groupId)} aria-pressed={chosen === entry.groupId} onClick={() => entry.groupId && choose?.(entry.groupId)}>{entry.name}</button>)}
       {!catalog.data?.records.length && <span className="secondary">{catalog.error ?
         errorText(catalog.error) : catalog.isPending ? '正在读取软件登记…' : '没有符合条件的登记'}</span>}
     </div>
@@ -466,40 +1098,19 @@ function SoftwareCatalog({active, refresh, chosen, choose, groups}: {
       <Button size="small" disabled={offset + 80 >= (catalog.data?.total ?? 0)}
         onClick={() => setOffset(offset + 80)}>下一组</Button>
     </div>
-  </section>;
+  </details>;
 }
 
-function Diagnostics({provider, pending, unit, refresh, active, clear, close}: {
-  provider?: Provider; pending: boolean; unit: Unit; refresh: () => void; active: boolean;
-  clear: () => Promise<void>; close: () => void;
-}) {
-  const data = useQuery({queryKey: ['app-data'], queryFn: api.data});
-  const [confirm, setConfirm] = useState(false);
-  const indexed = (value?: boolean | null) => value == null ? '未知' : value ? '已索引' : '未索引';
-  return <Modal title="连接与本机数据" open onCancel={close} footer={null}>
-    <dl className="diagnostic-data">
-      <dt>连接状态</dt><dd>{provider ? label(zh.provider, provider.state) : '检测中'}</dd>
-      <dt>Everything 版本</dt><dd>{provider?.version ?? '--'}</dd>
-      <dt>目录大小</dt><dd>{indexed(provider?.folderSize)}</dd>
-      <dt>文件大小</dt><dd>{indexed(provider?.fileSize)}</dd>
-      <dt>目录属性</dt><dd>{indexed(provider?.attributes)}</dd>
-      <dt>分析缓存</dt><dd>{formatBytes(data.data?.cacheBytes ?? null, unit)}</dd>
-      <dt>应用日志</dt><dd>{formatBytes(data.data?.logBytes ?? null, unit)}</dd>
-      <dt>数据目录</dt><dd className="path">{data.data?.path ?? '--'}</dd>
-    </dl>
-    {provider?.error && <p className="notice">{provider.error.detail}</p>}
-    {data.error && <p className="notice">{errorText(data.error)}</p>}
-    <div className="modal-actions">
-      <Button loading={pending} onClick={refresh}>重新诊断</Button>
-      <Button disabled={active} danger onClick={() => setConfirm(true)}>清除分析缓存</Button>
-    </div>
-    <Modal title="清除分析缓存？" open={confirm} okText="清除缓存" cancelText="返回"
-      onCancel={() => setConfirm(false)} onOk={async () => {await clear(); setConfirm(false);}}>
-      <p>清除目录快照，保留本地标注。</p>
-    </Modal>
-  </Modal>;
+class ErrorBoundary extends Component<{children: React.ReactNode}> {
+  state = {failed: false};
+  static getDerivedStateFromError() {return {failed: true};}
+  render() {
+    return this.state.failed ? <main role="alert">界面加载异常，重新加载会丢失未保存的修改。
+      <Button onClick={() => window.location.reload()}>重新加载</Button>
+    </main> : this.props.children;
+  }
 }
 
 createRoot(document.getElementById('root')!).render(
-  <QueryClientProvider client={queryClient}><App /></QueryClientProvider>,
+  <QueryClientProvider client={queryClient}><ErrorBoundary><App /></ErrorBoundary></QueryClientProvider>,
 );
