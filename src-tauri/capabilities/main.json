@@ -3,9 +3,20 @@
   "description": "Only the local main window may use the catalog and report commands.",
   "windows": ["main"],
   "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-minimize",
+    "core:window:allow-close",
     "allow-get-provider-status",
     "allow-list-drives",
     "allow-query-directory-files",
+    "allow-query-large-files",
+    "allow-project-usage",
+    "allow-check-residue",
+    "allow-compare-files",
+    "allow-cancel-compare-files",
     "allow-rollup-sizes-from-everything",
     "allow-start-inventory",
     "allow-get-job-status",
@@ -33,9 +44,7 @@
     "allow-export-custom-rules",
     "allow-test-path-explanation",
     "allow-reclassify-snapshot",
-    "allow-build-cleanup-plan",
-    "allow-confirm-cleanup-plan",
-    "allow-execute-cleanup-plan",
-    "allow-get-cleanup-result"
+    "allow-open-directory",
+    "allow-remove-snapshot"
   ]
 }

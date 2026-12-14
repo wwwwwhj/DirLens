@@ -2,6 +2,11 @@ const COMMANDS: &[&str] = &[
     "get_provider_status",
     "list_drives",
     "query_directory_files",
+    "query_large_files",
+    "project_usage",
+    "check_residue",
+    "compare_files",
+    "cancel_compare_files",
     "rollup_sizes_from_everything",
     "start_inventory",
     "get_job_status",
@@ -29,10 +34,8 @@ const COMMANDS: &[&str] = &[
     "export_custom_rules",
     "test_path_explanation",
     "reclassify_snapshot",
-    "build_cleanup_plan",
-    "confirm_cleanup_plan",
-    "execute_cleanup_plan",
-    "get_cleanup_result",
+    "open_directory",
+    "remove_snapshot",
 ];
 
 fn main() {

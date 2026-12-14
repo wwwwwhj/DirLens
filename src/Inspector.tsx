@@ -3,23 +3,22 @@ import {useState} from 'react';
 import type {Annotation, Detail, Purpose, Snapshot} from './ipc';
 import {count, date, formatBytes, formatPercent, label, ownerLevel, percentHint, zh, type PercentBasis, type Unit} from './zh';
 import {Icon, Pill, UsageMeter, parentSize, type GridItem} from './Inventory';
-import {CleanupPreview} from './CleanupPreview';
 
 // 目录 ID 在同一个本地数据库中自增，草稿可跨筛选和驱动器切换，退出时不落盘。
-export type AnnotationDrafts = Map<number, {revision: number; annotation: Annotation}>;
+export type AnnotationDrafts = Map<number, {snapshotId: number; path: string; revision: number; annotation: Annotation}>;
 const blank: Annotation = {note: '', owner: '', purpose: null, ignored: false};
 
-export function Inspector({drafts, item, detail, snapshot, pending, issue, unit, basis, used, scope, close, save,
-  focus, trackJob, maintain, active}: {
-  active: boolean;
-  drafts: AnnotationDrafts; item?: GridItem; detail?: Detail; snapshot?: Snapshot; pending: boolean; issue?: string;
+export function Inspector({locked, drafts, item, detail, snapshot, pending, issue, unit, basis, used, scope, close, save,
+  focus, openDirectory, maintain}: {
+  locked: boolean; drafts: AnnotationDrafts; item?: GridItem; detail?: Detail; snapshot?: Snapshot; pending: boolean; issue?: string;
   unit: Unit; basis: PercentBasis; used: string | null; scope: string; close: () => void; focus: () => void;
   save: (revision: number, annotation: Annotation) => Promise<void>;
-  trackJob: (jobId: number) => void; maintain?: (item: GridItem) => void;
+  openDirectory?: (item: GridItem) => void; maintain?: (item: GridItem) => void;
 }) {
   const entry = detail?.directory ?? item?.entry;
   const attribution = entry?.attribution;
   const directory = item?.kind === 'directory';
+  const current = snapshot?.current && snapshot.state === 'complete' && Boolean(snapshot.volumeId);
   const parent = detail && item?.kind === 'directory' ? {...item, entry: detail.directory} : item;
   return <aside className="inspector" id="details" aria-label="知识详情">
     <header className="inspector-head"><h2>知识详情</h2>
@@ -29,7 +28,7 @@ export function Inspector({drafts, item, detail, snapshot, pending, issue, unit,
     </header>
     {!entry || !attribution ? <div className="inspector-empty">
       <span className="item-symbol"><Icon name="info" /></span>
-      <p>选择目录或文件查看用途、风险与清理建议</p>
+      <p>选择目录或文件查看用途、风险与维护建议</p>
     </div> : <div className="inspector-scroll" key={item?.key}>
       <div className="selected-heading">
         <div className="item-symbol"><Icon name={directory ? 'folder' : 'file'} /></div>
@@ -59,6 +58,10 @@ export function Inspector({drafts, item, detail, snapshot, pending, issue, unit,
         </dl>
       </section>
       <div className="inspector-actions">
+        {item && openDirectory && <Button size="small" icon={<Icon name="folderOpen" />}
+          title="在 Windows 文件资源管理器中打开" onClick={() => openDirectory(item)}>
+          {directory ? '打开目录' : '打开所在目录'}
+        </Button>}
         {item?.kind === 'directory' &&
           <Button size="small" onClick={focus} icon={<Icon name="enter" />}>聚焦此目录</Button>}
         {parent && maintain && <Button size="small" onClick={() => maintain(parent)}
@@ -67,9 +70,13 @@ export function Inspector({drafts, item, detail, snapshot, pending, issue, unit,
       <section className="detail-section explanations" aria-label="用途与删除影响">
         <h4>作用说明</h4><p>{attribution.summary}</p>
         <h4>删除影响与重建成本</h4><p>{attribution.impact}</p>
-        {attribution.precondition && <div className="notice cleanup-prerequisite">
-          <h4>清理前提</h4><p>{attribution.precondition}</p>
-        </div>}
+        <div className="notice maintenance-advice">
+          <h4>维护建议</h4>
+          {attribution.deletability === 'do_not_delete' ? <p>请保留此项，避免手动删除或移动。</p> :
+            attribution.deletability === 'official_tool_only' ? <p>请通过所属软件或系统提供的工具维护。</p> :
+            !attribution.precondition && <p>请先核对用途和备份情况。无法确认时建议保留。</p>}
+          {attribution.precondition && <p>{attribution.precondition}</p>}
+        </div>
       </section>
       <section className="detail-section">
         <h4>关联软件与分类</h4>
@@ -109,18 +116,13 @@ export function Inspector({drafts, item, detail, snapshot, pending, issue, unit,
           {detail && <p className="secondary">本机状态 · {label(zh.access, detail.access)}</p>}
         </div>
       </details>
-      {detail?.cleanupPolicy && snapshot?.current && snapshot.state === 'complete' &&
-        <section className="detail-section cleanup-preview">
-          <h4>清理计划预览</h4>
-          <CleanupPreview active={active} snapshotFinished={snapshot.finished} snapshotId={snapshot.id} nodeId={detail.directory.id}
-            revision={snapshot.revision} unit={unit} trackJob={trackJob} />
-        </section>}
-      {detail && snapshot?.volumeId === '' && <section className="detail-section">
-        <h4>旧版快照 · 卷未核验</h4>
-        <p className="secondary">仅供查阅。请重新采集后再修改标注或对比大小。</p>
+      {detail && !current && <section className="detail-section">
+        <h4>{snapshot?.volumeId === '' ? '旧版快照 · 卷未核验' : '只读快照'}</h4>
+        <p className="secondary">请切换到当前完整快照后再修改标注或打开目录。</p>
         {detail.annotation && <p className="path">{detail.annotation.annotation.owner} {detail.annotation.annotation.note}</p>}
       </section>}
-      {detail && snapshot?.volumeId !== '' && <AnnotationForm key={`${detail.directory.id}:${detail.annotation?.revision ?? 0}`}
+      {detail && current && locked && <p className="secondary">任务完成后可编辑标注。</p>}
+      {detail && current && !locked && <AnnotationForm snapshotId={snapshot.id} key={`${detail.directory.id}:${detail.annotation?.revision ?? 0}`}
         drafts={drafts} detail={detail} save={save} />}
     </div>}
   </aside>;
@@ -139,7 +141,8 @@ function SizeShare({caption, bytes, total, selected}: {
   </>;
 }
 
-function AnnotationForm({drafts, detail, save}: {
+function AnnotationForm({snapshotId, drafts, detail, save}: {
+  snapshotId: number;
   drafts: AnnotationDrafts; detail: Detail; save: (revision: number, annotation: Annotation) => Promise<void>;
 }) {
   const id = detail.directory.id;
@@ -154,7 +157,7 @@ function AnnotationForm({drafts, detail, save}: {
     const next = {...annotation, ...patch};
     const unchanged = next.owner === saved.owner && next.note === saved.note &&
       next.purpose === saved.purpose && next.ignored === saved.ignored;
-    const value = unchanged ? undefined : {revision, annotation: next};
+    const value = unchanged ? undefined : {snapshotId, path: detail.directory.path, revision, annotation: next};
     if (value) drafts.set(id, value);
     else drafts.delete(id);
     setDraft(value);

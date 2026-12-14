@@ -1,6 +1,4 @@
 use crate::{
-    cleanup_exec::{self, CleanupResult},
-    cleanup_plan::CleanupPlan,
     db::{self, Db},
     everything::{BATCH, Batch, Everything, FIRST_BATCH},
     model::*,
@@ -51,22 +49,28 @@ pub struct Job {
 struct Active {
     view: Job,
     cancel: Arc<AtomicBool>,
-    cleanup: Option<CleanupResult>,
 }
 #[derive(Default)]
 struct Queue {
     next: u32,
     items: VecDeque<Active>,
 }
+struct CachedRules {
+    catalog: Arc<Catalog>,
+    version: u64,
+    rules: Arc<Rules>,
+}
 #[derive(Clone)]
 pub struct Service {
     pub db: Db,
     pub sdk: Everything,
+    pub check: Arc<crate::duplicates::Check>,
     pub preferences: Arc<Store>,
     queue: Arc<Mutex<Queue>>,
     admission: Arc<Mutex<()>>,
     catalog: Arc<Mutex<Arc<Catalog>>>,
     catalog_init: Arc<Mutex<()>>,
+    rules_cache: Arc<Mutex<Option<CachedRules>>>,
     _lock: Arc<File>,
     fixture: bool,
     root: PathBuf,
@@ -88,12 +92,18 @@ impl Service {
             })?;
         let service = Self {
             db: Db::open(root.join("analysis"))?,
-            sdk: Everything::spawn(dll),
+            sdk: if fixture {
+                Everything::disconnected()
+            } else {
+                Everything::spawn(dll)
+            },
+            check: Default::default(),
             preferences: Arc::new(Store::new(root.clone())),
             queue: Default::default(),
             admission: Default::default(),
             catalog: Default::default(),
             catalog_init: Default::default(),
+            rules_cache: Default::default(),
             _lock: Arc::new(lock),
             fixture,
             root,
@@ -167,7 +177,6 @@ impl Service {
                 error: None,
             },
             cancel: cancel.clone(),
-            cleanup: None,
         });
         queue.items.truncate(16);
         Ok((id, cancel))
@@ -207,62 +216,25 @@ impl Service {
         }
         Ok(job.view.clone())
     }
-    pub fn start_cleanup(&self, plan: Arc<CleanupPlan>) -> Result<u32> {
-        if self.fixture {
-            return Err(Error::new("cleanup_fixture", "合成快照不支持回收操作"));
-        }
-        let (id, cancel) = self.reserve("cleanup", None)?;
-        self.update(id, |job| {
-            job.snapshot_id = Some(plan.snapshot_id);
-            job.listed_total = Some(plan.items.len() as u32);
-        });
-        let service = self.clone();
-        self.spawn_job(id, "cleanup-sta", move || {
-            let result = cleanup_exec::run(&service.db, &plan, &cancel, |done| {
-                service.update(id, |job| job.downloaded = done)
-            });
-            let status = cleanup_exec::job_outcome(&result);
-            if let Some(job) = service
-                .queue
-                .lock()
-                .expect("job lock")
-                .items
-                .iter_mut()
-                .find(|job| job.view.id == id)
-            {
-                job.cleanup = Some(result);
-            }
-            service.complete(id, status);
-        })?;
-        Ok(id)
-    }
-    pub fn cleanup_result(&self, id: u32) -> Result<CleanupResult> {
-        let queue = self.queue.lock().expect("job lock");
-        let job = queue
-            .items
-            .iter()
-            .find(|job| job.view.id == id && job.view.kind == "cleanup")
-            .ok_or_else(|| Error::new("job_missing", "清理任务记录不可用"))?;
-        job.cleanup
-            .clone()
-            .ok_or_else(|| Error::new("cleanup_pending", "清理结果尚未生成"))
-    }
     pub fn during_annotation<T>(&self, save: impl FnOnce() -> Result<T>) -> Result<T> {
         let _gate = self.admission.lock().expect("admission lock");
         let queue = self.queue.lock().expect("job lock");
         if queue.items.iter().any(|item| {
-            item.view.finished.is_none()
-                && matches!(item.view.kind, "cleanup" | "reclassify" | "rollup")
+            item.view.finished.is_none() && matches!(item.view.kind, "reclassify" | "rollup")
         }) {
             return Err(Error::new(
                 "job_busy",
-                "请等待回收、补算或重新识别任务结束后再修改标注",
+                "请等待补算或重新识别任务结束后再修改标注",
             ));
         }
         drop(queue);
         save()
     }
     pub fn start(&self, scope: &str) -> Result<u32> {
+        self.start_on_volume(scope, None)
+    }
+
+    pub fn start_on_volume(&self, scope: &str, expected: Option<String>) -> Result<u32> {
         let scope = checked_scope(scope)?;
         let (id, cancel) = self.reserve("inventory", Some(scope.clone()))?;
         let svc = self.clone();
@@ -272,7 +244,7 @@ impl Service {
                 Ok(settings) => settings.snapshots_per_drive,
                 Err(error) => return svc.complete(id, Err(error)),
             };
-            let result = svc.inventory(id, &scope, &cancel, clock);
+            let result = svc.inventory(id, &scope, &cancel, clock, expected.as_deref());
             let state = match &result {
                 Ok(()) => "complete",
                 Err(e) if e.code.starts_with("cancelled") => "cancelled",
@@ -340,6 +312,7 @@ impl Service {
         scope: &str,
         cancel: &Arc<AtomicBool>,
         clock: Instant,
+        expected: Option<&str>,
     ) -> Result<()> {
         let status = self.provider();
         if !matches!(status.state, "ready" | "fixture") {
@@ -359,6 +332,13 @@ impl Service {
         } else {
             drive_info(scope)
         };
+        // 定时任务可能在换盘或休眠后才获得执行机会，不能只依赖盘符。
+        if expected.is_some_and(|id| id != volume.volume_id || volume.drive_type != "fixed") {
+            return Err(Error::new(
+                "volume_changed",
+                "定期快照的目标卷已变化，本次未采集",
+            ));
+        }
         let mounted = volume.volume_id.clone();
         if mounted.is_empty() {
             return Err(Error::new(
@@ -379,13 +359,14 @@ impl Service {
                 return Err(Error::new("cancelled_between_batches", "已停止后续批次"));
             }
             let offset = end.saturating_sub(INVENTORY_OVERLAP);
-            let batch = if self.fixture {
+            let mut batch = if self.fixture {
                 fixture(scope, offset)
             } else {
                 self.sdk
                     .query(Path::new(scope), offset, size, attrs, cancel.clone())?
             };
             let next = next_page_end(end, offset, &batch);
+            let limited = limit_inventory_page(offset, &mut batch, db::MAX_ROWS);
             let prepared = db::prepare(scope, batch.rows, &rules, &self.root)?;
             let added = self
                 .db
@@ -398,6 +379,12 @@ impl Service {
                     job.first_batch_ms = Some(clock.elapsed().as_millis() as u64);
                 }
             });
+            if limited {
+                return Err(Error::new(
+                    "inventory_limit",
+                    "达到本次目录导入预算，保留为部分数据",
+                ));
+            }
             let Some(next) = next else {
                 if offset.saturating_add(batch.received) < batch.total {
                     return Err(Error::new(
@@ -410,12 +397,6 @@ impl Service {
                 }
                 return Ok(());
             };
-            if next >= db::MAX_ROWS {
-                return Err(Error::new(
-                    "inventory_limit",
-                    "达到本次目录导入预算，保留为部分数据",
-                ));
-            }
             end = next;
         }
     }
@@ -438,6 +419,130 @@ impl Service {
         }
         logical_drives()
     }
+    pub fn open_directory(&self, id: i64, node: Option<i64>) -> Result<()> {
+        use windows::{
+            Win32::{
+                System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+                UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            },
+            core::w,
+        };
+        // 前端只能传快照内的目录 ID。文件使用父目录 ID，绝不把文件名传给 Shell。
+        if self.fixture {
+            return Err(Error::new(
+                "open_directory",
+                "合成数据无法在资源管理器中打开",
+            ));
+        }
+        let (info, path) = self
+            .db
+            .read(move |conn| db::directory_path(conn, id, node))?;
+        if info.source != db::SOURCE || !path.is_dir() {
+            return Err(Error::new(
+                "open_directory",
+                "目录已移动、已删除或无访问权限",
+            ));
+        }
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        verify_volume(&info)?;
+        // 后台线程可能尚未初始化 COM，Shell 扩展可能需要它。
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // 限定为资源管理器的目录浏览操作，不使用文件的默认打开方式。
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("explore"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if initialized.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        if result.0 as isize <= 32 {
+            return Err(Error::new(
+                "open_directory",
+                "无法在 Windows 资源管理器中打开此目录",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn compare_files(
+        &self,
+        id: i64,
+        paths: [String; 2],
+        bytes: String,
+        progress: impl Fn(u32),
+    ) -> Result<crate::duplicates::Verdict> {
+        let _guard = self
+            .check
+            .running
+            .try_lock()
+            .map_err(|_| Error::new("busy", "另有文件校验正在进行"))?;
+        self.check.cancel.store(false, Ordering::Relaxed);
+        let info = self.db.call(move |conn| db::snapshot(conn, id))?;
+        info.require_current()?;
+        if self.fixture || !info.volume_id.contains(r"\volume{") {
+            return Err(Error::new("scope", "仅支持本地卷的真实文件"));
+        }
+        // 只允许本次索引查询仍能确认的候选，不能把前端参数当作任意文件读取入口。
+        let indexed = self.large_files(id)?;
+        if paths[0] == paths[1]
+            || !paths.iter().all(|path| {
+                !path.contains('�')
+                    && path.matches(':').count() == 1
+                    && indexed.iter().any(|(p, n)| p == path && n == &bytes)
+            })
+        {
+            return Err(Error::new(
+                "file_changed",
+                "候选列表已变化，请刷新后重新选择",
+            ));
+        }
+        let size = bytes.parse().map_err(|_| Error::new("size", "大小无效"))?;
+        let result = crate::duplicates::compare(
+            [Path::new(&paths[0]), Path::new(&paths[1])],
+            size,
+            &self.check.cancel,
+            progress,
+        )?;
+        let latest = self.db.call(move |conn| db::snapshot(conn, id))?;
+        latest.require_current()?;
+        verify_volume(&latest)?;
+        Ok(result)
+    }
+
+    pub fn large_files(&self, id: i64) -> Result<Vec<(String, String)>> {
+        let (info, root) = self
+            .db
+            .read(move |conn| db::directory_path(conn, id, None))?;
+        let mut batch = if self.fixture {
+            fixture_rollup(&info.scope)
+        } else {
+            self.sdk.largest_files(&root)?
+        };
+        let latest = self.db.call(move |conn| db::snapshot(conn, id))?;
+        latest.require_current()?;
+        if latest.revision != info.revision || latest.volume_id != info.volume_id {
+            return Err(Error::new("snapshot_stale", "快照已更新，请重新读取文件"));
+        }
+        verify_volume(&latest)?;
+        batch.rows.sort_by_key(|row| std::cmp::Reverse(row.bytes));
+        let mut files = Vec::new();
+        for row in batch.rows {
+            if !in_scope(&info.scope, &row.path) || row.path.file_name().is_none() {
+                return Err(Error::new("sdk_scope", "SDK 返回了卷范围以外的文件"));
+            }
+            if let Some(bytes) = row.bytes.filter(|size| *size > 0) {
+                files.push((row.path.to_string_lossy().into_owned(), bytes.to_string()));
+            }
+        }
+        Ok(files)
+    }
+
     pub fn directory_files(
         &self,
         id: i64,
@@ -449,9 +554,9 @@ impl Service {
         if !(1..=200).contains(&limit) {
             return Err(Error::new("limits", "每页文件数必须在 1 到 200 之间"));
         }
-        let path = self
+        let (info, path) = self
             .db
-            .call(move |conn| db::directory_path(conn, id, node))?;
+            .read(move |conn| db::directory_path(conn, id, node))?;
         let batch = if self.fixture {
             let mut rows = fixture_files(&path);
             let name = |row: &NativeRow| {
@@ -494,7 +599,15 @@ impl Service {
         };
         let catalog = self.catalog();
         let rules = self.rules(&catalog)?;
-        batch.file_page(&path, offset, |path, attrs| rules.explain_file(path, attrs))
+        let page = batch.file_page(&path, offset, |path, attrs| rules.explain_file(path, attrs))?;
+        // SDK 查询可能长时间等待，期间用户可能已换盘或发布了新快照。
+        let latest = self.db.call(move |conn| db::snapshot(conn, id))?;
+        latest.require_current()?;
+        if latest.revision != info.revision || latest.volume_id != info.volume_id {
+            return Err(Error::new("snapshot_stale", "快照已更新，请重新读取文件"));
+        }
+        verify_volume(&latest)?;
+        Ok(page)
     }
     pub fn start_rollup(&self, snapshot_id: i64) -> Result<u32> {
         let info = self.db.call(move |conn| db::snapshot(conn, snapshot_id))?;
@@ -555,12 +668,27 @@ impl Service {
             .write_task(move |conn| db::publish_rollup(conn, snapshot_id, info.revision, sizes))
     }
 
-    fn rules<'a>(&self, catalog: &'a Catalog) -> Result<Rules<'a>> {
-        Rules::with_custom(
-            catalog,
+    fn rules(&self, catalog: &Arc<Catalog>) -> Result<Arc<Rules>> {
+        let version = self.preferences.version();
+        if let Some(cached) = self.rules_cache.lock().expect("rules cache").as_ref()
+            && Arc::ptr_eq(&cached.catalog, catalog)
+            && cached.version == version
+        {
+            return Ok(Arc::clone(&cached.rules));
+        }
+        let built = Arc::new(Rules::with_custom(
+            catalog.clone(),
             self.preferences.custom_rules()?,
             self.preferences.settings()?.path_software_inference,
-        )
+        )?);
+        if self.preferences.version() == version {
+            *self.rules_cache.lock().expect("rules cache") = Some(CachedRules {
+                catalog: catalog.clone(),
+                version,
+                rules: built.clone(),
+            });
+        }
+        Ok(built)
     }
     pub fn explanation_rules(&self) -> Result<ExplanationRulesPayload> {
         rules::explanation_rules(
@@ -611,7 +739,9 @@ impl Service {
                 {
                     let mut conn =
                         rusqlite::Connection::open(svc.db.home.join("inventory.sqlite3"))?;
-                    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA max_page_count=524288;")?;
+                    conn.execute_batch(
+                        "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA max_page_count=524288;",
+                    )?;
                     let rules = worker.rules(&catalog)?;
                     let cancelled = || Error::new("cancelled_between_batches", "已停止重新识别");
                     db::reclassify(
@@ -661,6 +791,13 @@ impl Service {
         Ok(id)
     }
     fn collect_catalog(&self) -> Catalog {
+        // 合成验收不可混入本机软件、快捷方式或程序路径。
+        if self.fixture {
+            return Catalog {
+                observed: now(),
+                ..Default::default()
+            };
+        }
         software::collect(
             self.preferences
                 .settings()
@@ -713,14 +850,23 @@ impl Service {
             complete,
         }
     }
+    pub fn remove_snapshot(&self, id: i64, revision: u32) -> Result<()> {
+        self.maintain_cache(move |conn| db::remove_snapshot(conn, id, revision))
+    }
     pub fn clear(&self) -> Result<()> {
+        self.maintain_cache(db::clear)
+    }
+    fn maintain_cache(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let _gate = self.admission.lock().expect("admission lock");
         let queue = self.queue.lock().expect("job lock");
         if queue.items.iter().any(|j| j.view.finished.is_none()) {
-            return Err(Error::new("job_busy", "后台任务结束后可清除分析缓存"));
+            return Err(Error::new("job_busy", "后台任务结束后可管理分析缓存"));
         }
         drop(queue);
-        self.db.call(db::clear)
+        self.db.call(work)
     }
     fn log(&self, job: &Job) {
         let log = self.root.join("activity.log");
@@ -748,6 +894,13 @@ impl Service {
             );
         }
     }
+}
+
+fn limit_inventory_page(offset: u32, batch: &mut Batch, limit: u32) -> bool {
+    // 按 SDK 原始位置计算预算，重叠段不重复占用名额。最后一页也可能越界。
+    let remaining = limit.saturating_sub(offset);
+    batch.rows.truncate(remaining as usize);
+    batch.received > remaining || (batch.received == remaining && batch.total > limit)
 }
 
 fn next_page_end(previous_end: u32, offset: u32, batch: &Batch) -> Option<u32> {
@@ -1234,6 +1387,10 @@ mod tests {
 
     #[test]
     fn inventory_overlap_preserves_the_complete_fixture_snapshot() {
+        let mut page = fixture("C:\\", 99_990);
+        assert!(!limit_inventory_page(99_990, &mut page, 100_000));
+        assert!(limit_inventory_page(99_990, &mut page, 99_997));
+        assert_eq!(page.rows.len(), 7);
         let temp = TestDir::new("inventory-overlap");
         let svc = Service::new(temp.0.clone(), temp.0.join("missing.dll"), true).unwrap();
         *svc.catalog.lock().unwrap() = Arc::new(Catalog {
@@ -1256,6 +1413,30 @@ mod tests {
         let snapshot = svc.db.call(move |conn| db::snapshot(conn, id)).unwrap();
         assert_eq!(snapshot.count, 100_000);
         assert!(snapshot.current && snapshot.can_rollup());
+        let files = svc.large_files(id).unwrap();
+        // 换盘时，过期计划不能覆盖当前快照或触发保留策略。
+        let mismatch = svc
+            .start_on_volume("C:\\", Some("old-volume".into()))
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while svc.job(mismatch).unwrap().finished.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            svc.job(mismatch).unwrap().error.unwrap().code,
+            "volume_changed"
+        );
+        assert!(
+            svc.db
+                .call(move |conn| db::snapshot(conn, id))
+                .unwrap()
+                .current
+        );
+        assert_eq!(files.len(), 111);
+        assert!(files[0].0.ends_with("历史记录 104.log"));
+        assert_eq!(files[0].1, (105 * 1024).to_string());
+        assert_eq!(files.iter().filter(|(_, size)| size == "512").count(), 2);
     }
 
     #[test]
@@ -1557,5 +1738,15 @@ mod tests {
         assert_eq!(svc.preferences.settings().unwrap(), settings);
         assert_eq!(svc.preferences.custom_rules().unwrap()[0].id, rule.id);
         assert!(temp.0.join("settings.json").is_file() && temp.0.join("user-rules.json").is_file());
+
+        let catalog = svc.catalog();
+        let cached_before = svc.rules(&catalog).unwrap();
+        assert!(Arc::ptr_eq(&cached_before, &svc.rules(&catalog).unwrap()));
+        let mut toggled = settings;
+        toggled.path_software_inference = !toggled.path_software_inference;
+        svc.preferences.save_settings(toggled).unwrap();
+        let after_settings = svc.rules(&catalog).unwrap();
+        assert!(!Arc::ptr_eq(&cached_before, &after_settings));
+        assert!(Arc::ptr_eq(&after_settings, &svc.rules(&catalog).unwrap()));
     }
 }

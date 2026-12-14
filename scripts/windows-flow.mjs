@@ -20,7 +20,11 @@ mkdirSync(home);
 // 固定隔离配置，手动补算步骤不能与自动任务争用同一个快照。
 const settingsHome = mode === 'fixture' ? join(home, 'fixture-only') : home;
 if (settingsHome !== home) mkdirSync(settingsHome);
-writeFileSync(join(settingsHome, 'settings.json'), JSON.stringify({theme: 'light', autoRollupSizes: false, showFiles: true, inspectorOpen: true}));
+const scheduled = mode === 'fixture' && process.argv.includes('--scheduled');
+writeFileSync(join(settingsHome, 'settings.json'), JSON.stringify({
+  theme: 'light', autoRollupSizes: false, showFiles: true, inspectorOpen: true,
+  schedule: scheduled ? {scope: 'C:\\', volumeId: 'fixture', enabledAt: Date.now() - 86400000, hours: 6} : null,
+}));
 const RESULT = join(output, 'flow.json');
 const test = {mode, fixtures: mode === 'fixture', results: {}, host: {node: process.version, platform: process.platform, arch: process.arch}};
 let child, socket, sampler;
@@ -217,7 +221,8 @@ try {
   }
   test.results.drives = drives.length;
   assert.equal(await theme(), 'light');
-  assert(await until(() => click('[data-action="inventory"]'), '采集按钮未启用'));
+  if (!scheduled) assert(await until(() => click('[data-action="inventory"]'), '采集按钮未启用'));
+  else test.results.scheduled = true;
   const first = performance.now();
   await waitTree();
   test.results.firstDirectoryInUiMs = Math.round(performance.now() - first);
@@ -267,7 +272,10 @@ try {
   assert(await text('.detail-tags'));
   assert((await text('.explanations')).includes('删除影响与重建成本'));
   assert.equal(await js(() => Boolean(document.querySelector('.annotation'))), false);
-  if (mode === 'real') await screenshot('real-file-detail.png');
+  if (mode === 'real') {
+    assert((await text('.inspector-actions')).includes('打开所在目录'));
+    await screenshot('real-file-detail.png');
+  }
 
   for (const unit of ['GB', 'MB', 'KB', 'B', '自动']) {
     assert(await chooseUnit(unit));
@@ -353,7 +361,7 @@ try {
   if (mode === 'fixture') await screenshot('fixture-tree-dark.png');
   if (mode === 'real') {
     assert(await click('[aria-label="视图"] button', '垃圾与缓存'));
-    await until(async () => (await text('.classification-size')).includes('顶层候选估算'), '分类汇总未显示');
+    await until(async () => (await text('.classification-size')).includes('待核对目录占用'), '分类汇总未显示');
     const junk = await page(snap, {...view, mode: 'junk', sort: 'largest'});
     assert(snap.sizeIndexed && junk.rows.length > 0 && junk.rows[0].bytes !== null);
     await until(() => js((path) => document.querySelector('[role="grid"] .row-name')?.title === path,
@@ -361,7 +369,7 @@ try {
     test.results.junkDefaultSort = 'largest';
     const classes = await invoke('get_classification_summary', {snapshotId: snap.id});
     assert(classes.topCandidateCount > 0);
-    test.results.cleanupEstimate = {bytes: classes.topCandidateBytes, candidates: classes.topCandidateCount};
+    test.results.reviewCandidates = {bytes: classes.topCandidateBytes, candidates: classes.topCandidateCount};
     test.results.classification = {
       systemScope: Object.fromEntries(classes.systemScope),
       junkClass: Object.fromEntries(classes.junkClass),
@@ -405,7 +413,16 @@ try {
   assert(await click('.collapse-all') || await waitTree());
   await interactPath(branch.path);
   await until(() => js(() => Boolean(document.querySelector('#note-text'))), '目录标注未显示');
-  let preview;
+  assert((await text('.explanations')).includes('维护建议'));
+  for (const command of ['build_cleanup_plan', 'confirm_cleanup_plan', 'execute_cleanup_plan',
+    'get_cleanup_result', 'delete', 'delete_path', 'run_shell']) {
+    await assert.rejects(invoke(command), /not found|not allowed|denied|unknown/i);
+  }
+  await assert.rejects(invoke('remove_snapshot', {snapshotId: snap.id, revision: snap.revision}), /snapshot_stale/);
+  if (mode === 'fixture') {
+    await assert.rejects(invoke('open_directory', {snapshotId: snap.id, nodeId: branch.id}), /合成数据/);
+  }
+  test.results.adviceOnly = true;
   if (mode === 'real') {
     assert((await text('.detail-tags')).includes('系统核心'));
     assert(await click('.evidence summary'));
@@ -413,19 +430,18 @@ try {
     assert(await setTheme());
     await until(async () => await theme() === 'light', '浅色模式未恢复');
     await screenshot('real-directory-detail.png');
-    preview = await invoke('build_cleanup_plan', {
-      snapshotId: snap.id, nodeIds: [branch.id], policyVersion: 'auto',
-    });
-    assert.deepEqual(preview.items, []);
-    assert.equal(preview.skips.protected, 1);
-    const confirmation = {planId: preview.id, expectedRevision: snap.revision};
-    await assert.rejects(invoke('confirm_cleanup_plan', confirmation), /plan_empty/);
-    await assert.rejects(invoke('execute_cleanup_plan', {
-      planId: preview.id, receiptId: 'acceptance-invalid-receipt',
-    }), /plan_receipt/);
-    for (const command of ['delete', 'delete_path', 'run_shell']) {
-      await assert.rejects(invoke(command), /not found|not allowed|denied|unknown/i);
-    }
+    assert((await text('.inspector-actions')).includes('打开目录'));
+    await assert.rejects(invoke('open_directory', {snapshotId: snap.id, nodeId: -1}), /node_missing/);
+  }
+  if (mode === 'fixture') {
+    assert(await fill('#note-text', '合成未保存草稿'));
+    await until(() => text('.draft-info'), '未显示标注草稿');
+    assert(await click('[data-action="inventory"]'));
+    await until(() => click('.draft-path', branch.path), '复采未拦截或未找到草稿');
+    await until(() => js(() => document.querySelector('#note-text')?.value === '合成未保存草稿'),
+      '草稿定位后内容丢失');
+    assert.equal((await latest()).id, snap.id);
+    test.results.draftProtection = true;
   }
   assert(await fill('#note-text', 'Windows 验收备注'));
   assert(await click('.annotation button[type=submit]'));
@@ -434,13 +450,6 @@ try {
   assert(fresh.revision > snap.revision);
   await assert.rejects(page(snap, view), /snapshot_stale/);
   if (mode === 'real') {
-    await assert.rejects(invoke('confirm_cleanup_plan', {
-      planId: preview.id, expectedRevision: snap.revision,
-    }), /plan_snapshot_stale/);
-    await assert.rejects(invoke('execute_cleanup_plan', {
-      planId: preview.id, receiptId: 'acceptance-invalid-receipt',
-    }), /plan_snapshot_stale/);
-    test.results.cleanupBoundary = 'protected_empty,invalid_receipt,stale_snapshot,no_raw_commands';
     await report(fresh, branch.id, 'json');
     await report(fresh, branch.id, 'csv');
     test.results.reports = ['JSON', 'CSV'];
@@ -459,6 +468,61 @@ try {
   assert.equal((await latest()).id, fresh.id);
   const reopened = await invoke('get_directory_detail', {snapshotId: fresh.id, nodeId: branch.id});
   assert.equal(reopened.annotation.annotation.note, 'Windows 验收备注');
+  if (mode === 'fixture') {
+    await waitTree();
+    assert(await click('.rail-toggle'));
+    await until(() => js(() => document.querySelector('#sidebar').inert), '侧栏未收起');
+    assert(await click('.work-header .rail-toggle'));
+    await until(() => js(() => !document.querySelector('#sidebar').inert), '侧栏未展开');
+    const maximized = await invoke('plugin:window|is_maximized');
+    assert(await click('.window-max'));
+    await until(async () => await invoke('plugin:window|is_maximized') !== maximized, '窗口未切换大小', 5000);
+    assert(await click('.window-max'));
+    await until(async () => await invoke('plugin:window|is_maximized') === maximized, '窗口未还原', 5000);
+    test.results.customTitleBar = true;
+    await send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 800, deviceScaleFactor: 1, mobile: false});
+    await screenshot('fixture-shell-dark.png');
+    assert(await setTheme());
+    await until(async () => await theme() === 'light', '浅色外观未切换');
+    await screenshot('fixture-shell-light.png');
+    assert(await click('[aria-label="视图"] button', '空间分析'));
+    await until(() => text('.area-map button'), '未绘制补算后的目录分布');
+    await until(() => click('.area-rows button', '合成测试目录 000000'), '小区块无法通过排行选中');
+    await until(() => js(() => document.querySelector('.area-map button[aria-pressed=true]')?.title.includes('000000')),
+      '排行和矩形图选中状态不一致');
+    await screenshot('fixture-map.png');
+    assert(await click('main .ant-segmented-item-label', '大文件'));
+    await until(async () => (await text('main .ant-table-tbody')).includes('历史记录 104.log'), '大文件排行未显示');
+    assert(await click('main .ant-checkbox-wrapper', '仅看同大小候选'));
+    await until(async () => (await text('main .ant-table-tbody')).includes('b.bin'), '同大小候选缺失');
+    await screenshot('fixture-files.png');
+    test.results.explore = true;
+    await send('Emulation.setDeviceMetricsOverride', {width: 760, height: 580, deviceScaleFactor: 1, mobile: false});
+    assert(await click('[aria-label="视图"] button', '软件解释'));
+    await until(() => click('.rule-preview'), '无法展开完整规则说明');
+    await until(() => text('.rule-detail'), '规则详情未展示');
+    await screenshot('fixture-rule-detail.png');
+    assert(await click('.ant-modal-close'));
+    await until(() => js(() => !document.querySelector('.rule-detail')), '未关闭说明');
+    assert(await click('[aria-label="视图"] button', '空间分析'));
+    await until(() => text('.area-rows button'), '未展示小窗口排行');
+    await screenshot('fixture-map-small.png');
+    assert(await click('main button', '在目录树定位'));
+    await until(() => js(() => document.querySelector('.workspace[data-inspector=true] .inspector-shell') &&
+      getComputedStyle(document.querySelector('.inspector-shell')).position === 'absolute'), '详情未切换为抽屉');
+    await screenshot('fixture-drawer.png');
+    assert(await click('[aria-label="关闭详情面板"]'));
+    await until(() => js(() => document.querySelector('.workspace[data-inspector=false]') !== null), '抽屉未收起');
+    await screenshot('fixture-tree-small.png');
+    assert(await click('[aria-label="视图"] button', '开发环境'));
+    await until(async () => (await text('.classification-status')).includes('依赖仓库'), '开发目录视图未显示');
+    assert(await click('main button, .control-deck button', '项目占用排行'));
+    await until(async () => (await text('.ant-modal-body')).includes('快照中没有识别到'), '未展示项目汇总');
+    assert(await click('.ant-modal-close'));
+    assert(await click('[aria-label="视图"] button', '设置'));
+    await until(() => js(() => Boolean(document.querySelector('[aria-label="定期快照"]'))), '定期快照设置未显示');
+    if (scheduled) assert.equal((await invoke('get_settings')).schedule.hours, 6);
+  }
   assert.deepEqual(errors, []);
   test.results.restart = {theme: 'dark', annotationPreserved: true};
   test.status = mode === 'real' ? 'PASS_WINDOWS' : 'PASS_LOGIC_ONLY';

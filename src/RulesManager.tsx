@@ -41,6 +41,7 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
   run: (work: () => Promise<unknown>) => Promise<void>; success: (text: string) => void;
 }) {
   const client = useQueryClient();
+  const [preview, setPreview] = useState<RuleRow>();
   const list = useQuery({queryKey: ['explanation-rules'], queryFn: api.explanationRules});
   const reload = () => client.invalidateQueries({queryKey: ['explanation-rules']});
   const [search, setSearch] = useState('');
@@ -148,8 +149,10 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
           <div>{zh.softwareCategory[rule.softwareCategory]}<small className="secondary">{zh.purpose[rule.purpose]}</small></div>
           <Pill value={rule.deletability}>{zh.deletability[rule.deletability]}</Pill>
         </>},
-        {title: '说明', key: 'summary', render: (_, {rule}) =>
-          <span className="rule-summary" title={rule.summary}>{rule.summary}</span>},
+        {title: '说明', key: 'summary', render: (_, row) =>
+          <button className="rule-preview" aria-label={'查看完整说明 · ' + row.name} onClick={() => setPreview(row)}>
+            <span className="rule-summary">{row.rule.summary || '查看详情'}</span>
+          </button>},
         {title: '操作', key: 'actions', width: 164, render: (_, {rule}) => <div className="rule-actions">
           {custom(rule) ? <>
             <Switch size="small" aria-label={`启用 ${rule.softwareName}`} checked={rule.enabled}
@@ -164,6 +167,14 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
       ]} />
     {editor && <RuleEditor draft={editor.rule} hint={editor.hint} close={() => setEditor(undefined)}
       saved={() => {setEditor(undefined); void reload(); success('软件解释已保存');}} />}
+    {preview && <Modal title={preview.name} open onCancel={() => setPreview(undefined)} footer={null}>
+      <dl className="rule-detail">
+        <dt>{preview.kind}</dt><dd className="rule-path">{preview.match}</dd>
+        <dt>目录说明</dt><dd>{preview.rule.summary}</dd>
+        <dt>删除影响</dt><dd>{preview.rule.impact}</dd>
+        <dt>维护前提</dt><dd>{preview.rule.precondition || '没有额外维护说明'}</dd>
+      </dl>
+    </Modal>}
     {deleting && <Modal className="rule-modal" title="删除自定义规则？" open okText="删除规则" cancelText="返回"
       okButtonProps={{danger: true}} confirmLoading={working}
       onCancel={() => {if (!working) setDeleting(undefined);}} onOk={async () => {
@@ -199,6 +210,7 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
             event.target.value = '';
             if (!file) return;
             setProblem('');
+            setJson('');
             setReadingFile(true);
             try {
               if (file.size > 32 * 1024 * 1024) throw new Error('JSON 文件不能超过 32 MiB');

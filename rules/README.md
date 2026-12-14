@@ -15,9 +15,9 @@
 
 分类汇总统计快照内的目录。字节估算仅纳入已明确处理方式的垃圾、缓存、日志和临时数据候选，排除包含已索引保护项的候选，父候选已入选时跳过后代。未知大小另计，字节值为已知顶层候选的递归逻辑大小合计。索引缺项、硬链接、压缩和云占位符都可能造成实际释放空间与估算相差。迁移 v2 快照保留历史归因，新增分类以 `unknown` 表示，重新采集才应用当前规则。
 
-来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置知识库没有清理动作，四类受控清理策略继续使用独立的路径、文件身份、时间和保留规则。
+来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置与自定义规则仅用于解释和提供维护建议，应用不会对被分析的文件执行清理。
 
-规则版 `2026.12.10.4` 共 362 条规则。在已有的 AI 工具、模型与运行环境说明之外，新增两条目录子树说明：
+规则版 `2026.12.13.1` 共 362 条规则（在 `2026.12.10.4` 基础上收紧了 `Windows/Panther`、盘符根 `NVIDIA`/`AMD` 及微信、剪映、Steam、Chrome/Edge 缓存的分类与保护级别）。在已有的 AI 工具、模型与运行环境说明之外，新增两条目录子树说明：
 
 - Yarn Classic：`%LOCALAPPDATA%\Yarn\Cache\v6` 是 v6 格式的依赖缓存，按 [官方缓存文档](https://classic.yarnpkg.com/en/docs/cli/cache) 使用 `yarn cache dir` 核对。路径基于 [Windows 缓存根](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/util/user-dirs.js) 和 [缓存版本定义](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/constants.js)。不匹配 `Yarn\Data\global`，也不增加清理候选。
 - JetBrains：`%APPDATA%\JetBrains\<产品><版本>\plugins` 是 [默认用户插件目录](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html#plugins-directory)。插件子树按程序文件保护，在 [Settings → Plugins → Installed](https://www.jetbrains.com/help/idea/managing-plugins.html#uninstall-plugin) 管理。自定义 `idea.plugins.path` 需按实际配置核对。
@@ -37,7 +37,7 @@
 
 根变量仍只解析现有 Windows Known Folders。新规则不读取 `CODEX_HOME`、`OLLAMA_MODELS`、`HF_HOME`、`HF_HUB_CACHE`、`HF_XET_CACHE`、`HF_ASSETS_CACHE`、`HF_TOKEN_PATH`、`PLAYWRIGHT_BROWSERS_PATH`、`TORCH_HOME`、`XDG_CACHE_HOME` 或 `MODELSCOPE_CACHE` 的目标，也不探测 Python API 的自定义目录。指引中的变量仅提示人工核对实际运行环境；重定向目录可通过已有自定义规则解释。不同版本的命令能力需以本机 `--help` 为准，不假定变更环境变量会自动迁移已有数据。
 
-更新后需重新采集，或在规则管理中对已有快照重新应用规则，才会更新已保存的归因。说明规则不会扩大 npm 调试日志、用户临时文件、崩溃转储、Chrome/Edge `Cache_Data` 四类清理预览的范围。
+更新后需重新采集，或在规则管理中对已有快照重新应用规则，才会更新已保存的归因。日志、临时文件、崩溃转储和浏览器缓存只提供维护建议。
 
 ### 0.7.0 可导入的 Windows 补充规则
 
@@ -63,7 +63,6 @@
 | Devin | 本机 `RoamingAppData/Devin/cli` 有会话数据库及配套文件。依据 Devin 的[用户级配置](https://docs.devin.ai/cli/reference/configuration/global-vs-local)、[会话恢复](https://docs.devin.ai/cli/essential-commands)和[日志路径](https://docs.devin.ai/cli/troubleshooting)，区分应用数据、会话状态与日志。 |
 | Antigravity | 本机安装登记与程序资源相符，按 [Google 桌面安装程序](https://antigravity.google/download/)维护，和 Roaming 中的用户数据分开。 |
 | Claude Code | 区分[本机安装二进制](https://code.claude.com/docs/en/setup)、[用户技能](https://code.claude.com/docs/en/skills)、[插件](https://code.claude.com/docs/en/plugins/overview)与[本地会话](https://code.claude.com/docs/en/data-usage)。不读取会话内容。 |
-| npm | `C:/tmp/npm-cache` 是本机观察到的非默认布局；只解释该根及官方文档所述的 [`_cacache`](https://docs.npmjs.com/cli/v11/commands/npm-cache/) 和 [npm 源码定义的 `_npx`](https://github.com/npm/cli/blob/latest/workspaces/config/lib/definitions/definitions.js)，不扩充日志清理路径。 |
 
 Codex 和 Devin 的本机布局只按已核对的具体分支匹配。未确认归属的 WSL，以及缺少子目录用途证据的腾讯、WPS、DaVinci Resolve 和 NVIDIA NGX 继续待核验。
 

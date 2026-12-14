@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "ruleVersion": "2026.12.10.4",
+  "ruleVersion": "2026.12.13.1",
   "platform": "windows",
   "rules": [
     {"id":"win-users-root","root":"DriveRoot","parts":["Users"],"mode":"exact","owner":null,"purpose":"user_data","strategy":"protected","source":"https://learn.microsoft.com/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-folderlocations-profilesdirectory","systemScope":"system_component","junkClass":"user_content","deletability":"do_not_delete","riskLevel":"high","softwareCategory":"system","summary":"Windows 用户配置文件根目录，包含各账户的个人文件与应用数据。","impact":"移除会丢失账户数据，并可能导致 Windows 无法加载用户配置。","precondition":null},

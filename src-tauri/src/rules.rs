@@ -1,13 +1,14 @@
 use crate::{
     model::*,
     settings::{CustomMatchType, CustomRule},
-    software::{Catalog, SoftwareRecord},
+    software::Catalog,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Component, Path},
+    sync::Arc,
 };
 
 #[derive(Deserialize)]
@@ -85,11 +86,18 @@ const WINDOWS_CLEANUP: &[&str] = &[
     "DeliveryOptimization",
     "MEMORY.DMP",
     "LiveKernelReports",
-    "Panther",
-    "DumpStack.log.tmp",
 ];
 
-fn parse_rules() -> Result<RuleFile> {
+fn parse_rules() -> Result<&'static RuleFile> {
+    // 内置 JSON 随程序编译，分页查询只需重新组合当前软件清单与用户规则。
+    static BUILTINS: std::sync::OnceLock<Result<RuleFile>> = std::sync::OnceLock::new();
+    BUILTINS
+        .get_or_init(validate_builtin)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn validate_builtin() -> Result<RuleFile> {
     let mut file: RuleFile =
         serde_json::from_str(BUILTIN).map_err(|e| Error::new("rules", e.to_string()))?;
     if file.schema_version != 2 || file.platform != "windows" || file.rule_version.is_empty() {
@@ -174,7 +182,7 @@ fn parse_rules() -> Result<RuleFile> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplanationRulesPayload {
-    pub builtin: Vec<BuiltinRuleView>,
+    pub builtin: &'static [BuiltinRuleView],
     pub custom: Vec<CustomRule>,
     pub user_rules_path: String,
     pub rule_version: String,
@@ -186,10 +194,10 @@ pub fn explanation_rules(
 ) -> Result<ExplanationRulesPayload> {
     let file = parse_rules()?;
     Ok(ExplanationRulesPayload {
-        builtin: file.rules,
+        builtin: &file.rules,
         custom,
         user_rules_path,
-        rule_version: file.rule_version,
+        rule_version: file.rule_version.clone(),
     })
 }
 
@@ -201,16 +209,16 @@ enum Container {
 }
 
 #[derive(Default)]
-struct Trie<'a> {
+struct Trie {
     children: HashMap<String, Self>,
     wildcard: Option<Box<Self>>,
-    rules: Vec<Rule>,
-    software: Vec<&'a SoftwareRecord>,
-    local: Option<&'a crate::software::LocalProduct>,
+    rules: Vec<&'static Rule>,
+    software: Vec<usize>,
+    local: Option<usize>,
     custom: Vec<CustomRule>,
     container: Option<Container>,
 }
-impl<'a> Trie<'a> {
+impl Trie {
     fn insert(&mut self, path: &Path) -> &mut Self {
         path.components().fold(self, |node, component| {
             node.children
@@ -223,7 +231,7 @@ impl<'a> Trie<'a> {
         parts: &[Option<Cow<'_, str>>],
         files: bool,
         mut rank: Rank,
-        matches: &mut Matches<'r, 'a>,
+        matches: &mut Matches<'r>,
     ) {
         for rule in &self.rules {
             let leaf = parts.is_empty() && rule.file == files;
@@ -265,17 +273,17 @@ struct Rank {
 }
 type Hit<'a> = (Rank, &'a Rule);
 #[derive(Default)]
-struct Matches<'r, 'a> {
+struct Matches<'r> {
     leaf: Option<Hit<'r>>,
     context: Option<Hit<'r>>,
     protection: Option<Hit<'r>>,
-    software: Option<(&'r [&'a SoftwareRecord], bool)>,
-    local: Option<&'a crate::software::LocalProduct>,
+    software: Option<(&'r [usize], bool)>,
+    local: Option<usize>,
     container: Option<(usize, Container)>,
     custom: Option<((bool, usize, bool), &'r CustomRule)>,
     custom_protection: bool,
 }
-impl<'r> Matches<'r, '_> {
+impl<'r> Matches<'r> {
     fn add(&mut self, rule: &'r Rule, rank: Rank, leaf: bool) {
         let slot = if leaf {
             &mut self.leaf
@@ -314,40 +322,40 @@ impl<'r> Matches<'r, '_> {
     }
 }
 
-pub struct Rules<'a> {
+pub struct Rules {
     version: String,
-    observed: u64,
-    absolute: Trie<'a>,
-    drive: Trie<'a>,
-    names: HashMap<String, Vec<&'a SoftwareRecord>>,
-    normalized_names: HashMap<String, Vec<&'a SoftwareRecord>>,
+    catalog: Arc<Catalog>,
+    absolute: Trie,
+    drive: Trie,
+    names: HashMap<String, Vec<usize>>,
+    normalized_names: HashMap<String, Vec<usize>>,
     segments: HashMap<String, Vec<(Vec<String>, CustomRule)>>,
 }
-impl<'a> Rules<'a> {
+impl Rules {
     #[cfg(test)]
-    pub fn load(catalog: &'a Catalog) -> Result<Self> {
-        Self::with_custom(catalog, Vec::new(), true)
+    pub fn load(catalog: &Catalog) -> Result<Self> {
+        Self::with_custom(Arc::new(catalog.clone()), Vec::new(), true)
     }
 
     pub fn with_custom(
-        catalog: &'a Catalog,
+        catalog: Arc<Catalog>,
         custom: Vec<CustomRule>,
         infer_software: bool,
     ) -> Result<Self> {
         let file = parse_rules()?;
         let mut result = Self {
-            version: file.rule_version,
-            observed: catalog.observed,
+            version: file.rule_version.clone(),
+            catalog,
             absolute: Trie::default(),
             drive: Trie::default(),
             names: HashMap::new(),
             normalized_names: HashMap::new(),
             segments: HashMap::new(),
         };
-        for rule in file.rules {
+        for rule in &file.rules {
             let mut node = if rule.root == "DriveRoot" {
                 &mut result.drive
-            } else if let Some(path) = catalog.roots.get(&rule.root) {
+            } else if let Some(path) = result.catalog.roots.get(&rule.root) {
                 result.absolute.insert(path)
             } else {
                 continue;
@@ -381,8 +389,8 @@ impl<'a> Rules<'a> {
                 CustomMatchType::RootPath => {
                     let mut node = match rule.root.as_deref() {
                         Some("DriveRoot") => &mut result.drive,
-                        Some(root) if catalog.roots.contains_key(root) => {
-                            result.absolute.insert(&catalog.roots[root])
+                        Some(root) if result.catalog.roots.contains_key(root) => {
+                            result.absolute.insert(&result.catalog.roots[root])
                         }
                         _ => continue,
                     };
@@ -403,7 +411,7 @@ impl<'a> Rules<'a> {
                 ("RoamingAppData", Container::Software),
                 ("UserProfile", Container::Profile),
             ] {
-                if let Some(path) = catalog.roots.get(root) {
+                if let Some(path) = result.catalog.roots.get(root) {
                     result.absolute.insert(path).container = Some(kind);
                 }
             }
@@ -422,7 +430,7 @@ impl<'a> Rules<'a> {
                     Container::Software,
                 ),
             ] {
-                if let Some(path) = catalog.roots.get(root) {
+                if let Some(path) = result.catalog.roots.get(root) {
                     result.absolute.insert(&path.join(child)).container = Some(kind);
                 }
             }
@@ -437,28 +445,24 @@ impl<'a> Rules<'a> {
             }
         }
         if infer_software {
-            for product in &catalog.local {
-                result.absolute.insert(&product.directory).local = Some(product);
+            for (index, product) in result.catalog.local.iter().enumerate() {
+                result.absolute.insert(&product.directory).local = Some(index);
             }
         }
-        for record in &catalog.records {
+        for (index, record) in result.catalog.records.iter().enumerate() {
             if let Some(location) = &record.location {
-                result.absolute.insert(location).software.push(record);
+                result.absolute.insert(location).software.push(index);
             }
             if record.name.chars().count() >= 4 {
                 result
                     .names
                     .entry(record.name.to_lowercase())
                     .or_default()
-                    .push(record);
+                    .push(index);
             }
             let name = normalized_name(&record.name);
             if !name.is_empty() {
-                result
-                    .normalized_names
-                    .entry(name)
-                    .or_default()
-                    .push(record);
+                result.normalized_names.entry(name).or_default().push(index);
             }
         }
         Ok(result)
@@ -610,7 +614,11 @@ impl<'a> Rules<'a> {
             if matches!(out.classification.system_scope, SystemScope::Unknown) {
                 out.classification.system_scope = SystemScope::ThirdParty;
             }
-            for record in records.iter().take(8) {
+            for record in records
+                .iter()
+                .take(8)
+                .map(|&idx| &self.catalog.records[idx])
+            {
                 let registered = record.sources.iter().any(|source| !registry_hint(source));
                 let level = if exact && attributes.is_some() && !special && registered {
                     Level::StrongEvidence
@@ -645,6 +653,7 @@ impl<'a> Rules<'a> {
         // 本地二进制证据不进入注册表匹配表，也不覆盖规则或已登记产品。
         let local = matches
             .local
+            .map(|idx| &self.catalog.local[idx])
             .filter(|_| !protected && !special && matches.custom.is_none());
         let inferred = if let Some(product) = local.filter(|_| out.candidates.is_empty()) {
             let level = if product.signer.is_some() || product.shortcut.is_some() {
@@ -724,7 +733,11 @@ impl<'a> Rules<'a> {
             if out.candidates.is_empty()
                 && let Some(records) = self.names.get(name)
             {
-                for record in records.iter().take(6) {
+                for record in records
+                    .iter()
+                    .take(6)
+                    .map(|&idx| &self.catalog.records[idx])
+                {
                     add_candidate(&mut out, record.id.clone(), &record.name, Level::Heuristic);
                     if let Some(source) = record.sources.first() {
                         out.evidence.push(self.evidence(
@@ -1073,8 +1086,9 @@ impl<'a> Rules<'a> {
             !candidate.id.starts_with("rule:")
                 || !(corroborates(candidate)
                     || records.is_some_and(|items| {
-                        items.iter().any(|record| {
-                            normalized_name(&record.name) == normalized_name(&candidate.name)
+                        items.iter().any(|&idx| {
+                            normalized_name(&self.catalog.records[idx].name)
+                                == normalized_name(&candidate.name)
                         })
                     })
                     || first == "jetbrains" && candidate.name == "JetBrains IDE"
@@ -1084,10 +1098,14 @@ impl<'a> Rules<'a> {
         }
         out.candidates.clear();
         let name = if let Some(records) = records {
-            for record in records.iter().take(6) {
+            for record in records
+                .iter()
+                .take(6)
+                .map(|&idx| &self.catalog.records[idx])
+            {
                 add_candidate(out, record.id.clone(), &record.name, Level::Supported);
             }
-            records[0].name.clone()
+            self.catalog.records[records[0]].name.clone()
         } else {
             let source = format!("path:{key}");
             let name = crate::ownership::identity(&source, &name)
@@ -1130,7 +1148,7 @@ impl<'a> Rules<'a> {
             kind: kind.into(),
             source: source.into(),
             version: version.map(str::to_owned),
-            observed: self.observed,
+            observed: self.catalog.observed,
             explanation: explanation.into(),
             scope: scope.into(),
         }
@@ -1287,6 +1305,7 @@ fn heuristic(name: &str, file: bool) -> Option<(Purpose, &'static str, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::software::SoftwareRecord;
     use std::{
         hint::black_box,
         time::{Duration, Instant},
@@ -1703,7 +1722,7 @@ mod tests {
                 .candidates
                 .is_empty()
         );
-        let off = Rules::with_custom(&catalog, vec![], false)
+        let off = Rules::with_custom(Arc::new(catalog.clone()), vec![], false)
             .unwrap()
             .explain(path, None);
         assert!(off.candidates.is_empty());
@@ -1855,7 +1874,8 @@ mod tests {
                 .is_err()
         );
         let catalog = catalog();
-        let rules = Rules::with_custom(&catalog, store.custom_rules().unwrap(), true).unwrap();
+        let rules =
+            Rules::with_custom(Arc::new(catalog), store.custom_rules().unwrap(), true).unwrap();
         let classify = |path: &str| rules.explain(Path::new(path), None);
         assert_eq!(
             classify(r"D:\Work\VENDOR\tool").candidates[0].name,

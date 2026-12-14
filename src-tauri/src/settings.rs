@@ -40,6 +40,24 @@ pub enum PercentBasis {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotSchedule {
+    pub volume_id: String,
+    pub scope: String,
+    pub hours: u16,
+    pub enabled_at: u64,
+}
+
+impl SnapshotSchedule {
+    fn valid(&self) -> bool {
+        matches!(self.hours, 6 | 12 | 24 | 168)
+            && self.enabled_at > 0
+            && !self.volume_id.is_empty()
+            && checked_scope(&self.scope).is_ok()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AppSettings {
     pub theme: Theme,
@@ -49,6 +67,7 @@ pub struct AppSettings {
     pub show_files: bool,
     pub inspector_open: bool,
     pub auto_rollup_sizes: bool,
+    pub schedule: Option<SnapshotSchedule>,
     pub snapshots_per_drive: u8,
     pub path_software_inference: bool,
 }
@@ -63,6 +82,7 @@ impl Default for AppSettings {
             show_files: true,
             inspector_open: true,
             auto_rollup_sizes: true,
+            schedule: None,
             snapshots_per_drive: 3,
             path_software_inference: true,
         }
@@ -198,6 +218,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct Store {
     home: PathBuf,
     write: Mutex<Option<String>>,
+    version: AtomicU64,
 }
 
 impl Store {
@@ -205,7 +226,12 @@ impl Store {
         Self {
             home,
             write: Mutex::new(None),
+            version: AtomicU64::new(0),
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn rules_path(&self) -> PathBuf {
@@ -234,6 +260,7 @@ impl Store {
                 drop(input);
                 let defaults = AppSettings::default();
                 write_json(&path, &defaults)?;
+                self.version.fetch_add(1, Ordering::Release);
                 *recovery = Some(backup.to_string_lossy().into_owned());
                 defaults
             }
@@ -241,6 +268,9 @@ impl Store {
         };
         if !(2..=8).contains(&settings.snapshots_per_drive) {
             settings.snapshots_per_drive = AppSettings::default().snapshots_per_drive;
+        }
+        if settings.schedule.as_ref().is_some_and(|plan| !plan.valid()) {
+            settings.schedule = None;
         }
         Ok(settings)
     }
@@ -250,11 +280,15 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+        if settings.schedule.as_ref().is_some_and(|plan| !plan.valid()) {
+            return Err(Error::new("settings", "定期快照的卷或间隔无效"));
+        }
         if !(2..=8).contains(&settings.snapshots_per_drive) {
             return Err(Error::new("settings", "每个驱动器需保留 2 到 8 份完整快照"));
         }
         let _write = self.write.lock().expect("settings lock");
         write_json(&self.home.join("settings.json"), &settings)?;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(settings)
     }
 
@@ -280,6 +314,7 @@ impl Store {
         merge(&mut rules, rule.clone());
         check_rules(&mut rules, false)?;
         write_json(&self.rules_path(), &rules)?;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(rule)
     }
 
@@ -290,6 +325,7 @@ impl Store {
         rules.retain(|rule| rule.id != id);
         if rules.len() != count {
             write_json(&self.rules_path(), &rules)?;
+            self.version.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -321,6 +357,7 @@ impl Store {
         }
         check_rules(&mut rules, false)?;
         write_json(&self.rules_path(), &rules)?;
+        self.version.fetch_add(1, Ordering::Release);
         Ok(ImportRulesResult {
             imported,
             total: rules.len() as u32,

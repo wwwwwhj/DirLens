@@ -5,6 +5,8 @@ import zhCN from 'antd/locale/zh_CN';
 import {Component, useMemo, useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
 import {createPortal} from 'react-dom';
 import {createRoot} from 'react-dom/client';
+import {getCurrentWindow} from '@tauri-apps/api/window';
+import {SidebarToggle, WindowControls} from './WindowControls';
 import {version} from '../package.json';
 import {QueryClient, QueryClientProvider, useQuery, useQueryClient} from '@tanstack/react-query';
 import {
@@ -13,6 +15,7 @@ import {
 } from './ipc';
 import {Icon, Pill, TreeGrid, WidthHandle, UsageMeter, directoryKey, type Expansion, type GridItem} from './Inventory';
 import {Inspector, type AnnotationDrafts} from './Inspector';
+import {Explore} from './Explore';
 import {GrowthView} from './GrowthView';
 import {RulesManager, ruleDraft} from './RulesManager';
 import {SettingsPage, defaultSettings} from './SettingsPage';
@@ -30,6 +33,8 @@ const navigation = [
   {id: 'junk', text: '垃圾与缓存', icon: 'layers'},
   {id: 'software', text: '按软件', icon: 'apps'},
   {id: 'unknown', text: '待解释', icon: 'info'},
+  {id: 'development', text: '开发环境', icon: 'folderOpen'},
+  {id: 'explore', text: '空间分析', icon: 'drive'},
   {id: 'growth', text: '快照对比', icon: 'growth'},
 ] as const;
 const maintenance = [
@@ -38,7 +43,7 @@ const maintenance = [
 ] as const;
 const navSections = [['浏览与分析', navigation], ['维护与配置', maintenance]] as const;
 type AnalysisTab = typeof navigation[number]['id'];
-type BrowseTab = Exclude<AnalysisTab, 'growth'>;
+type BrowseTab = Exclude<AnalysisTab, 'growth' | 'explore'>;
 type Tab = AnalysisTab | typeof maintenance[number]['id'];
 const categories = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'] as const;
 const quickFilters = [
@@ -52,20 +57,30 @@ type Filter = typeof filters[number]['id'];
 const defaultScope = 'C:\\';
 const units = options(zh.unit);
 const panelDuration = 260;
-const isCurrent = (snapshot?: Snapshot) => snapshot?.current === true && snapshot.state === 'complete';
-const canRollup = (snapshot?: Snapshot) => snapshot?.current && snapshot.state === 'complete' &&
-  (snapshot.sizeSource === 'none' || snapshot.missingSizeCount > 0);
+const isCurrent = (snapshot?: Snapshot) =>
+  snapshot?.current === true && snapshot.state === 'complete' && Boolean(snapshot.volumeId);
+const canRollup = (snapshot?: Snapshot) =>
+  Boolean(snapshot && isCurrent(snapshot) && (snapshot.sizeSource === 'none' || snapshot.missingSizeCount > 0));
+type JumpRequest =
+  | {id: number; kind: 'directory'; snapshotId: number; nodeId: number}
+  | {id: number; kind: 'software'; snapshotId: number; softwareId: string};
 
 function App() {
   const [driveChoice, setDriveChoice] = useState<string>();
   const [tab, setTab] = useState<Tab>('directory');
+  const [collapsed, setCollapsed] = useState(false);
+  const [closeWarning, setCloseWarning] = useState(false);
   const [browseTab, setBrowseTab] = useState<BrowseTab>('directory');
   const [draft, setDraft] = useState<CustomRule>();
+  const [jumpRequest, setJumpRequest] = useState<JumpRequest>();
+  const jumpSeq = useRef(0);
+  const clearJump = useCallback(() => setJumpRequest(undefined), []);
   const [connectionRequest, setConnectionRequest] = useState(0);
   const [jobId, setJobId] = useState<number | null>(null);
   const [starting, setStarting] = useState(false);
   const [snapshotChoice, setSnapshotChoice] = useState<number | null>(null);
   const annotationDrafts = useRef<AnnotationDrafts>(new Map());
+  const [reviewDrafts, setReviewDrafts] = useState(false);
   const startingJob = useRef(false);
   const completedJob = useRef<number>(undefined);
   const consideredInventory = useRef<number>(undefined);
@@ -84,7 +99,9 @@ function App() {
   const dark = settings.theme === 'dark' || settings.theme === 'system' && systemDark;
   const provider = useQuery({queryKey: ['provider'], queryFn: api.provider});
   const drives = useQuery({queryKey: ['drives'], queryFn: api.drives, refetchOnWindowFocus: 'always'});
-  const scope = driveChoice ?? (drives.data?.some((drive) => drive.scope === defaultScope) ?
+  const validDriveChoice = driveChoice && (!drives.data?.length || drives.data.some((drive) => drive.scope === driveChoice))
+    ? driveChoice : undefined;
+  const scope = validDriveChoice ?? (drives.data?.some((drive) => drive.scope === defaultScope) ?
     defaultScope : drives.data?.[0]?.scope ?? defaultScope);
   const job = useQuery({
     queryKey: ['job', jobId], queryFn: () => api.job(jobId!), enabled: jobId !== null,
@@ -156,7 +173,7 @@ function App() {
       keys.push('grid', 'grid-files', 'detail', 'classification', 'software-summary');
     }
     if (done.kind === 'software') keys.push('software-summary');
-    if (done.kind === 'cleanup' || done.kind === 'software') keys.push('grid-files');
+    if (done.kind === 'software') keys.push('grid-files');
     for (const key of keys) {
       void client.invalidateQueries({queryKey: [key]});
     }
@@ -195,21 +212,61 @@ function App() {
   }, [active, client, job.data, preferences.data, provider.data?.fileSize, provider.isPending, run,
     settings.autoRollupSizes, startJob]);
   const currentDrive = drives.data?.find((drive) => drive.scope === scope);
+  const latest = snapshots.data?.find(s => s.current && s.state === 'complete');
+  // 节点 ID 只对所属快照有效。其他卷的草稿不应阻止当前卷采集。
+  const pendingDrafts = () => [...annotationDrafts.current].filter(([, value]) => value.snapshotId === latest?.id);
+  const lastAttempt = useRef<{enabledAt: number; time: number}>(undefined);
+  useEffect(() => {
+    const plan = preferences.data?.schedule;
+    if (!plan || desiredSettings || active || !ready || snapshots.isPending || snapshots.isError ||
+        plan.scope !== scope || currentDrive?.driveType !== 'fixed' || currentDrive.volumeId !== plan.volumeId ||
+        (snapshot && !isCurrent(snapshot)) || tab === 'growth' || tab === 'explore') return;
+    const tick = () => {
+      if ([...annotationDrafts.current.values()].some(d => d.snapshotId === latest?.id) || startingJob.current) return;
+      const now = Date.now();
+      // 取消或失败后等到下个周期，避免每次轮询重复发起采集。
+      const attempt = lastAttempt.current;
+      const since = Math.max(plan.enabledAt, latest?.finished ?? 0,
+        attempt?.enabledAt === plan.enabledAt ? attempt.time : 0);
+      if (now - since < plan.hours * 3600000) return;
+      lastAttempt.current = {enabledAt: plan.enabledAt, time: now};
+      startJob(() => api.start(scope, plan.volumeId));
+    };
+    const initial = window.setTimeout(tick, 5000);
+    const timer = window.setInterval(tick, 30000);
+    return () => {window.clearTimeout(initial); window.clearInterval(timer);};
+  }, [preferences.data, desiredSettings, active, ready, snapshots.isPending, snapshots.isError, scope,
+    currentDrive, snapshot, latest, tab, startJob]);
   const volumeUsed = snapshot ? snapshot.volumeUsedBytes : currentDrive?.usedBytes ?? null;
   const snapshotState = snapshot ? `${count(snapshot.count)} 个目录 · ` +
     label(zh.state, snapshot.state) : snapshots.isPending ? '正在读取采集记录…' :
     snapshots.isError ? '采集记录读取失败' : '尚无采集记录';
   const rollupAvailable = Boolean(snapshot && canRollup(snapshot) && provider.data?.fileSize === true);
-  const browsing = tab !== 'rules' && tab !== 'settings' && tab !== 'growth';
+  const browsing = tab !== 'rules' && tab !== 'settings' && tab !== 'growth' && tab !== 'explore';
   const comparing = tab === 'growth';
   const navigate = (next: Tab) => {
-    if (next !== 'rules' && next !== 'settings' && next !== 'growth') setBrowseTab(next);
+    if (next !== 'rules' && next !== 'settings' && next !== 'growth' && next !== 'explore') setBrowseTab(next);
     if (next === 'rules' && tab !== 'rules') setDraft(undefined);
     if (next === 'settings' && tab !== 'settings') setConnectionRequest(0);
     setTab(next);
   };
   const refreshSoftware = () => startJob(api.refreshSoftware);
-  const collect = () => {setSnapshotChoice(null); startJob(() => api.start(scope));};
+  const collect = () => {
+    if (pendingDrafts().length) {
+      setReviewDrafts(true);
+      return;
+    }
+    setSnapshotChoice(null);
+    startJob(() => api.start(scope));
+  };
+  const reviewAnnotation = (nodeId: number) => {
+    if (!latest) return;
+    setReviewDrafts(false);
+    setSnapshotChoice(latest.id);
+    navigate('directory');
+    if (!inspectorOpen) changeSettings({inspectorOpen: true});
+    setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: latest.id, nodeId});
+  };
   const diagnose = () => {void provider.refetch(); void drives.refetch();};
   const openConnection = () => {
     setTab('settings'); setConnectionRequest((request) => request + 1);
@@ -249,13 +306,20 @@ function App() {
       Pagination: {itemActiveColor: 'var(--accent-ink)', itemActiveColorHover: 'var(--accent-ink)'},
     },
   }), [dark]);
+  const closeWindow = () => void run(() => getCurrentWindow().close());
+  const sidebarToggle = <SidebarToggle collapsed={collapsed} toggle={() => setCollapsed(value => !value)} />;
   return <ConfigProvider locale={zhCN} theme={appTheme}>
     {notify}
-    <div className="app">
-      <aside className="rail" aria-label="导航与驱动器">
-        <div className="brand">
-          <span className="brand-icon"><Icon name="folder" /></span>
-          <strong>目录说明器</strong><span className="brand-version numbers">{version}</span>
+    <Modal title="确认关闭目录说明器？" open={closeWarning} okText="关闭窗口" cancelText="留在应用"
+      onCancel={() => setCloseWarning(false)} onOk={closeWindow}>
+      {annotationDrafts.current.size > 0 && <p>关闭将丢失 {annotationDrafts.current.size} 条未保存的标注草稿。</p>}
+      {active && <p>后台任务尚未完成，关闭会中断任务。</p>}
+    </Modal>
+    <div className="app" data-collapsed={collapsed}>
+      <aside id="sidebar" className="rail" aria-label="导航与驱动器" inert={collapsed}>
+        <div className="brand" title={'目录说明器 ' + version} data-tauri-drag-region="deep">
+          <Icon name="folderOpen" /><strong>目录说明器</strong>
+          {!collapsed && sidebarToggle}
         </div>
         <div className="rail-scroll">
           <nav aria-label="视图" className="rail-nav">
@@ -303,8 +367,14 @@ function App() {
         </div>
       </aside>
       <div className="workbench">
-        <header className="work-header">
-          <div className="workspace-title">
+        <Modal title="请先处理未保存的标注" open={reviewDrafts} onCancel={() => setReviewDrafts(false)} footer={null}>
+          <p>重新采集会将当前快照转为只读。请选择目录，在详情中保存或放弃草稿后再采集。</p>
+          {pendingDrafts().map(([id, draft]) =>
+            <button className="draft-path" key={id} onClick={() => reviewAnnotation(id)}>{draft.path}</button>)}
+        </Modal>
+        <header className="work-header" data-tauri-drag-region="deep">
+          {collapsed && sidebarToggle}
+          <div className="workspace-title" data-tauri-drag-region="deep">
             <h1>{[...navigation, ...maintenance].find((item) => item.id === tab)?.text}</h1>
             <div className="workspace-caption"><strong className="scope-pill numbers">{scope}</strong>
               <span className="snapshot-caption" title={comparing ? undefined : snapshotState}>{comparing ?
@@ -313,14 +383,14 @@ function App() {
               {fixture && <Pill value="fixture">合成数据</Pill>}
             </div>
           </div>
-          {(browsing || comparing) && <div className="workspace-actions">
-            {browsing && rollupAvailable && snapshot && <Button className="rollup" disabled={active || !ready}
+          {(browsing || comparing || tab === 'explore') && <div className="workspace-actions" data-tauri-drag-region="false">
+            {(browsing || tab === 'explore') && rollupAvailable && snapshot && <Button className="rollup" disabled={active || !ready}
               title={snapshot.missingSizeCount ? `${count(snapshot.missingSizeCount)} 个目录缺少完整大小` : undefined}
               onClick={() => startJob(() => api.rollupSizes(snapshot.id))}>
               补算目录大小{snapshot.missingSizeCount > 0 && ` (${count(snapshot.missingSizeCount)})`}
             </Button>}
             {browsing && snapshot && <span className="report-slot" ref={setReportTarget} />}
-            <Button type={snapshot || comparing ? 'primary' : 'default'} data-action="inventory" disabled={active || !ready}
+            <Button type={snapshot || comparing ? 'primary' : 'default'} data-action="inventory" disabled={active || !ready || snapshots.isPending || snapshots.isError}
               title={!ready ? connectionLabel : undefined} onClick={collect}>
               采集目录
             </Button>
@@ -329,6 +399,7 @@ function App() {
               disabled={!preferences.data}
               onClick={() => changeSettings({inspectorOpen: !inspectorOpen})}><Icon name="panel" /></button>}
           </div>}
+          <WindowControls run={run} close={() => annotationDrafts.current.size || active ? setCloseWarning(true) : closeWindow()} />
         </header>
         {(active || job.data?.error || job.error) && <JobProgress
           dismiss={() => setJobId(null)} job={starting ? undefined : job.data} active={active}
@@ -364,23 +435,56 @@ function App() {
           annotationDrafts={annotationDrafts.current} tab={browseTab} visible={browsing} ready={ready} active={active} settings={settings}
           settingsLoaded={Boolean(preferences.data)} changeSettings={changeSettings} volumeUsed={volumeUsed}
           run={run} refresh={refreshSoftware} directoryTab={() => navigate('directory')}
+          jumpRequest={jumpRequest} clearJump={clearJump}
           reportTarget={reportTarget} restorePanelFocus={() => panelToggle.current?.focus({preventScroll: true})}
-          success={success} trackJob={setJobId} maintain={(item, fromUnexplained) => {
+          success={success} maintain={(item, fromUnexplained) => {
             setDraft(ruleDraft(item, fromUnexplained));
             setTab('rules');
           }} />}
+        {tab === 'explore' && (snapshot?.state === 'complete' ?
+          <Explore key={snapshot.id} snapshot={snapshot} snapshots={snapshots.data ?? []}
+            unit={unit} active={active} refresh={refreshSoftware}
+            directory={(nodeId) => {
+              navigate('directory');
+              setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: snapshot.id, nodeId});
+            }}
+            software={(softwareId) => {
+              navigate('software');
+              setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId: snapshot.id, softwareId});
+            }} /> : <main className="maintenance">请选择完整快照或采集目录。</main>)}
         {comparing && <GrowthView key={scope} snapshots={snapshots.data ?? []} unit={unit} busy={active}
           pending={snapshots.isPending} issue={snapshots.error ? errorText(snapshots.error) : undefined}
-          refresh={() => void snapshots.refetch()} />}
+          refresh={() => void snapshots.refetch()}
+          openDirectory={(snapshotId, nodeId) => {
+            setSnapshotChoice(snapshotId);
+            navigate('directory');
+            setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId, nodeId});
+          }}
+          openSoftware={(snapshotId, softwareId) => {
+            setSnapshotChoice(snapshotId);
+            navigate('software');
+            setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId, softwareId});
+          }} />}
         {tab === 'rules' && <RulesManager initial={draft} active={active} canReclassify={isCurrent(snapshot)}
           reclassify={reclassify} run={run} success={success} />}
-        {tab === 'settings' && <SettingsPage settings={settings} change={changeSettings}
+        {tab === 'settings' && <SettingsPage drive={currentDrive} latest={latest} attempt={lastAttempt.current}
+          paused={!ready ? '等待 Everything 就绪' : active ? '正在执行其他任务' :
+            snapshot && !isCurrent(snapshot) ? '当前为只读快照' : undefined}
+          draftCount={pendingDrafts().length} review={() => setReviewDrafts(true)} settings={settings} change={changeSettings}
           loaded={Boolean(preferences.data)} saving={Boolean(desiredSettings)}
           issue={preferences.error ? errorText(preferences.error) : undefined} retry={() => void preferences.refetch()}
           provider={provider.data} diagnosing={provider.isFetching}
           providerIssue={provider.error ? errorText(provider.error) : undefined}
           diagnose={diagnose}
           connectionRequest={connectionRequest} active={active} canReclassify={isCurrent(snapshot)}
+          history={(snapshots.data ?? []).filter((entry) => !entry.current && entry.state !== 'collecting')}
+          remove={async (entry) => {
+            await api.removeSnapshot(entry);
+            setSnapshotChoice((id) => id === entry.id ? null : id);
+            await client.invalidateQueries({queryKey: ['snapshots', entry.scope]});
+            await client.invalidateQueries({queryKey: ['app-data']});
+            success('已移除所选快照，磁盘上的文件和已保存的标注均保留');
+          }}
           refreshSoftware={refreshSoftware} reclassify={reclassify} clear={async () => {
             await api.clear();
             annotationDrafts.current.clear();
@@ -423,8 +527,7 @@ function JobProgress({job, active, cancel, error, dismiss}: {
   dismiss: () => void;
   job?: Job; active: boolean; cancel: () => void; error?: string;
 }) {
-  const task = job?.kind === 'cleanup' ? '正在移入 Windows 回收站' :
-    job?.kind === 'rollup' ? '正在从文件索引补算目录大小' :
+  const task = job?.kind === 'rollup' ? '正在从文件索引补算目录大小' :
     job?.kind === 'reclassify' ? '正在使用最新规则重新识别快照' :
     job?.kind === 'software' ? '正在读取软件登记' : '正在采集目录';
   const state = job?.state === 'cancelling' ? '正在请求取消' :
@@ -455,21 +558,22 @@ type WorkspaceProps = {
   volumeUsed: string | null;
   run: (work: () => Promise<unknown>) => Promise<void>; refresh: () => void;
   directoryTab: () => void; success: (message: string) => void;
+  jumpRequest?: JumpRequest; clearJump: () => void;
   reportTarget: HTMLElement | null; restorePanelFocus: () => void;
-  trackJob: (jobId: number) => void; maintain: (item: GridItem, fromUnexplained?: boolean) => void;
+  maintain: (item: GridItem, fromUnexplained?: boolean) => void;
 };
 function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, active, settings, settingsLoaded,
-  changeSettings, volumeUsed, run, refresh, directoryTab, reportTarget, restorePanelFocus,
-  success, trackJob, maintain}: WorkspaceProps) {
+  changeSettings, volumeUsed, run, refresh, directoryTab, jumpRequest, clearJump, reportTarget, restorePanelFocus,
+  success, maintain}: WorkspaceProps) {
   const client = useQueryClient();
   const {unit, percentBasis: basis} = settings;
   const showFiles = settings.showFiles && isCurrent(snapshot);
   const [selected, setSelected] = useState<GridItem>();
   const [sortChoice, setSortChoice] = useState<Partial<Record<BrowseTab, Sort>>>({});
-  const sort = sortChoice[tab] ?? (tab === 'unknown' ? 'largest' : settings.defaultSort);
+  const sort = sortChoice[tab] ?? ((tab === 'unknown' || tab === 'development') ? 'largest' : settings.defaultSort);
   const [selectionTab, setSelectionTab] = useState(tab);
   const [selectionSort, setSelectionSort] = useState(sort);
-  // 导出和清理都依赖当前选中项，切换结果集时不能沿用上一页的目录。
+  // 导出和打开目录都依赖当前选中项，切换结果集时不能沿用上一页的目录。
   if (selectionTab !== tab || selectionSort !== sort) {
     setSelectionTab(tab);
     setSelectionSort(sort);
@@ -515,14 +619,16 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const currentProduct = products.find(([id]) => id === softwareId) ?? products[0];
   const software = currentProduct?.[0] ?? null;
   const registration = bySoftware.data?.registered;
-  const reviewIds = new Set(!registration || bySoftware.data?.catalogIncomplete ? [] :
-    bySoftware.data?.snapshotRegistered?.filter((id) => !Object.hasOwn(registration, id)));
+  const catalogIncomplete = bySoftware.data?.catalogIncomplete;
+  const snapshotRegistered = bySoftware.data?.snapshotRegistered;
+  const reviewIds = useMemo(() => new Set(!registration || catalogIncomplete ? [] :
+    snapshotRegistered?.filter((id) => !Object.hasOwn(registration, id))), [registration, catalogIncomplete, snapshotRegistered]);
   const selectedPurpose = softwareId === software ? purpose : null;
-  const chooseProduct = (id: string) => {
+  const chooseProduct = useCallback((id: string) => {
     setSoftware(id);
     setPurpose(null);
     setSelected(undefined);
-  };
+  }, []);
   const [groupUnexplained, setGroupUnexplained] = useState(true);
   const [unexplainedSoftware, setUnexplainedSoftware] = useState<{value: string; label: string}>();
   const [report, setReport] = useState<{item?: GridItem; all: boolean}>();
@@ -546,10 +652,19 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     setQuick(filter === value ? undefined : {tab, value});
   };
   const hierarchical = tab === 'directory' && !term && !filter;
-  const mode = tab === 'junk' ? 'junk' : tab === 'unknown' ? 'unexplained' : 'all';
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [projectsOpen, showProjects] = useState(false);
+  const [devPurpose, setDevPurpose] = useState<Purpose | null>(null);
+  const projects = useQuery({
+    queryKey: ['project-usage', snapshot.id, snapshot.revision],
+    queryFn: () => api.projects(snapshot),
+    enabled: visible && tab === 'development' && projectsOpen && snapshot.state === 'complete',
+  });
+  const mode = tab === 'development' ? 'development' : tab === 'junk' ? 'junk' : tab === 'unknown' ? 'unexplained' : 'all';
   const view: View = {
     ...branchView(hierarchical ? focus?.id ?? null : null), search: term, sort,
     mode: hierarchical ? 'branch' : mode, software: tab === 'software' ? software : null,
+    ...(tab === 'development' ? {purpose: devPurpose} : {}),
     ...(tab === 'software' ? {purpose: selectedPurpose} : {}),
     ...(tab === 'unknown' && groupUnexplained ? {groupUnexplained: true} : {}),
     ...(tab === 'unknown' && unexplainedSoftware ? {unexplainedSoftware: unexplainedSoftware.value} : {}),
@@ -576,6 +691,15 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   });
   const inspected = selected?.kind === 'file' && fileParent.data ?
     {...selected, parentBytes: fileParent.data.directory.sizeState === 'partial' ? null : fileParent.data.directory.bytes} : selected;
+  const lastInspected = useRef<GridItem | undefined>(undefined);
+  const lastDetail = useRef<typeof detail.data>(undefined);
+  if (showInspector && inspected) {
+    lastInspected.current = inspected;
+    lastDetail.current = detail.data;
+  } else if (!retainInspector) {
+    lastInspected.current = undefined;
+    lastDetail.current = undefined;
+  }
   const focused = useQuery({
     queryKey: ['detail', snapshot?.id, focus?.id, snapshot?.revision],
     queryFn: () => api.detail(snapshot!.id, focus!.id),
@@ -634,7 +758,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const reportingFile = !wholeReport && reportItem?.kind === 'file';
   const clearFilter = () => {
     setSelected(undefined);
-    setPurpose(null); setQuick(undefined); setSearch(''); setTerm(''); setUnexplainedSoftware(undefined);
+    setPurpose(null); setDevPurpose(null); setQuick(undefined); setSearch(''); setTerm(''); setUnexplainedSoftware(undefined);
   };
   type Place = {
     directory?: Directory; target?: Directory; search?: string; filter?: Filter;
@@ -643,6 +767,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const [past, setPast] = useState<Place[]>([]);
   const [future, setFuture] = useState<Place[]>([]);
   const [reveal, setReveal] = useState<Directory>();
+  const finishReveal = useCallback(() => setReveal(undefined), []);
   const currentPlace = (): Place => ({
     directory: focus, expanded, folded: new Map(folded.current),
     search: tab === 'directory' ? term : '', filter: tab === 'directory' ? filter : undefined,
@@ -692,11 +817,31 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
       if (request === locationRequest.current) jump(parent, entry);
     });
   }
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.snapshotId !== snapshot.id) return;
+    clearJump();
+    if (jumpRequest.kind === 'software') {
+      chooseProduct(jumpRequest.softwareId);
+      return;
+    }
+    const request = ++locationRequest.current;
+    void run(async () => {
+      const target = (await api.detail(snapshot.id, jumpRequest.nodeId)).directory;
+      if (request !== locationRequest.current) return;
+      const parent = target.parentId === null ? undefined : (await api.detail(snapshot.id, target.parentId)).directory;
+      if (request === locationRequest.current) jump(parent, target);
+    });
+  }, [jumpRequest, snapshot.id, clearJump, chooseProduct, run]);
   const copyText = (text: string | Promise<string>) => void run(async () => {
     await navigator.clipboard.writeText(await text);
     success('已复制到剪贴板');
   });
+  const openDirectory = isCurrent(snapshot) && !snapshot.source.includes('合成') ?
+    (item: GridItem) => void run(() => api.openDirectory(snapshot.id,
+      item.kind === 'directory' ? item.entry.id : item.parentId)) : undefined;
   const menuFor = (item: GridItem) => [
+    ...(openDirectory ? [{key: 'explorer', label: item.kind === 'directory' ? '打开目录' : '打开所在目录',
+      onClick: () => openDirectory(item)}] : []),
     ...(item.kind === 'directory' ? [
       {key: 'enter', label: '进入目录', onClick: () => jump(item.entry)},
       {key: 'locate', label: '在目录树中定位', onClick: () => locateDirectory(item.entry)},
@@ -745,16 +890,20 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   return <div className="workspace" data-software={tab === 'software'} hidden={!visible} data-inspector={showInspector}
     style={{'--panel-duration': `${panelDuration}ms`} as CSSProperties}>
     {visible && reportTarget && createPortal(
-      <Button className="report-button" icon={<Icon name="export" />} disabled={!canExport}
+      <Button className="report-button" aria-label="导出报告" title="导出报告" icon={<Icon name="export" />} disabled={!canExport}
         onClick={() => setReport({item: selected, all: !selected})}>导出报告</Button>, reportTarget,
     )}
-    <div className="control-deck">
+    <div className="control-deck" data-tools={toolsOpen}>
       <div className="view-tools">
         <div className="view-tools-primary">
           <Input className="search" aria-label="搜索目录" prefix={<Icon name="search" />} allowClear
             placeholder="搜索目录名或路径" value={search} maxLength={256}
             onChange={(event) => setSearch(event.target.value)} />
           <Select<Sort> aria-label="排序" value={sort} onChange={sortBy} options={options(zh.sort)} />
+          {tab === 'development' && <Select<Purpose | 'all'> aria-label="开发目录用途" value={devPurpose ?? 'all'}
+            options={[{value: 'all', label: '全部开发用途'}, ...options(zh.purpose)]}
+            onChange={value => {setSelected(undefined); setDevPurpose(value === 'all' ? null : value);}} />}
+          <Button className="display-options" aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>显示选项</Button>
           {tab === 'directory' && <div className="tree-actions">
             <Select<number> aria-label="目录行高" className="row-density" value={rowHeight} disabled={!hierarchical}
               options={[{value: 28, label: '紧凑'}, {value: 36, label: '标准'}, {value: 48, label: '舒适'}]}
@@ -777,17 +926,37 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
             options={[{label: '占父目录 %', value: 'parent'}, {label: '占磁盘已用 %', value: 'volume'}]} />
         </div>
       </div>
+      {tab === 'development' && <div className="classification-status analysis-line">
+        <Button size="small" disabled={snapshot.state !== 'complete'} onClick={() => showProjects(true)}>项目占用排行</Button>
+        开发工具、依赖仓库与构建产物可能包含共享数据。
+      </div>}
+      <Modal title="项目占用排行" open={visible && tab === 'development' && projectsOpen}
+        onCancel={() => showProjects(false)} footer={null} width={680}>
+        <p>按依赖和构建目录的直接父路径分组，展示整个快照前 100 项。已排除嵌套子目录，未排除硬链接。≥ 表示大小不完整。点击定位首个关联目录。</p>
+        {projects.error ? <p role="alert">{errorText(projects.error)} <Button onClick={() => void projects.refetch()}>重试</Button></p> :
+          projects.isPending ? '正在汇总…' : !projects.data.length ? '快照中没有识别到依赖或构建目录。' :
+          <div className="project-ranking">{projects.data.map(project =>
+            <button key={project.node} className="draft-path" onClick={() => void run(async () => {
+              const target = (await api.detail(snapshot.id, project.node)).directory;
+              const parent = target.parentId === null ? undefined : (await api.detail(snapshot.id, target.parentId)).directory;
+              showProjects(false);
+              jump(parent, target);
+            })}>
+              <span>{project.path}</span><span>{project.count} 项</span>
+              <strong>{project.incomplete && project.bytes !== null && '≥ '}{formatBytes(project.bytes, unit)}</strong>
+            </button>)}</div>}
+      </Modal>
       {classifications ? <Classifications info={classifications} unit={unit} filter={filter} choose={chooseFilter} /> :
         tab === 'junk' && <div className="classification-status" role="status">{
           summary.error ? errorText(summary.error) : snapshot.state === 'complete' ? '正在汇总分类…' :
-            '采集完成后显示清理候选估算'}</div>}
+            '采集完成后显示待核对目录占用'}</div>}
       <div className="context-strip">
         <Breadcrumb previous={previous} next={next} active={visible} scope={scope} path={location} go={goToPath} back={goBack} />
         <div className="quick-filters" role="group" aria-label="快捷筛选">
           {visibleFilters.map((item) => <button key={item.id} data-filter={item.id}
             className="filter-chip" aria-pressed={filter === item.id}
             onClick={() => chooseFilter(item.id)}>{item.text}</button>)}
-          {(filter || search || (tab === 'software' && selectedPurpose) || (tab === 'unknown' && unexplainedSoftware)) && <button className="clear-filter" onClick={clearFilter}>
+          {(filter || search || (tab === 'development' && devPurpose) || (tab === 'software' && selectedPurpose) || (tab === 'unknown' && unexplainedSoftware)) && <button className="clear-filter" onClick={clearFilter}>
             清除筛选
           </button>}
         </div>
@@ -806,7 +975,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
         items={bySoftware.data?.softwarePurposes?.[currentProduct[0]] ?? []} selected={selectedPurpose}
         unit={unit} inferred={bySoftware.data?.pathOnly?.includes(currentProduct[0]) ?? false}
         choose={(value) => {setSoftware(currentProduct[0]); setPurpose(value); setSelected(undefined);}} />}
-      <TreeGrid menuFor={menuFor} reveal={reveal} finishReveal={() => setReveal(undefined)} rowHeight={rowHeight} snapshot={scopeSnapshot} scope={scope} view={view} hierarchical={hierarchical}
+      <TreeGrid menuFor={menuFor} reveal={reveal} finishReveal={finishReveal} rowHeight={rowHeight} snapshot={scopeSnapshot} scope={scope} view={view} hierarchical={hierarchical}
         showFiles={showFiles} canFetchFiles={visible && ready && !active} expanded={expanded} toggle={toggle}
         selected={selected} select={setSelected} clearSelection={clearSelection} unit={unit} basis={basis} used={volumeUsed}
         focus={focusedDirectory} sortBy={sortBy} enter={jump} back={goBack}
@@ -825,17 +994,25 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
         } : undefined}
         empty={tab === 'software' && software === null ?
           '选择一项软件查看关联目录' : hierarchical ? '当前范围没有可显示的目录或文件' :
+            tab === 'development' ? '没有匹配的开发工具、依赖仓库或构建产物' :
             tab === 'unknown' ? (term || filter || unexplainedSoftware ? '没有符合筛选条件的待解释目录' : '当前快照没有待解释目录') :
               '没有符合条件的目录'} />
     </main>
     <div className="inspector-shell" inert={!showInspector}>
       <WidthHandle panel />
-      {visible && (showInspector || retainInspector) ? <Inspector item={inspected} detail={detail.data} snapshot={snapshot}
+      {visible && (showInspector || retainInspector) ? <Inspector locked={active} item={showInspector ? inspected : lastInspected.current}
+        detail={showInspector ? detail.data : lastDetail.current} snapshot={snapshot}
         pending={detail.isFetching} issue={detail.error ? errorText(detail.error) : undefined}
         unit={unit} basis={basis} used={volumeUsed} scope={scope} close={() => {
-          restorePanelFocus(); changeSettings({inspectorOpen: false});
+          if (window.matchMedia('(max-width: 960px)').matches) {
+            setSelected(undefined);
+            mainPane.current?.querySelector<HTMLElement>('.treegrid')?.focus({preventScroll: true});
+          } else {
+            restorePanelFocus();
+            changeSettings({inspectorOpen: false});
+          }
         }}
-        active={active} drafts={annotationDrafts} save={save} trackJob={trackJob} maintain={tab === 'unknown' ? draftUnexplained : maintain}
+        drafts={annotationDrafts} save={save} openDirectory={openDirectory} maintain={tab === 'unknown' ? draftUnexplained : maintain}
         focus={() => {
           if (selected?.kind === 'directory') jump(detail.data?.directory ?? selected.entry);
         }} /> : <div id="details" hidden />}
@@ -953,8 +1130,8 @@ function Classifications({info, unit, filter, choose}: {
           style={{flexGrow: groups.get(name) ?? 0}} />)}
       </div>
     </div>
-    <div className="classification-size" title={`整个快照中不重复的顶层候选目录合计 · ${formatBytes(info.topCandidateBytes, 'B')}，实际可清理文件以预览为准`}>
-      <span>顶层候选估算</span>
+    <div className="classification-size" title={`整个快照中不重复的顶层候选目录合计 · ${formatBytes(info.topCandidateBytes, 'B')}，仅供核对，不代表可释放空间`}>
+      <span>待核对目录占用</span>
       <strong className="numbers">{formatBytes(info.topCandidateBytes, unit)}</strong>
       {info.topCandidatesMissingSize > 0 && <small>
         {count(info.topCandidatesMissingSize)} 项大小未知
@@ -1010,9 +1187,10 @@ function SoftwareCatalog({active, refresh, chosen, choose, groups, pathOnly, sta
   groups: GroupBytes[]; pathOnly: string[]; status: string; unit: Unit; basis: PercentBasis; used: string | null;
 }) {
   const [order, setOrder] = useState<'bytes' | 'count' | 'review'>('bytes');
-  const sorted = order === 'review' ? [...groups].sort((a, b) => Number(reviewIds.has(b[0])) - Number(reviewIds.has(a[0]))) :
-    order === 'bytes' ? groups : [...groups].sort((a, b) => b[2] - a[2]);
-  const inferred = new Set(pathOnly);
+  const sorted = useMemo(() => order === 'review' ?
+    [...groups].sort((a, b) => Number(reviewIds.has(b[0])) - Number(reviewIds.has(a[0]))) :
+    order === 'bytes' ? groups : [...groups].sort((a, b) => b[2] - a[2]), [groups, order, reviewIds]);
+  const inferred = useMemo(() => new Set(pathOnly), [pathOnly]);
   const list = useRef<HTMLDivElement>(null);
   const [start, setStart] = useState(0);
   const pageSize = 40;
@@ -1021,13 +1199,13 @@ function SoftwareCatalog({active, refresh, chosen, choose, groups, pathOnly, sta
   useEffect(() => {
     const index = sorted.findIndex(([id]) => id === chosen);
     setStart(index < 0 ? 0 : Math.floor(index / pageSize) * pageSize);
-  }, [chosen, order, groups]);
+  }, [chosen, sorted]);
   useEffect(() => {
     list.current?.querySelector('[data-selected="true"]')?.scrollIntoView({block: 'nearest'});
   }, [chosen, offset, order]);
   const basisLabel = basis === 'volume' ? '磁盘已用' : '已统计软件合计';
-  const total = basis === 'volume' ? used : groups.some((group) => group[3] !== null) ?
-    String(groups.reduce((sum, group) => sum + BigInt(group[3] ?? 0), 0n)) : null;
+  const total = useMemo(() => basis === 'volume' ? used : groups.some((group) => group[3] !== null) ?
+    String(groups.reduce((sum, group) => sum + BigInt(group[3] ?? 0), 0n)) : null, [basis, used, groups]);
   return <section className="catalog" aria-label="软件占用">
     <div className="catalog-tools">
       <Select aria-label="选择关联软件" placeholder="搜索软件" value={chosen ?? undefined}

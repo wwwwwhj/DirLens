@@ -2,7 +2,6 @@ use crate::{
     db::{self, Db},
     model::*,
 };
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -41,7 +40,7 @@ pub struct FileSelection {
     pub offset: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Export {
     pub path: String,
@@ -61,6 +60,9 @@ pub fn export(
             "limits",
             "一次最多指定 200 个目录，也可导出整个完整快照",
         ));
+    }
+    if selected.iter().any(|&node| node <= 0) {
+        return Err(Error::new("node_missing", "无效的目录编号"));
     }
     let mut selected = selected;
     selected.sort_unstable();
@@ -115,42 +117,29 @@ pub fn export(
             csv.write_record(metadata)?;
         }
         loop {
-            let ids = if all {
-                db.call(move |conn| {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM directory WHERE snapshot=?1 AND id>?2 ORDER BY id LIMIT 64",
-                    )?;
-                    Ok(stmt
-                        .query_map(params![id, last], |row| row.get::<_, i64>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?)
-                })?
+            let requested = if all {
+                None
             } else {
-                selected
-                    .iter()
-                    .copied()
-                    .filter(|&node| node > last)
-                    .take(64)
-                    .collect()
+                Some(
+                    selected
+                        .iter()
+                        .copied()
+                        .filter(|&node| node > last)
+                        .take(64)
+                        .collect::<Vec<_>>(),
+                )
             };
-            if ids.is_empty() {
+            if requested.as_ref().is_some_and(Vec::is_empty) {
                 break;
             }
-            last = *ids.last().expect("non-empty batch");
-            let nodes = db.read(move |conn| {
-                if db::snapshot(conn, id)?.revision != revision {
-                    return Err(Error::new("snapshot_stale", "导出时快照或标注发生变化"));
-                }
-                ids.into_iter()
-                    .map(|node| db::node(conn, id, node))
-                    .collect::<Result<Vec<_>>>()
+            let rows = db.read(move |conn| {
+                db::report_batch(conn, id, revision, last, requested.as_deref())
             })?;
-            for node in nodes {
-                // Report the saved observation without opening every indexed directory during a bulk export.
-                let annotation = node.saved.map(|(mut entry, _)| {
-                    entry.needs_confirmation = true;
-                    entry
-                });
-                let d = node.directory;
+            if rows.is_empty() {
+                break;
+            }
+            for (d, annotation) in rows {
+                last = d.id;
                 if let Writer::Csv(csv) = &mut output {
                     let class = &d.attribution.classification;
                     csv.write_record([
@@ -259,10 +248,34 @@ pub fn export_file(
     })
 }
 
+fn local_folder(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // 映射网络盘也有盘符。仅接受可移动、本机固定卷和 RAM 盘。
+    matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 2 | 3 | 6)
+}
+
 fn write_report(
     target: &Path,
     write: impl FnOnce(BufWriter<fs::File>) -> Result<(BufWriter<fs::File>, u32)>,
 ) -> Result<Export> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| Error::new("export_target", "请选择本机报告目录"))?;
+    // 同时核对实际解析后的目录，避免通过联接点写入网络路径。
+    if !local_folder(parent) || !local_folder(&fs::canonicalize(parent)?) {
+        return Err(Error::new(
+            "export_target",
+            "报告包含本机路径和标注，请选择本地驱动器，不能保存到网络位置",
+        ));
+    }
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -383,6 +396,41 @@ mod tests {
             .unwrap();
         let json_path = temp.0.join("report.json");
         let csv_path = temp.0.join("report.csv");
+        let id = info.id;
+        let node = db
+            .call(move |conn| {
+                let entry = db::find_directory(conn, id, r"C:\Windows\System32")?;
+                db::save_annotation(
+                    conn,
+                    id,
+                    entry.id,
+                    0,
+                    Annotation {
+                        owner: String::new(),
+                        purpose: None,
+                        ignored: false,
+                        note: "已核对".into(),
+                    },
+                    None,
+                )?;
+                Ok(entry.id)
+            })
+            .unwrap();
+        let info = db.call(move |conn| db::snapshot(conn, id)).unwrap();
+        assert_eq!(
+            export(
+                &db,
+                id,
+                info.revision,
+                vec![node + 1],
+                Format::Json,
+                &json_path
+            )
+            .unwrap_err()
+            .code,
+            "node_missing"
+        );
+        assert!(!json_path.exists());
         assert_eq!(
             export(
                 &db,
@@ -399,6 +447,10 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
         assert_eq!(
+            json["directories"][0]["annotation"]["annotation"]["note"],
+            "已核对"
+        );
+        assert_eq!(
             json["directories"][0]["directory"]["attribution"]["systemScope"],
             "system_core"
         );
@@ -407,9 +459,16 @@ mod tests {
             "critical"
         );
         assert_eq!(
-            export(&db, info.id, info.revision, vec![], Format::Csv, &csv_path)
-                .unwrap()
-                .count,
+            export(
+                &db,
+                info.id,
+                info.revision,
+                vec![node],
+                Format::Csv,
+                &csv_path
+            )
+            .unwrap()
+            .count,
             1
         );
         let mut csv = csv::Reader::from_path(csv_path).unwrap();

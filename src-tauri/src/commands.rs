@@ -1,6 +1,4 @@
 use crate::{
-    cleanup_exec::CleanupResult,
-    cleanup_plan::{self, CleanupPlan, ConfirmationReceipt, Planner},
     db::{self, ClassificationSummary, Cursor, Page, Summary, View},
     growth::{self, Comparison, SnapshotRef},
     model::*,
@@ -11,7 +9,6 @@ use crate::{
     software::{SoftwareRecord, decode},
 };
 use serde::Serialize;
-use std::sync::Arc;
 use tauri::{AppHandle, State, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
@@ -31,6 +28,66 @@ pub async fn get_provider_status(service: State<'_, Service>) -> Result<Provider
 pub async fn list_drives(service: State<'_, Service>) -> Result<Vec<DriveInfo>> {
     let service = service.inner().clone();
     background(move || Ok(service.drives())).await
+}
+#[tauri::command]
+pub async fn compare_files(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+    paths: [String; 2],
+    bytes: String,
+    progress: tauri::ipc::Channel<u32>,
+) -> Result<crate::duplicates::Verdict> {
+    let service = service.inner().clone();
+    background(move || {
+        service.compare_files(snapshot_id, paths, bytes, |percent| {
+            let _ = progress.send(percent);
+        })
+    })
+    .await
+}
+#[tauri::command]
+pub fn cancel_compare_files(service: State<'_, Service>) {
+    service
+        .check
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+#[tauri::command]
+pub async fn check_residue(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+) -> Result<crate::software::ResidueHints> {
+    let service = service.inner().clone();
+    background(move || {
+        let summary = service
+            .db
+            .read(move |conn| db::summary(conn, snapshot_id, true))?;
+        summary.snapshot.require_current()?;
+        if summary.snapshot.volume_id == "fixture" {
+            return Ok(Default::default());
+        }
+        crate::service::verify_volume(&summary.snapshot)?;
+        let ids = summary.group_bytes.into_iter().map(|row| row.0).collect();
+        Ok(crate::software::residue_hints(&ids))
+    })
+    .await
+}
+#[tauri::command]
+pub async fn project_usage(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+    revision: u32,
+) -> Result<Vec<db::ProjectUsage>> {
+    let db = service.db.clone();
+    background(move || db.read(move |conn| db::project_usage(conn, snapshot_id, revision))).await
+}
+#[tauri::command]
+pub async fn query_large_files(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+) -> Result<Vec<(String, String)>> {
+    let service = service.inner().clone();
+    background(move || service.large_files(snapshot_id)).await
 }
 #[tauri::command]
 pub async fn query_directory_files(
@@ -53,8 +110,15 @@ pub async fn rollup_sizes_from_everything(
     background(move || service.start_rollup(snapshot_id)).await
 }
 #[tauri::command]
-pub fn start_inventory(service: State<'_, Service>, scope: String) -> Result<u32> {
-    service.start(&scope)
+pub fn start_inventory(
+    service: State<'_, Service>,
+    scope: String,
+    expected_volume: Option<String>,
+) -> Result<u32> {
+    match expected_volume {
+        Some(id) => service.start_on_volume(&scope, Some(id)),
+        None => service.start(&scope),
+    }
 }
 #[tauri::command]
 pub fn get_job_status(service: State<'_, Service>, job_id: u32) -> Result<Job> {
@@ -75,9 +139,16 @@ pub async fn compare_snapshots(
     service: State<'_, Service>,
     before: SnapshotRef,
     after: SnapshotRef,
+    search: Option<String>,
 ) -> Result<Comparison> {
     let db = service.db.clone();
-    background(move || db.read(move |conn| growth::compare(conn, before, after))).await
+    background(move || {
+        db.read(move |conn| match search {
+            Some(term) if !term.is_empty() => growth::search_changes(conn, before, after, &term),
+            _ => growth::compare(conn, before, after),
+        })
+    })
+    .await
 }
 #[tauri::command]
 pub async fn find_directory_by_path(
@@ -127,10 +198,7 @@ pub async fn get_directory_detail(
         let node = service
             .db
             .read(move |conn| db::node(conn, snapshot_id, node_id))?;
-        let policy = cleanup_plan::policy_version(&node, &service.catalog());
-        let mut detail = db::detail(node);
-        detail.cleanup_policy = policy;
-        Ok(detail)
+        Ok(db::detail(node))
     })
     .await
 }
@@ -260,8 +328,13 @@ pub async fn set_user_annotation(
         let entry = service
             .db
             .read(move |conn| db::node(conn, snapshot_id, node_id))?;
+        entry.info.require_current()?;
         crate::service::verify_volume(&entry.info)?;
-        let (_, identity) = db::file_identity(&decode(&entry.native));
+        let identity = if entry.info.volume_id == "fixture" {
+            None
+        } else {
+            db::file_identity(&decode(&entry.native)).1
+        };
         service.during_annotation(|| {
             service.db.call(move |conn| {
                 db::save_annotation(
@@ -292,20 +365,34 @@ pub async fn export_report(
     let service = service.inner().clone();
     background(move || {
         let extension = format.extension();
-        let title = if matches!(&selection, report::Selection::File(_)) { "文件说明" } else { "目录说明" };
-        let Some(target) = app.dialog().file().add_filter(extension.to_ascii_uppercase(), &[extension])
-            .set_file_name(format!("{title}-{}-{snapshot_id}.{extension}", now())).blocking_save_file()
-            else { return Ok(None); };
-        let target = target.into_path().map_err(|e| Error::new("export_target", e.to_string()))?;
-        use std::path::{Component, Prefix};
-        if !matches!(target.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
-            return Err(Error::new("export_target", "请选择本机驱动器的报告文件"));
-        }
+        let title = if matches!(&selection, report::Selection::File(_)) {
+            "文件说明"
+        } else {
+            "目录说明"
+        };
+        let Some(target) = app
+            .dialog()
+            .file()
+            .add_filter(extension.to_ascii_uppercase(), &[extension])
+            .set_file_name(format!("{title}-{}-{snapshot_id}.{extension}", now()))
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let target = target
+            .into_path()
+            .map_err(|e| Error::new("export_target", e.to_string()))?;
         match selection {
-            report::Selection::Directories(ids) => report::export(&service.db, snapshot_id, revision, ids, format, &target),
-            report::Selection::File(file) => report::export_file(&service, snapshot_id, revision, file, format, &target),
-        }.map(Some)
-    }).await
+            report::Selection::Directories(ids) => {
+                report::export(&service.db, snapshot_id, revision, ids, format, &target)
+            }
+            report::Selection::File(file) => {
+                report::export_file(&service, snapshot_id, revision, file, format, &target)
+            }
+        }
+        .map(Some)
+    })
+    .await
 }
 #[tauri::command]
 pub async fn get_app_data_status(service: State<'_, Service>) -> Result<AppData> {
@@ -389,57 +476,21 @@ pub async fn reclassify_snapshot(service: State<'_, Service>, snapshot_id: i64) 
 }
 
 #[tauri::command]
-pub async fn build_cleanup_plan(
+pub async fn open_directory(
     service: State<'_, Service>,
-    planner: State<'_, Arc<Planner>>,
     snapshot_id: i64,
-    node_ids: Vec<i64>,
-    policy_version: String,
-) -> Result<Arc<CleanupPlan>> {
+    node_id: Option<i64>,
+) -> Result<()> {
     let service = service.inner().clone();
-    let planner = planner.inner().clone();
-    background(move || {
-        planner.build(
-            &service.db,
-            &service.catalog(),
-            snapshot_id,
-            node_ids,
-            &policy_version,
-        )
-    })
-    .await
+    background(move || service.open_directory(snapshot_id, node_id)).await
 }
 
 #[tauri::command]
-pub async fn confirm_cleanup_plan(
+pub async fn remove_snapshot(
     service: State<'_, Service>,
-    planner: State<'_, Arc<Planner>>,
-    plan_id: u32,
-    expected_revision: u32,
-) -> Result<ConfirmationReceipt> {
-    let db = service.db.clone();
-    let planner = planner.inner().clone();
-    background(move || planner.confirm(&db, plan_id, expected_revision)).await
-}
-
-#[tauri::command]
-pub async fn execute_cleanup_plan(
-    service: State<'_, Service>,
-    planner: State<'_, Arc<Planner>>,
-    plan_id: u32,
-    receipt_id: String,
-) -> Result<u32> {
+    snapshot_id: i64,
+    revision: u32,
+) -> Result<()> {
     let service = service.inner().clone();
-    let planner = planner.inner().clone();
-    background(move || {
-        planner.execute(&service.db, plan_id, &receipt_id, |plan| {
-            service.start_cleanup(plan)
-        })
-    })
-    .await
-}
-
-#[tauri::command]
-pub fn get_cleanup_result(service: State<'_, Service>, job_id: u32) -> Result<CleanupResult> {
-    service.cleanup_result(job_id)
+    background(move || service.remove_snapshot(snapshot_id, revision)).await
 }

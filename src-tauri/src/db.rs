@@ -386,7 +386,7 @@ pub struct Prepared {
 pub fn prepare(
     scope: &str,
     rows: Vec<NativeRow>,
-    rules: &Rules<'_>,
+    rules: &Rules,
     own_folder: &Path,
 ) -> Result<Vec<Prepared>> {
     rows.into_iter()
@@ -695,7 +695,7 @@ pub fn publish_rollup(
 pub fn reclassify(
     conn: &mut Connection,
     id: i64,
-    rules: &Rules<'_>,
+    rules: &Rules,
     mut progress: impl FnMut(u32) -> Result<()>,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -739,7 +739,9 @@ pub fn reclassify(
             if rows.is_empty() {
                 break;
             }
-            evidence_ids.clear();
+            if evidence_ids.len() >= 16_384 {
+                evidence_ids.clear();
+            }
             for (node, native, attrs) in rows {
                 let out = rules.explain(&decode(&native), attrs);
                 let value = wire(&out)?;
@@ -820,6 +822,7 @@ pub enum Mode {
     Branch,
     All,
     Unexplained,
+    Development,
     Junk,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -847,12 +850,14 @@ fn native(conn: &Connection, id: i64, node: i64) -> Result<Vec<u8>> {
     .optional()?
     .ok_or_else(|| Error::new("node_missing", "目录不属于这个快照"))
 }
-pub fn directory_path(conn: &Connection, id: i64, node: Option<i64>) -> Result<PathBuf> {
+pub fn directory_path(
+    conn: &Connection,
+    id: i64,
+    node: Option<i64>,
+) -> Result<(Snapshot, PathBuf)> {
     let info = snapshot(conn, id)?;
     // 文件来自实时索引，历史快照没有保存当时的文件列表。
-    if !info.current {
-        return Err(Error::new("snapshot_stale", "仅当前完整快照可读取实时文件"));
-    }
+    info.require_current()?;
     let scope = checked_scope(&info.scope)?;
     crate::service::verify_volume(&info)?;
     let path = match node {
@@ -862,7 +867,7 @@ pub fn directory_path(conn: &Connection, id: i64, node: Option<i64>) -> Result<P
     if !in_scope(&scope, &path) {
         return Err(Error::new("scope", "目录路径超出快照范围"));
     }
-    Ok(path)
+    Ok((info, path))
 }
 pub(crate) fn display_limit(text: String) -> String {
     let mut chars = text.chars();
@@ -965,7 +970,8 @@ fn directory_filter(
         sql.push_str(" AND d.parent_id=:parent");
         args.push((":parent", (*parent).into()));
     } else if view.mode == Mode::Branch {
-        sql.push_str(" AND d.parent_id IS NULL AND d.parent=X''");
+        // 索引可能没有收录父路径。未能挂接的目录也需要从树根进入。
+        sql.push_str(" AND d.parent_id IS NULL");
     }
     if !search.is_empty() {
         sql.push_str(" AND instr(d.search,:search)>0");
@@ -1016,6 +1022,13 @@ fn directory_filter(
             args.push((":unexplained_software", group.clone().into()));
         }
     }
+    if view.mode == Mode::Development {
+        // 先筛选快照内去重的解释，避免逐目录解析 JSON。
+        sql.push_str(
+            " AND (d.purpose IN ('build_output','dependency_store') OR d.attribution IN
+             (SELECT e.id FROM explanation e WHERE e.snapshot=:id AND e.value->>'softwareCategory'='development'))",
+        );
+    }
     if view.mode == Mode::Junk {
         sql.push_str(
             " AND d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')",
@@ -1028,6 +1041,66 @@ fn directory_filter(
         sql.push_str(" AND (d.bytes IS NULL OR d.size_state='partial')");
     }
     Ok((sql, args))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUsage {
+    path: String,
+    node: i64,
+    count: usize,
+    incomplete: bool,
+    bytes: Option<String>,
+}
+
+pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<ProjectUsage>> {
+    let info = snapshot(conn, id)?;
+    if info.revision != revision || info.state != "complete" {
+        return Err(Error::new("snapshot_stale", "请重新选择完整快照"));
+    }
+    // 只使用快照中的原始路径，不探测项目文件。按前缀排序后跳过已覆盖的子树。
+    let mut stmt = conn.prepare(
+        "SELECT id,native,bytes,size_state FROM directory
+         WHERE snapshot=?1 AND purpose IN ('dependency_store','build_output')
+         ORDER BY CAST(native||X'5C00' AS BLOB),id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut projects = HashMap::<PathBuf, (i64, usize, bool, Option<u128>)>::new();
+    let mut covered = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut native: Vec<u8> = row.get(1)?;
+        if !covered.is_empty() && native.starts_with(&covered) {
+            continue;
+        }
+        let path = decode(&native);
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let entry = projects
+            .entry(parent.to_owned())
+            .or_insert((row.get(0)?, 0, false, None));
+        entry.1 += 1;
+        let bytes = row.get::<_, Option<u64>>(2)?;
+        entry.2 |= bytes.is_none() || row.get::<_, String>(3)? == "partial";
+        if let Some(bytes) = bytes {
+            *entry.3.get_or_insert(0) += u128::from(bytes);
+        }
+        native.extend_from_slice(&[92, 0]);
+        covered = native;
+    }
+    let mut projects = projects.into_iter().collect::<Vec<_>>();
+    projects.sort_unstable_by(|(a, left), (b, right)| right.3.cmp(&left.3).then_with(|| a.cmp(b)));
+    Ok(projects
+        .into_iter()
+        .take(100)
+        .map(|(path, (node, count, incomplete, bytes))| ProjectUsage {
+            path: display_limit(path.to_string_lossy().into_owned()),
+            node,
+            count,
+            incomplete,
+            bytes: bytes.map(|value| value.to_string()),
+        })
+        .collect())
 }
 
 pub fn unexplained_software_groups(
@@ -1074,7 +1147,7 @@ pub fn page(
     let info = snapshot(conn, id)?;
     if info.revision != revision
         || cursor.as_ref().is_some_and(|c| {
-            c.snapshot_id != id || c.revision != revision || c.view != view || c.offset > MAX_ROWS
+            c.snapshot_id != id || c.revision != revision || c.view != view || c.offset > info.count
         })
     {
         return Err(Error::new(
@@ -1218,7 +1291,16 @@ pub struct Node {
     pub saved: Option<(SavedAnnotation, Option<Vec<u8>>)>,
 }
 pub fn find_directory(conn: &Connection, id: i64, path: &str) -> Result<Directory> {
-    let native = encode(Path::new(path));
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 32767 {
+        return Err(Error::new("scope", "请输入有效的目录路径。"));
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let normalized = normalized.trim_end_matches('\\');
+    if normalized.is_empty() {
+        return Err(Error::new("scope", "请输入有效的目录路径。"));
+    }
+    let native = encode(Path::new(normalized));
     let exact = conn
         .query_row(
             "SELECT id FROM directory WHERE snapshot=?1 AND native=?2",
@@ -1231,7 +1313,7 @@ pub fn find_directory(conn: &Connection, id: i64, path: &str) -> Result<Director
     } else {
         let mut stmt =
             conn.prepare("SELECT id FROM directory WHERE snapshot=?1 AND search=?2 LIMIT 2")?;
-        let mut rows = stmt.query(params![id, path.to_lowercase()])?;
+        let mut rows = stmt.query(params![id, normalized.to_lowercase()])?;
         let key = rows
             .next()?
             .ok_or_else(|| Error::new("node_missing", "当前快照中找不到该目录。"))?
@@ -1286,6 +1368,54 @@ pub fn node(conn: &Connection, id: i64, node: i64) -> Result<Node> {
         saved,
     })
 }
+// 导出按主键流式翻页。一次关联读取整批标注，避免为每个目录重复查询快照和原始路径。
+// Report the saved observation without opening every indexed directory during a bulk export.
+pub fn report_batch(
+    conn: &Connection,
+    id: i64,
+    revision: u32,
+    last: i64,
+    selected: Option<&[i64]>,
+) -> Result<Vec<(Directory, Option<SavedAnnotation>)>> {
+    let info = snapshot(conn, id)?;
+    if info.revision != revision {
+        return Err(Error::new("snapshot_stale", "导出时快照或标注发生变化"));
+    }
+    let filter = if selected.is_some() {
+        "AND d.id IN (SELECT value FROM json_each(?4))"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {FIELDS},a.value,a.revision,a.observed FROM directory d
+         LEFT JOIN annotation a ON a.scope=?3 AND a.native=d.native
+         WHERE d.snapshot=?1 AND d.id>?2 {filter} ORDER BY d.id LIMIT 64"
+    ))?;
+    let scope = annotation_scope(&info);
+    let mut rows = if let Some(ids) = selected {
+        stmt.query(params![id, last, scope, serde_json::to_string(ids)?])?
+    } else {
+        stmt.query(params![id, last, scope])?
+    };
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let annotation = match row.get::<_, Option<String>>(10)? {
+            Some(text) => Some(SavedAnnotation {
+                annotation: parse(text)?,
+                revision: row.get(11)?,
+                observed: row.get(12)?,
+                needs_confirmation: true,
+            }),
+            None => None,
+        };
+        result.push((read_dir(row, true)?, annotation));
+    }
+    if selected.is_some_and(|ids| ids.len() != result.len()) {
+        return Err(Error::new("node_missing", "目录不属于这个快照"));
+    }
+    Ok(result)
+}
+
 pub fn save_annotation(
     conn: &mut Connection,
     id: i64,
@@ -1294,7 +1424,10 @@ pub fn save_annotation(
     annotation: Annotation,
     identity: Option<Vec<u8>>,
 ) -> Result<SavedAnnotation> {
-    let node = node(conn, id, node_id)?;
+    // 在写入事务中再次确认，避免读取目录身份后恰好有新快照发布。
+    let tx = conn.transaction()?;
+    let node = node(&tx, id, node_id)?;
+    node.info.require_current()?;
     let revision = node.saved.as_ref().map_or(0, |(a, _)| a.revision);
     if revision != expected {
         return Err(Error::new(
@@ -1306,7 +1439,6 @@ pub fn save_annotation(
     let revision = revision
         .checked_add(1)
         .ok_or_else(|| Error::new("limits", "备注版本已达上限"))?;
-    let tx = conn.transaction()?;
     tx.execute("INSERT INTO annotation(scope,native,snapshot,revision,observed,value,identity) VALUES (?1,?2,?3,?4,?5,?6,?7)
         ON CONFLICT(scope,native) DO UPDATE SET snapshot=excluded.snapshot,revision=excluded.revision,observed=excluded.observed,value=excluded.value,identity=excluded.identity",
         params![annotation_scope(&node.info),node.native,id,revision,observed,wire(&annotation)?,identity])?;
@@ -1553,6 +1685,38 @@ mod size_tests {
     }
 
     #[test]
+    fn development_filters_by_saved_purpose_and_path() {
+        let (_home, mut conn, id) = populate(
+            "development",
+            &[
+                (r"C:\work\node_modules", Some(60)),
+                (r"C:\work\target", Some(40)),
+                (r"C:\work\photos", Some(90)),
+                (r"C:\other\.venv", Some(30)),
+            ],
+        );
+        let info = finish(&mut conn, id, "complete").unwrap();
+        let mut view = View {
+            mode: Mode::Development,
+            search: "work".into(),
+            sort: Sort::Largest,
+            ..Default::default()
+        };
+        let results = page(&conn, id, info.revision, view.clone(), None, 10).unwrap();
+        assert_eq!(results.rows.len(), 2);
+        assert_eq!(results.rows[0].name, "node_modules");
+        view.purpose = Some(Purpose::BuildOutput);
+        let filtered = page(&conn, id, info.revision, view, None, 10).unwrap();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0].name, "target");
+        let groups = project_usage(&conn, id, info.revision).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].bytes.as_deref(), Some("100"));
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[1].bytes.as_deref(), Some("30"));
+    }
+
+    #[test]
     fn reader_keeps_one_revision_during_wal_publish() {
         let home = TestDir::new("wal-reader");
         let db = Db::open(home.0.clone()).unwrap();
@@ -1691,7 +1855,7 @@ mod size_tests {
         save_annotation(&mut conn, a, n, 0, note.clone(), Some(identity.clone())).unwrap();
         let (b, m) = capture(&mut conn, "first");
         assert!(!visible(&conn, b));
-        save_annotation(&mut conn, b, m, 1, note, Some(identity)).unwrap();
+        save_annotation(&mut conn, b, m, 1, note.clone(), Some(identity)).unwrap();
         assert!(!visible(&conn, a));
         let (other, k) = capture(&mut conn, "second");
         assert!(visible(&conn, other) && node(&conn, other, k).unwrap().saved.is_none());
@@ -1714,6 +1878,11 @@ mod size_tests {
                 .needs_confirmation
         );
         assert!(snapshot(&conn, other).unwrap().current);
+        let replacement = file_identity(&path).1;
+        let error = save_annotation(&mut conn, b, m, 2, note, replacement).unwrap_err();
+        assert_eq!(error.code, "snapshot_stale");
+        let (next, _) = capture(&mut conn, "first");
+        assert!(visible(&conn, next));
     }
 
     #[test]
@@ -1743,6 +1912,11 @@ mod size_tests {
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0].id, newest.id);
         assert!(!saved[1].current);
+        assert!(remove_snapshot(&mut conn, newest.id, newest.revision).is_err());
+        assert!(remove_snapshot(&mut conn, saved[1].id, saved[1].revision + 1).is_err());
+        remove_snapshot(&mut conn, saved[1].id, saved[1].revision).unwrap();
+        assert!(snapshot(&conn, saved[1].id).is_err());
+        assert!(snapshot(&conn, newest.id).unwrap().current);
         for other in [d, e] {
             assert!(snapshot(&conn, other.id).unwrap().current);
         }
@@ -1843,6 +2017,21 @@ mod size_tests {
         let get_comparison =
             || compare(&conn, snapshot_ref(&before), snapshot_ref(&after)).unwrap();
         let comparison = get_comparison();
+        let searched = crate::growth::search_changes(
+            &conn,
+            snapshot_ref(&before),
+            snapshot_ref(&after),
+            "SUITE-backup",
+        )
+        .unwrap();
+        assert_eq!(searched.directory_net_bytes, comparison.directory_net_bytes);
+        assert_eq!(searched.directory_growth.len(), 1);
+        assert_eq!(
+            searched.directory_growth[0].delta_bytes.as_deref(),
+            Some("130")
+        );
+        // Suite +700、Suite-Backup +130、Detached -40、Compensated +100。
+        assert_eq!(comparison.directory_net_bytes.as_deref(), Some("890"));
         let pairs = |rows: &[crate::growth::Change]| {
             rows.iter()
                 .map(|row| (row.name.to_lowercase(), row.delta_bytes.clone()))
@@ -1917,8 +2106,58 @@ mod size_tests {
         )
         .unwrap();
         let mixed = get_comparison();
+        assert!(mixed.directory_net_bytes.is_none());
         assert!(mixed.directory_growth.is_empty() && mixed.software_growth.is_empty());
         assert!(!mixed.visible_once.is_empty());
+    }
+
+    #[test]
+    fn net_growth_counts_parent_once_and_inherits_unassigned_children() {
+        use crate::growth::{SnapshotRef, compare};
+        let (home, mut conn, first) = populate(
+            "growth-net",
+            &[
+                (r"C:\One", Some(100)),
+                (r"C:\One\Child", Some(90)),
+                (r"C:\Other", Some(100)),
+                (r"C:\Other\NoOwner", Some(20)),
+            ],
+        );
+        let before = finish(&mut conn, first, "complete").unwrap();
+        let second = begin(&mut conn, r"C:\", "test", true, false, None).unwrap();
+        let catalog = Default::default();
+        let rows = [
+            (r"C:\One", 150),
+            (r"C:\One\Child", 10),
+            (r"C:\Other", 160),
+            (r"C:\Other\NoOwner", 80),
+        ]
+        .into_iter()
+        .map(|(path, bytes)| NativeRow {
+            path: path.into(),
+            bytes: Some(bytes),
+            attributes: None,
+        })
+        .collect();
+        insert(
+            &mut conn,
+            second,
+            prepare(r"C:\", rows, &Rules::load(&catalog).unwrap(), &home.0).unwrap(),
+        )
+        .unwrap();
+        let after = finish(&mut conn, second, "complete").unwrap();
+        conn.execute("INSERT INTO candidate SELECT snapshot,id,'rule:other','Product' FROM directory WHERE name='Other'", []).unwrap();
+        let reference = |info: Snapshot| SnapshotRef {
+            id: info.id,
+            revision: info.revision,
+        };
+        let result = compare(&conn, reference(before), reference(after)).unwrap();
+        assert_eq!(result.directory_net_bytes.as_deref(), Some("110"));
+        assert_eq!(
+            result.directory_decline[0].delta_bytes.as_deref(),
+            Some("-80")
+        );
+        assert_eq!(result.software_growth[0].delta_bytes.as_deref(), Some("60"));
     }
 
     #[test]
@@ -2492,6 +2731,40 @@ mod size_tests {
             3
         );
     }
+
+    #[test]
+    fn find_directory_validates_normalizes_and_detects_case_ambiguity() {
+        let (_home, conn, id) = populate(
+            "find-directory",
+            &[
+                (r"C:\Tools", Some(10)),
+                (r"C:\App", Some(20)),
+                (r"C:\app", Some(30)),
+            ],
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\Tools").unwrap().path,
+            r"C:\Tools"
+        );
+        assert_eq!(
+            find_directory(&conn, id, " c:/tools/ ").unwrap().path,
+            r"C:\Tools"
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\app").unwrap().path,
+            r"C:\app"
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\APP").unwrap_err().code,
+            "ambiguous_path"
+        );
+        for invalid in ["", "   ", r"\\\", &"x".repeat(32768)] {
+            assert_eq!(
+                find_directory(&conn, id, invalid).unwrap_err().code,
+                "scope"
+            );
+        }
+    }
 }
 
 fn classification_counts<T: serde::de::DeserializeOwned>(
@@ -2573,6 +2846,25 @@ pub fn classification_summary(conn: &Connection, id: i64) -> Result<Classificati
         top_candidates_missing_size: missing,
     })
 }
+pub fn remove_snapshot(conn: &mut Connection, id: i64, revision: u32) -> Result<()> {
+    // 允许在无法写入下一份快照时释放空间，不依赖采集成功后的自动淘汰。
+    // 标注独立于快照保存，只级联移除本次采集的分析数据。
+    let removed = conn.execute(
+        "DELETE FROM snapshot WHERE id=?1 AND revision=?2 AND current=0 AND state<>'collecting'",
+        params![id, revision],
+    )?;
+    if removed == 0 {
+        return Err(Error::new(
+            "snapshot_stale",
+            "记录已变化或属于当前快照，请刷新后再选择历史记录",
+        ));
+    }
+    // 删除已提交，压缩失败时空闲页仍可用于后续采集。
+    let _ = reclaim_free_pages(conn);
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    Ok(())
+}
+
 pub fn clear(conn: &mut Connection) -> Result<()> {
     if conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM snapshot WHERE state='collecting')",
@@ -2588,12 +2880,14 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
 }
 
 pub fn detail(mut node: Node) -> Detail {
-    let (access, identity) =
-        if node.info.current && crate::service::verify_volume(&node.info).is_ok() {
-            file_identity(&decode(&node.native))
-        } else {
-            ("unavailable", None)
-        };
+    let (access, identity) = if node.info.current
+        && node.info.volume_id != "fixture"
+        && crate::service::verify_volume(&node.info).is_ok()
+    {
+        file_identity(&decode(&node.native))
+    } else {
+        ("unavailable", None)
+    };
     let annotation = node.saved.take().map(|(mut saved, previous)| {
         if node.info.current
             && let Some(previous) = previous
@@ -2624,7 +2918,6 @@ pub fn detail(mut node: Node) -> Detail {
         annotation,
         observed: node.info.finished.unwrap_or(node.info.started),
         access,
-        cleanup_policy: None,
     }
 }
 pub fn file_identity(path: &Path) -> (&'static str, Option<Vec<u8>>) {
@@ -2863,9 +3156,10 @@ mod tests {
         insert_batch(&[("C:\\root\\Beta", None)]);
         let info = finish(&mut conn, id, "complete").unwrap();
         let root = page(&conn, id, info.revision, View::default(), None, 10).unwrap();
-        assert_eq!(root.rows.len(), 1);
-        assert!(root.rows[0].has_children);
-        let parent_id = root.rows[0].id;
+        assert_eq!(root.rows.len(), 2);
+        assert_eq!(root.rows[0].path, r"C:\missing\orphan");
+        assert!(root.rows[1].has_children);
+        let parent_id = root.rows[1].id;
         for (sort, names) in [
             (Sort::Name, ["alpha", "Beta", "Zebra"]),
             (Sort::Largest, ["alpha", "Zebra", "Beta"]),

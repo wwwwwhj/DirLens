@@ -117,27 +117,32 @@ impl Key {
         }
     }
     fn value(&self, name: PCWSTR) -> Option<OsString> {
-        let mut kind = REG_VALUE_TYPE(0);
         let mut len = 0;
         unsafe {
-            if RegQueryValueExW(self.0, name, None, Some(&mut kind), None, Some(&mut len))
-                != ERROR_SUCCESS
+            if RegGetValueW(
+                self.0,
+                None,
+                name,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                None,
+                Some(&mut len),
+            ) != ERROR_SUCCESS
                 || !(2..=65536).contains(&len)
                 || len % 2 != 0
-                || kind != REG_SZ
             {
                 return None;
             }
             let mut buf = vec![0u16; len as usize / 2];
-            if RegQueryValueExW(
+            if RegGetValueW(
                 self.0,
-                name,
                 None,
-                Some(&mut kind),
+                name,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
                 Some(buf.as_mut_ptr().cast()),
                 Some(&mut len),
             ) != ERROR_SUCCESS
-                || kind != REG_SZ
             {
                 return None;
             }
@@ -150,6 +155,94 @@ impl Key {
         (!text.is_empty()).then_some(text)
     }
 }
+#[derive(Default, Serialize)]
+pub struct ResidueHints {
+    processes: std::collections::BTreeSet<String>,
+    services: std::collections::BTreeSet<String>,
+    incomplete: bool,
+}
+
+// 只返回已有软件分组的匹配标识，不保存进程列表、命令行或服务配置。
+pub fn residue_hints(ids: &std::collections::HashSet<String>) -> ResidueHints {
+    use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
+    let mut hints = ResidueHints::default();
+    let matching = |name: &str| {
+        crate::ownership::identity("local:hint", name)
+            .map(|(id, _)| id)
+            .filter(|id| ids.contains(id))
+    };
+    if let Ok(handle) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = unsafe { Process32FirstW(handle, &mut entry) };
+        while next.is_ok() {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+            if let Some(id) = name.strip_suffix(".exe").and_then(matching) {
+                hints.processes.insert(id);
+            }
+            next = unsafe { Process32NextW(handle, &mut entry) };
+        }
+        if let Err(error) = next {
+            hints.incomplete = error.code() != ERROR_NO_MORE_ITEMS.to_hresult();
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    } else {
+        hints.incomplete = true;
+    }
+    let Ok(root) = Key::open(
+        HKEY_LOCAL_MACHINE,
+        w!("SYSTEM\\CurrentControlSet\\Services"),
+        KEY_WOW64_64KEY,
+    ) else {
+        hints.incomplete = true;
+        return hints;
+    };
+    for index in 0.. {
+        let mut buf = [0u16; 257];
+        let mut len = 256;
+        let result = unsafe {
+            RegEnumKeyExW(
+                root.0,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if result == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if result != ERROR_SUCCESS {
+            hints.incomplete = true;
+            break;
+        }
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        if let Some(id) = matching(&name) {
+            hints.services.insert(id);
+        }
+        let Ok(key) = Key::open(root.0, PCWSTR(buf.as_ptr()), KEY_WOW64_64KEY) else {
+            hints.incomplete = true;
+            continue;
+        };
+        if let Some(id) = key.text(w!("DisplayName")).as_deref().and_then(matching) {
+            hints.services.insert(id);
+        }
+    }
+    hints
+}
+
 fn location(path: PathBuf) -> Option<PathBuf> {
     (path.is_absolute()
         && path.parent().is_some()

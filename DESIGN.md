@@ -307,7 +307,7 @@ The 5px usage track has subtle quartile ticks. The drive capacity track has no t
 
 ### Inspector, Groups, and Sheets
 
-The Inspector uses 16px inset content padding and raised size and evidence cards. Settings, rules, and growth use grouped surfaces with fine internal separators. Cleanup, export, and rule dialogs use rounded sheets and a dimmed 6px-blurred mask. Keep the cleanup confirmation and action together below the independently scrolling plan.
+The Inspector uses 16px inset content padding and raised size and evidence cards. Settings, rules, and growth use grouped surfaces with fine internal separators. Snapshot, export, and rule dialogs use rounded sheets and a dimmed 6px-blurred mask. Keep maintenance advice visible in the Inspector and provide the same File Explorer shortcut in the context menu.
 
 ### Motion
 

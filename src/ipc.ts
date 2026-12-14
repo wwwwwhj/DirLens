@@ -1,4 +1,4 @@
-import {invoke} from '@tauri-apps/api/core';
+import {Channel, invoke} from '@tauri-apps/api/core';
 
 export type Purpose = 'program' | 'configuration' | 'user_data' | 'dependency_store' |
   'build_output' | 'cache' | 'log' | 'temporary' | 'installer_recovery' | 'mixed' | 'unknown';
@@ -11,6 +11,7 @@ export type Snapshot = {volumeId: string; id: number; scope: string; started: nu
 export type SnapshotChange = {key: string; name: string; beforeBytes: string | null; afterBytes: string | null;
   deltaBytes: string | null; state: 'compared' | 'only_before' | 'only_after'};
 export type SnapshotComparison = {
+  directoryNetBytes: string | null;
   directoryGrowth: SnapshotChange[]; directoryDecline: SnapshotChange[]; visibleOnce: SnapshotChange[];
   softwareGrowth: SnapshotChange[]; softwareDecline: SnapshotChange[];
   coverage: {onlyBefore: number; onlyAfter: number; missingSize: number; differentSizeBasis: number;
@@ -40,12 +41,12 @@ export type Annotation = {note: string; owner: string; purpose: Purpose | null; 
 export type SavedAnnotation = {annotation: Annotation; revision: number; observed: number; needsConfirmation: boolean};
 export type Detail = {
   directory: Directory; annotation: SavedAnnotation | null; observed: number; access: string;
-  cleanupPolicy: string | null;
 };
 export type Sort = 'largest' | 'smallest' | 'name' | 'name_desc' | 'deletability';
 export type Unit = 'auto' | 'GB' | 'MB' | 'KB' | 'B';
 export type PercentBasis = 'parent' | 'volume';
 export type AppSettings = {
+  schedule: {scope: string; volumeId: string; hours: number; enabledAt: number} | null;
   theme: 'light' | 'dark' | 'system'; unit: Unit; percentBasis: PercentBasis; defaultSort: Sort;
   showFiles: boolean; inspectorOpen: boolean; snapshotsPerDrive: number; autoRollupSizes: boolean; pathSoftwareInference: boolean;
 };
@@ -63,7 +64,7 @@ export type BuiltinRuleView = RuleExplanation & {
 export type ExplanationRulesPayload = {
   builtin: BuiltinRuleView[]; custom: CustomRule[]; userRulesPath: string; ruleVersion: string;
 };
-export type View = {parent: number | null; search: string; sort: Sort; mode: 'branch' | 'all' | 'junk' | 'unexplained'; purpose: Purpose | null; software: string | null; missingSize: boolean; groupUnexplained?: boolean; unexplainedSoftware?: string; systemOnly?: boolean; systemScope?: SystemScope | null; junkClass?: JunkClass | null; deletability?: Deletability | null};
+export type View = {parent: number | null; search: string; sort: Sort; mode: 'branch' | 'development' | 'all' | 'junk' | 'unexplained'; purpose: Purpose | null; software: string | null; missingSize: boolean; groupUnexplained?: boolean; unexplainedSoftware?: string; systemOnly?: boolean; systemScope?: SystemScope | null; junkClass?: JunkClass | null; deletability?: Deletability | null};
 export type Cursor = {snapshotId: number; revision: number; view: View; offset: number};
 export type Page = {snapshot: Snapshot; rows: Directory[]; next: Cursor | null};
 export type GroupBytes = [string, string, number, string | null];
@@ -80,33 +81,28 @@ export type ClassificationSummary = {
 export type SoftwarePage = {observed: number; records: {id: string; groupId: string | null; name: string; publisher: string | null; version: string | null; installation: string | null; sources: string[]}[]; total: number; limitations: string[]};
 export type AppData = {settingsBackup: string | null; path: string; cacheBytes: string; logBytes: string; managedBytes: string; complete: boolean};
 export type Export = {path: string; count: number};
-export type CleanupPlan = {
-  id: number; snapshotId: number; snapshotRevision: number; policyVersion: string; createdAt: number;
-  expiresAt: number; logicalBytes: string; allocationBytes: string | null;
-  sources: string[]; conditions: string[]; skips: Record<string, number>;
-  items: {path: string; nodeId: number; ruleId: string; logicalBytes: string; modifiedAt: number;
-    createdAt: number; attributes: number; identity: {volumeId: string; fileId: string}}[];
-};
-export type ConfirmationReceipt = {
-  receiptId: string; planId: number; snapshotRevision: number; expiresAt: number;
-};
-export type CleanupItemState = 'recycled_verified' | 'skipped' | 'failed' | 'cancelled' | 'unknown';
-export type CleanupResult = {
-  items: {path: string; state: CleanupItemState; reason: string; recycledBytes: string;
-    recycleItem: string | null}[];
-  recycledBytes: string; anyAborted: boolean; recovery: string;
-};
-
 export const api = {
   provider: () => invoke<Provider>('get_provider_status'),
   drives: () => invoke<DriveInfo[]>('list_drives'),
+  compareFiles: (snapshotId: number, paths: string[], bytes: string, onProgress: (percent: number) => void) => {
+    const progress = new Channel<number>();
+    progress.onmessage = onProgress;
+    return invoke<'identical' | 'different' | 'hard_link'>('compare_files', {snapshotId, paths, bytes, progress});
+  },
+  cancelCompare: () => invoke<void>('cancel_compare_files'),
+  checkResidue: (snapshotId: number) =>
+    invoke<{processes: string[]; services: string[]; incomplete: boolean}>('check_residue', {snapshotId}),
+  projects: (snapshot: Snapshot) =>
+    invoke<{path: string; node: number; count: number; incomplete: boolean; bytes: string | null}[]>('project_usage',
+      {snapshotId: snapshot.id, revision: snapshot.revision}),
+  largeFiles: (snapshotId: number) => invoke<[string, string][]>('query_large_files', {snapshotId}),
   files: (snapshotId: number, nodeId: number | null, sort: FileSort, offset = 0, limit = 200) =>
     invoke<FilePage>('query_directory_files', {snapshotId, nodeId, sort, offset, limit}),
   rollupSizes: (snapshotId: number) => invoke<number>('rollup_sizes_from_everything', {snapshotId}),
-  start: (scope: string) => invoke<number>('start_inventory', {scope}),
+  start: (scope: string, expectedVolume?: string) => invoke<number>('start_inventory', {scope, expectedVolume}),
   snapshots: (scope: string) => invoke<Snapshot[]>('list_snapshots', {scope}),
-  compareSnapshots: (before: Snapshot, after: Snapshot) => invoke<SnapshotComparison>('compare_snapshots', {
-    before: {id: before.id, revision: before.revision}, after: {id: after.id, revision: after.revision},
+  compareSnapshots: (before: Snapshot, after: Snapshot, search = '') => invoke<SnapshotComparison>('compare_snapshots', {
+    search, before: {id: before.id, revision: before.revision}, after: {id: after.id, revision: after.revision},
   }),
   job: (jobId: number) => invoke<Job>('get_job_status', {jobId}),
   cancel: (jobId: number) => invoke<Job>('cancel_job', {jobId}),
@@ -140,13 +136,10 @@ export const api = {
   testPathExplanation: (path: string, isFile: boolean) =>
     invoke<Attribution>('test_path_explanation', {path, isFile}),
   reclassifySnapshot: (snapshotId: number) => invoke<number>('reclassify_snapshot', {snapshotId}),
-  cleanupPreview: (snapshotId: number, nodeId: number) =>
-    invoke<CleanupPlan>('build_cleanup_plan', {snapshotId, nodeIds: [nodeId], policyVersion: 'auto'}),
-  confirmCleanup: (planId: number, expectedRevision: number) =>
-    invoke<ConfirmationReceipt>('confirm_cleanup_plan', {planId, expectedRevision}),
-  executeCleanup: ({planId, receiptId}: ConfirmationReceipt) =>
-    invoke<number>('execute_cleanup_plan', {planId, receiptId}),
-  cleanupResult: (jobId: number) => invoke<CleanupResult>('get_cleanup_result', {jobId}),
+  openDirectory: (snapshotId: number, nodeId: number | null) =>
+    invoke<void>('open_directory', {snapshotId, nodeId}),
+  removeSnapshot: (snapshot: Snapshot) =>
+    invoke<void>('remove_snapshot', {snapshotId: snapshot.id, revision: snapshot.revision}),
 };
 
 export const branchView = (parent: number | null): View => ({parent, search: '', sort: 'name', mode: 'branch', purpose: null, software: null, missingSize: false});

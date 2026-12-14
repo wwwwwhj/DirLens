@@ -27,6 +27,12 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            return Self::new(
+                "cache_full",
+                "分析缓存达到容量上限或磁盘空间不足。请在设置中移除旧快照，或释放缓存所在磁盘的空间后重试。",
+            );
+        }
         Self::new("database", err.to_string())
     }
 }
@@ -109,9 +115,18 @@ pub struct Snapshot {
     pub missing_size_count: u32,
 }
 impl Snapshot {
+    pub fn require_current(&self) -> Result<()> {
+        if self.current && self.state == "complete" && !self.volume_id.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "snapshot_stale",
+                "仅当前完整快照支持此操作，请重新选择或采集",
+            ))
+        }
+    }
     pub fn can_rollup(&self) -> bool {
-        self.current
-            && self.state == "complete"
+        self.require_current().is_ok()
             && (self.size_source == "none" || self.missing_size_count > 0)
     }
 }
@@ -313,7 +328,6 @@ pub struct Detail {
     pub annotation: Option<SavedAnnotation>,
     pub observed: u64,
     pub access: &'static str,
-    pub cleanup_policy: Option<&'static str>,
 }
 
 pub fn checked_scope(scope: &str) -> Result<String> {

@@ -29,7 +29,6 @@ const paths = {
   enter: 'M4 12h15m-5-5 5 5-5 5',
   back: 'M20 12H5m5-5-5 5 5 5',
   rules: 'M5.5 4h13v16h-13z M9 8h6m-6 4h6m-6 4h4',
-  recycle: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 10.5v6m4-6v6',
   sort: 'M6 8h12l-6 8z',
   settings: 'M4 6h16 M4 12h16 M4 18h16 M8 3v6 M15 9v6 M10 15v6',
 };
@@ -637,6 +636,8 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
   const system = attribution.systemScope === 'system_core' || attribution.systemScope === 'system_component';
   const highlight = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'].includes(attribution.junkClass);
   const hasContext = attribution.purpose !== 'unknown' || attribution.systemScope !== 'unknown' || Boolean(owner);
+  const missingParent = item.kind === 'directory' && item.entry.parentId === null &&
+    entry.path.slice(scope.length).includes('\\');
   const subtitle = !hierarchical ? entry.path.slice(scope.length) :
     owner && attribution.purpose !== 'unknown' ? zh.purpose[attribution.purpose] : undefined;
   const exact = entry.bytes === null ? zh.size[entry.sizeState] :
@@ -657,6 +658,7 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
         <strong>{entry.name}</strong>
         {subtitle && <small>{subtitle}</small>}
       </button>
+      {hierarchical && missingParent && <Pill value="unknown">父目录未收录</Pill>}
       {system ? <Pill value={attribution.systemScope}>系统</Pill> :
         highlight && <Pill value={attribution.junkClass}>{zh.junkClass[attribution.junkClass]}</Pill>}
       {item.kind === 'directory' && <span className="row-actions">

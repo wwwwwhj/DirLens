@@ -293,6 +293,11 @@ enum Request {
 #[derive(Clone)]
 pub struct Everything(SyncSender<Request>, Arc<AtomicBool>);
 impl Everything {
+    pub fn disconnected() -> Self {
+        let (tx, _) = mpsc::sync_channel(1);
+        Self(tx, Arc::default())
+    }
+
     pub fn spawn(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(4);
         std::thread::Builder::new()
@@ -370,6 +375,20 @@ impl Everything {
             cancel,
         )
     }
+    pub fn largest_files(&self, root: &Path) -> Result<Batch> {
+        self.request(
+            Query {
+                search: path_search("file: path:", root),
+                offset: 0,
+                max: 1000,
+                flags: FULL_PATH | SIZE,
+                sort: SIZE_DESC,
+                files: true,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
     pub fn query_rollup(&self, scope: &str, offset: u32, cancel: Arc<AtomicBool>) -> Result<Batch> {
         self.request(
             Query {
@@ -786,6 +805,25 @@ mod tests {
         );
         let path = PathBuf::from(OsString::from_wide(&[69, 58, 92, 0xd800]));
         assert!(direct_file_search(&path).ends_with(&[69, 58, 92, 0xd800, 34, 0]));
+    }
+
+    #[test]
+    #[ignore = "requires a real Everything index with file sizes"]
+    fn real_sdk_large_file_ranking() {
+        let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
+        let sdk = Everything::spawn(dll);
+        assert_eq!(sdk.status().state, "ready");
+        let root = Path::new("C:\\");
+        let batch = sdk.largest_files(root).unwrap();
+        assert!((1..=1000).contains(&batch.rows.len()));
+        assert!(batch.rows.iter().all(|row| row.path.starts_with(root)));
+        assert!(batch.rows[0].bytes.is_some_and(|size| size > 0));
+        assert!(
+            batch
+                .rows
+                .windows(2)
+                .all(|pair| pair[0].bytes >= pair[1].bytes)
+        );
     }
 
     #[test]

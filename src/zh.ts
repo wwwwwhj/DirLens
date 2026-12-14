@@ -1,5 +1,5 @@
 import type {
-  CleanupItemState, Deletability, JunkClass, Level, Purpose, RiskLevel, SoftwareCategory, Strategy,
+  Deletability, JunkClass, Level, Purpose, RiskLevel, SoftwareCategory, Strategy,
   MatchType, PercentBasis, Sort, SystemScope, Unit,
 } from './ipc';
 export type {PercentBasis, Unit} from './ipc';
@@ -60,7 +60,7 @@ export const zh = {
   deletability: {
     do_not_delete: '不可删除',
     deletable: '可清理',
-    conditional_delete: '条件可删',
+    conditional_delete: '需核对条件',
     official_tool_only: '仅限官方工具',
     unknown: '待评估',
   } satisfies Record<Deletability, string>,
@@ -93,27 +93,6 @@ export const zh = {
     partial: '部分数据',
     failed: '失败 · 部分数据',
     interrupted: '已中断 · 部分数据',
-  },
-  cleanupState: {
-    recycled_verified: '已核实移入回收站',
-    skipped: '已跳过',
-    failed: '失败',
-    cancelled: '已取消',
-    unknown: '未能核实',
-  } satisfies Record<CleanupItemState, string>,
-  cleanupReason: {
-    cancelled: '已取消', volume_changed: '磁盘已变化', database_busy: '缓存正忙', database: '缓存读取失败',
-    protected: '保护目录', conflict: '归因冲突', annotation: '用户标注排除',
-    outside_rule: '路径不在规则范围', unknown: '用途未知', locked_or_unreadable: '占用或无法访问',
-    special_file: '特殊文件或链接', unreadable: '元数据不可用', not_owner: '当前用户不是所有者',
-    retained: '达到保留条件', duplicate: '重复文件', other_file: '其他文件',
-    scan_limit: '目录超出检查上限', file_limit: '超出单份计划上限',
-    unsupported_volume: '卷类型未支持', case_sensitive: '目录区分大小写',
-    in_use: '文件正在使用', missing: '文件已不存在', identity_changed: '文件身份或元数据已变化',
-    recycle_unavailable: 'Windows 未授权回收此项', recycle_evidence_missing: '缺少回收站项证据',
-    recycle_capacity_unknown: '无法确认回收站配额，请在回收站属性中为该卷设置自定义大小后重试',
-    recycle_capacity: '回收站剩余配额不足', recycle_settings: '无法核对回收站设置',
-    plan_expired: '计划已过期', plan_snapshot_stale: '快照已变化', cleanup_init: '无法初始化回收任务',
   },
   provider: {
     reply_window: '无法创建索引回复窗口',

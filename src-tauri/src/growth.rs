@@ -33,6 +33,7 @@ pub struct Coverage {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
+    pub directory_net_bytes: Option<String>,
     pub directory_growth: Vec<Change>,
     pub directory_decline: Vec<Change>,
     pub visible_once: Vec<Change>,
@@ -214,10 +215,13 @@ impl SoftwareGrowth {
         }
     }
 
-    fn finish(mut self) -> (Vec<Change>, Vec<Change>) {
+    fn finish(mut self, search: &str) -> (Vec<Change>, Vec<Change>) {
         self.close_before("");
         let (mut growth, mut decline) = (Vec::new(), Vec::new());
         for (product, (name, amounts)) in self.totals {
+            if !search.is_empty() && !name.to_lowercase().contains(search) {
+                continue;
+            }
             match amounts.delta().cmp(&0) {
                 Ordering::Greater => {
                     growth.push((amounts.delta().unsigned_abs(), name, product, amounts))
@@ -309,6 +313,19 @@ fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec
 }
 
 pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Result<Comparison> {
+    search_changes(conn, before, after, "")
+}
+
+pub fn search_changes(
+    conn: &Connection,
+    before: SnapshotRef,
+    after: SnapshotRef,
+    search: &str,
+) -> Result<Comparison> {
+    if search.encode_utf16().count() > 256 {
+        return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
+    }
+    let search = search.trim().replace('/', "\\").to_lowercase();
     let old = db::snapshot(conn, before.id)?;
     let new = db::snapshot(conn, after.id)?;
     if old.revision != before.revision || new.revision != after.revision {
@@ -354,6 +371,8 @@ pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Re
     let (mut growth, mut decline, mut once) = (Vec::new(), Vec::new(), Vec::new());
     let mut ambiguous_prefix = None::<String>;
     let same_basis = old.size_source == new.size_source;
+    let mut net = None::<i128>;
+    let mut counted_root = String::new();
 
     while let Some(path) = match (&a, &b) {
         (Some(a), Some(b)) => Some(a.path.as_str().min(&b.path)),
@@ -401,10 +420,22 @@ pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Re
                         None
                     }
                 };
-                software.observe(&path, later.owner.filter(|_| stable), None, measured);
+                // 两次都没有独立归属的目录沿用父级，与软件占用汇总一致。
+                if prior.owner.is_none() && later.owner.is_none() {
+                    software.close_before(&path);
+                } else {
+                    software.observe(&path, later.owner.filter(|_| stable), None, measured);
+                }
                 if let Some((amounts, _)) = measured {
                     let delta = amounts.delta();
-                    if delta != 0 {
+                    // 路径已按带分隔符的前缀排序。净变化只计最外层可比目录，
+                    // 包括净变化为零的父级，避免跨增长榜和减少榜重复累计。
+                    if counted_root.is_empty() || !path.starts_with(&counted_root) {
+                        net = Some(net.unwrap_or_default() + delta);
+                        counted_root.clone_from(&path);
+                    }
+                    // 先计算全卷净值，再过滤排行，匹配的子目录不会被不匹配的父目录遮蔽。
+                    if delta != 0 && path.contains(&search) {
                         let rows = if delta > 0 { &mut growth } else { &mut decline };
                         rows.push(Finding {
                             path,
@@ -432,6 +463,9 @@ pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Re
                 } else {
                     software.close_before(&path);
                 }
+                if !path.contains(&search) {
+                    continue;
+                }
                 once.push(Finding {
                     path,
                     node: entry.id,
@@ -447,8 +481,9 @@ pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Re
             }
         }
     }
-    let (software_growth, software_decline) = software.finish();
+    let (software_growth, software_decline) = software.finish(&search);
     Ok(Comparison {
+        directory_net_bytes: net.map(|bytes| bytes.to_string()),
         directory_growth: rank_directories(conn, growth)?,
         directory_decline: rank_directories(conn, decline)?,
         visible_once: rank_directories(conn, once)?,
@@ -476,7 +511,7 @@ mod tests {
                 Some((Amounts { before: 100, after }, true)),
             );
         }
-        let (growth, decline) = usage.finish();
+        let (growth, decline) = usage.finish("");
         assert_eq!(growth[0].key, "A");
         assert_eq!(growth[0].delta_bytes.as_deref(), Some("20"));
         assert_eq!(decline[0].key, "B");
