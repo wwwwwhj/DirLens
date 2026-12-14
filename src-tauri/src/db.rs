@@ -197,6 +197,14 @@ fn initialize(path: &Path) -> Result<Connection> {
         )?;
         tx.commit()?;
     }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE directory ADD COLUMN modified INTEGER;
+             PRAGMA user_version=6;",
+        )?;
+        tx.commit()?;
+    }
     conn.execute_batch(
         "CREATE TEMP TABLE owner_map(
         source TEXT, label TEXT, product TEXT, title TEXT, PRIMARY KEY(source,label)) WITHOUT ROWID;
@@ -375,6 +383,7 @@ pub struct Prepared {
     search: String,
     bytes: Option<i64>,
     attrs: Option<u32>,
+    modified: Option<i64>,
     purpose: String,
     level: String,
     system_scope: String,
@@ -419,6 +428,7 @@ pub fn prepare(
                 search: row.path.to_string_lossy().to_lowercase(),
                 bytes: row.bytes,
                 attrs: row.attributes,
+                modified: row.modified,
                 purpose: enum_tag(&explain.purpose)?,
                 level: enum_tag(&explain.owner_level)?,
                 system_scope: enum_tag(&explain.classification.system_scope)?,
@@ -436,9 +446,9 @@ pub fn insert(conn: &mut Connection, id: i64, rows: Vec<Prepared>) -> Result<u32
     let mut missing = 0;
     let mut first = None;
     {
-        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability)
+        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified)
             SELECT ?1,?2,CASE WHEN p.id IS NULL THEN ?3 ELSE X'' END,?4,?5,?6,?7,?8,?9,?10,
-                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,p.id,?11,?12,?13
+                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,p.id,?11,?12,?13,?14
             FROM (SELECT 1) LEFT JOIN directory AS p ON p.snapshot=?1 AND p.native=?3
             WHERE true ON CONFLICT(snapshot,native) DO NOTHING")?;
         let mut save_evidence = tx.prepare_cached(
@@ -475,6 +485,7 @@ pub fn insert(conn: &mut Connection, id: i64, rows: Vec<Prepared>) -> Result<u32
                 row.system_scope,
                 row.junk_class,
                 row.deletability,
+                row.modified,
             ])? == 0
             {
                 continue;
@@ -816,6 +827,8 @@ pub enum Sort {
     Smallest,
     NameDesc,
     Deletability,
+    Newest,
+    Oldest,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -917,12 +930,13 @@ fn read_dir(row: &Row<'_>, detailed: bool) -> Result<Directory> {
         bytes,
         size_state,
         attributes: row.get(4)?,
+        modified: row.get(10)?,
         attribution,
         has_children: row.get(6)?,
     })
 }
 const FIELDS: &str = "d.id,d.name,d.native,d.bytes,d.attrs,(SELECT value FROM explanation e WHERE e.id=d.attribution AND e.snapshot=d.snapshot),d.has_children,d.parent_id,d.size_state,
-    (SELECT p.bytes FROM directory p WHERE p.id=d.parent_id AND p.snapshot=d.snapshot AND p.size_state<>'partial')";
+    (SELECT p.bytes FROM directory p WHERE p.id=d.parent_id AND p.snapshot=d.snapshot AND p.size_state<>'partial'),d.modified";
 // Resolve the strongest owner from the saved explanation, independently of candidate IDs.
 const UNEXPLAINED_OWNER: &str = "CASE e.value->>'ownerLevel'
     WHEN 'conflicting' THEN 'conflicting'
@@ -1209,6 +1223,8 @@ pub fn page(
             WHEN 'conditional_delete' THEN 1 WHEN 'official_tool_only' THEN 2
             WHEN 'do_not_delete' THEN 4 ELSE 3 END,d.bytes DESC,d.id"
         }
+        Sort::Newest => " ORDER BY (d.modified IS NULL),d.modified DESC,d.name COLLATE NOCASE,d.id",
+        Sort::Oldest => " ORDER BY (d.modified IS NULL),d.modified ASC,d.name COLLATE NOCASE,d.id",
     });
     sql.push_str(" LIMIT :limit OFFSET :offset");
     args.extend([(":limit", (limit + 1).into()), (":offset", offset.into())]);
@@ -1401,11 +1417,11 @@ pub fn report_batch(
     };
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let annotation = match row.get::<_, Option<String>>(10)? {
+        let annotation = match row.get::<_, Option<String>>(11)? {
             Some(text) => Some(SavedAnnotation {
                 annotation: parse(text)?,
-                revision: row.get(11)?,
-                observed: row.get(12)?,
+                revision: row.get(12)?,
+                observed: row.get(13)?,
                 needs_confirmation: true,
             }),
             None => None,
@@ -1676,6 +1692,7 @@ mod size_tests {
                     path: PathBuf::from(path),
                     bytes: *bytes,
                     attributes: None,
+                    modified: None,
                 })
                 .collect(),
             &Rules::load(&catalog).unwrap(),
@@ -1727,7 +1744,7 @@ mod size_tests {
             let catalog = Default::default();
             let rows = [(r"C:\App",100),(r"C:\app",500),(r"C:\App\Data",40)]
                 .into_iter().map(|(path,bytes)| NativeRow {
-                    path: path.into(), bytes: Some(bytes), attributes: None,
+                    path: path.into(), bytes: Some(bytes), attributes: None, modified: None,
                 }).collect();
             insert(conn,id,prepare(r"C:\",rows,&Rules::load(&catalog)?,&[Path::new(r"D:\Test")])?)?;
             finish(conn,id,"complete")?;
@@ -1813,6 +1830,7 @@ mod size_tests {
                 path: path.clone(),
                 bytes: None,
                 attributes: None,
+                modified: None,
             }];
             insert(
                 conn,
@@ -1974,6 +1992,7 @@ mod size_tests {
                     path: path.into(),
                     bytes: Some(bytes),
                     attributes: None,
+                    modified: None,
                 })
                 .collect(),
             &rules,
@@ -2139,6 +2158,7 @@ mod size_tests {
             path: path.into(),
             bytes: Some(bytes),
             attributes: None,
+            modified: None,
         })
         .collect();
         insert(
@@ -2539,6 +2559,48 @@ mod size_tests {
             (
                 Sort::Deletability,
                 ["alpha", "delta", "Beta", "zeta-shadow", "missing", "zeta"],
+            ),
+        ] {
+            let page = page(
+                &conn,
+                id,
+                complete.revision,
+                View {
+                    sort,
+                    ..Default::default()
+                },
+                None,
+                20,
+            )
+            .unwrap();
+            assert_eq!(
+                page.rows
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for (modified, name) in [
+            (Some(2000), "alpha"),
+            (Some(4000), "Beta"),
+            (Some(1000), "delta"),
+            (Some(3000), "zeta"),
+        ] {
+            conn.execute(
+                "UPDATE directory SET modified=?1 WHERE name=?2",
+                params![modified, name],
+            )
+            .unwrap();
+        }
+        for (sort, expected) in [
+            (
+                Sort::Newest,
+                ["Beta", "zeta", "alpha", "delta", "missing", "zeta-shadow"],
+            ),
+            (
+                Sort::Oldest,
+                ["delta", "alpha", "zeta", "Beta", "missing", "zeta-shadow"],
             ),
         ] {
             let page = page(
@@ -2997,6 +3059,7 @@ mod tests {
                 path: p.into(),
                 bytes,
                 attributes: None,
+                modified: None,
             })
             .collect();
         insert(
@@ -3016,6 +3079,7 @@ mod tests {
             ALTER TABLE directory DROP COLUMN system_scope;
             ALTER TABLE directory DROP COLUMN junk_class;
             ALTER TABLE directory DROP COLUMN deletability;
+            ALTER TABLE directory DROP COLUMN modified;
             DROP INDEX current_volume;
              DROP TABLE annotation_link;
              ALTER TABLE snapshot DROP COLUMN volume_id;
@@ -3028,7 +3092,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(snapshot(&conn, id).unwrap().missing_size_count, 1);
         let migrated = classification_summary(&conn, id).unwrap();
@@ -3105,6 +3169,7 @@ mod tests {
             path: r"C:\Windows\System32".into(),
             bytes: None,
             attributes: None,
+            modified: None,
         }];
         insert(
             &mut conn,
@@ -3155,6 +3220,7 @@ mod tests {
                     path: PathBuf::from(path),
                     bytes: *bytes,
                     attributes: None,
+                    modified: None,
                 })
                 .collect();
             insert(
@@ -3208,6 +3274,7 @@ mod tests {
                 path: path.into(),
                 bytes,
                 attributes: None,
+                modified: None,
             })
             .collect();
         let a = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
@@ -3268,6 +3335,7 @@ mod tests {
              ALTER TABLE directory DROP COLUMN system_scope;
              ALTER TABLE directory DROP COLUMN junk_class;
              ALTER TABLE directory DROP COLUMN deletability;
+             ALTER TABLE directory DROP COLUMN modified;
              DROP INDEX directory_parent_size;
              DROP INDEX directory_parent_name;
              DROP INDEX directory_unlinked;

@@ -25,14 +25,18 @@ use windows::{
 
 const FULL_PATH: u32 = 4;
 const SIZE: u32 = 16;
+const DATE_MODIFIED: u32 = 64;
 const ATTRIBUTES: u32 = 256;
 const NAME_ASC: u32 = 1;
 const NAME_DESC: u32 = 2;
 const PATH_ASC: u32 = 3;
 const SIZE_ASC: u32 = 5;
 const SIZE_DESC: u32 = 6;
+const DATE_MODIFIED_ASC: u32 = 13;
+const DATE_MODIFIED_DESC: u32 = 14;
 const FIELD_FILE_SIZE: u32 = 1;
 const FIELD_FOLDER_SIZE: u32 = 2;
+const FIELD_DATE_MODIFIED: u32 = 4;
 const FIELD_ATTRIBUTES: u32 = 6;
 const WAIT: Duration = Duration::from_secs(12);
 pub const FIRST_BATCH: u32 = 2048;
@@ -73,6 +77,7 @@ sdk! {
     Everything_GetResultFullPathNameW: unsafe extern "system" fn(u32, *mut u16, u32) -> u32,
     Everything_GetResultListRequestFlags: unsafe extern "system" fn() -> u32,
     Everything_GetResultSize: unsafe extern "system" fn(u32, *mut i64) -> i32,
+    Everything_GetResultDateModified: unsafe extern "system" fn(u32, *mut [u32; 2]) -> i32,
     Everything_GetResultAttributes: unsafe extern "system" fn(u32) -> u32,
     Everything_GetLastError: unsafe extern "system" fn() -> u32,
     Everything_GetMajorVersion: unsafe extern "system" fn() -> u32,
@@ -95,6 +100,13 @@ thread_local! {
     static REPLY_STATE: Cell<i8> = const { Cell::new(0) };
 }
 
+fn filetime_to_unix_ms(ft: [u32; 2]) -> Option<i64> {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let ticks = (ft[0] as u64) | ((ft[1] as u64) << 32);
+    (ticks != 0 && ticks != u64::MAX && ticks >= WINDOWS_TO_UNIX_EPOCH_100NS)
+        .then(|| ((ticks - WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000) as i64)
+}
+
 fn valid_reply(data: &[u8], max: u32) -> bool {
     let read = |offset: usize| -> Option<usize> {
         Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
@@ -105,7 +117,7 @@ fn valid_reply(data: &[u8], max: u32) -> bool {
     let header = 20 + n * 8;
     if n > max as usize
         || header > data.len()
-        || flags & !(FULL_PATH | SIZE | ATTRIBUTES) as usize != 0
+        || flags & !(FULL_PATH | SIZE | DATE_MODIFIED | ATTRIBUTES) as usize != 0
         || (n > 0 && flags & FULL_PATH as usize == 0)
     {
         return false;
@@ -123,6 +135,11 @@ fn valid_reply(data: &[u8], max: u32) -> bool {
         }
         let end = offset + 4 + length * 2;
         let extra = if flags & SIZE as usize != 0 { 8 } else { 0 }
+            + if flags & DATE_MODIFIED as usize != 0 {
+                8
+            } else {
+                0
+            }
             + if flags & ATTRIBUTES as usize != 0 {
                 4
             } else {
@@ -230,6 +247,7 @@ impl Batch {
                     "not_indexed"
                 },
                 attributes: row.attributes,
+                modified: row.modified,
                 attribution: explain(&row.path, row.attributes),
             });
         }
@@ -333,6 +351,7 @@ impl Everything {
         offset: u32,
         folder_size: bool,
         attributes: bool,
+        date_modified: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Batch> {
         self.request(
@@ -343,7 +362,8 @@ impl Everything {
                 // Unindexed attributes make Everything fetch metadata per result.
                 flags: FULL_PATH
                     | if attributes { ATTRIBUTES } else { 0 }
-                    | if folder_size { SIZE } else { 0 },
+                    | if folder_size { SIZE } else { 0 }
+                    | if date_modified { DATE_MODIFIED } else { 0 },
                 sort: PATH_ASC,
                 files: false,
             },
@@ -363,12 +383,14 @@ impl Everything {
                 search: direct_file_search(dir),
                 offset,
                 max: limit,
-                flags: FULL_PATH | SIZE | ATTRIBUTES,
+                flags: FULL_PATH | SIZE | DATE_MODIFIED | ATTRIBUTES,
                 sort: match sort {
                     FileSort::SizeDesc => SIZE_DESC,
                     FileSort::SizeAsc => SIZE_ASC,
                     FileSort::NameAsc => NAME_ASC,
                     FileSort::NameDesc => NAME_DESC,
+                    FileSort::DateModifiedDesc => DATE_MODIFIED_DESC,
+                    FileSort::DateModifiedAsc => DATE_MODIFIED_ASC,
                 },
                 files: true,
             },
@@ -381,7 +403,7 @@ impl Everything {
                 search: path_search("file: path:", root),
                 offset: 0,
                 max: 1000,
-                flags: FULL_PATH | SIZE,
+                flags: FULL_PATH | SIZE | DATE_MODIFIED,
                 sort: SIZE_DESC,
                 files: true,
             },
@@ -570,6 +592,8 @@ impl Worker {
                 status.file_size = (self.sdk_error() == 0).then_some(size);
                 let attrs = (self.sdk.Everything_IsFileInfoIndexed)(FIELD_ATTRIBUTES) != 0;
                 status.attributes = (self.sdk_error() == 0).then_some(attrs);
+                let modified = (self.sdk.Everything_IsFileInfoIndexed)(FIELD_DATE_MODIFIED) != 0;
+                status.date_modified = (self.sdk_error() == 0).then_some(modified);
             }
         }
         status
@@ -738,6 +762,11 @@ impl Worker {
                     && (self.sdk.Everything_GetResultSize)(index, &mut size) != 0
                     && size >= 0)
                     .then_some(size);
+                let mut ft = [0_u32; 2];
+                let modified = (flags & DATE_MODIFIED != 0
+                    && (self.sdk.Everything_GetResultDateModified)(index, &mut ft) != 0)
+                    .then(|| filetime_to_unix_ms(ft))
+                    .flatten();
                 let attrs = if flags & ATTRIBUTES != 0 {
                     (self.sdk.Everything_GetResultAttributes)(index)
                 } else {
@@ -747,6 +776,7 @@ impl Worker {
                     path: PathBuf::from(OsString::from_wide(&buf[..len as usize])),
                     bytes,
                     attributes: (attrs != u32::MAX).then_some(attrs),
+                    modified,
                 });
             }
             Ok(Batch {
@@ -786,6 +816,37 @@ mod tests {
         empty[4] = 1;
         assert!(!valid_reply(&empty, 0));
         assert!(!valid_reply(&empty, 1));
+    }
+
+    #[test]
+    fn converts_filetime_and_validates_date_modified_reply() {
+        assert_eq!(filetime_to_unix_ms([0, 0]), None);
+        assert_eq!(filetime_to_unix_ms([u32::MAX, u32::MAX]), None);
+        // 1969-12-31 (before Unix epoch)
+        assert_eq!(filetime_to_unix_ms([0xD53E_8000, 0x019D_B1DD]), None);
+        // Exact Unix epoch 1970-01-01T00:00:00Z = 116_444_736_000_000_000 (0x019DB1DED53E8000)
+        assert_eq!(filetime_to_unix_ms([0xD53E_8000, 0x019D_B1DE]), Some(0));
+        // 2025-01-01T00:00:00Z (1735689600000 ms)
+        let ticks = 116_444_736_000_000_000_u64 + 1_735_689_600_000_u64 * 10_000;
+        assert_eq!(
+            filetime_to_unix_ms([ticks as u32, (ticks >> 32) as u32]),
+            Some(1_735_689_600_000)
+        );
+
+        let mut buf = vec![0_u8; 28];
+        buf[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(FULL_PATH | DATE_MODIFIED).to_le_bytes());
+        buf[24..28].copy_from_slice(&28_u32.to_le_bytes());
+        let name: Vec<u16> = "C:\\a".encode_utf16().collect();
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        for ch in name {
+            buf.extend_from_slice(&ch.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&[0_u8; 8]);
+        assert!(valid_reply(&buf, 1));
+        buf.pop();
+        assert!(!valid_reply(&buf, 1));
     }
 
     #[test]
@@ -942,6 +1003,7 @@ mod tests {
                         0,
                         true,
                         status.attributes == Some(true),
+                        status.date_modified == Some(true),
                         Arc::new(AtomicBool::new(false)),
                     )
                     .unwrap();
@@ -977,6 +1039,7 @@ mod tests {
                     0,
                     status.folder_size == Some(true),
                     status.attributes == Some(true),
+                    status.date_modified == Some(true),
                     Arc::new(AtomicBool::new(false)),
                 )
                 .unwrap()
@@ -987,6 +1050,7 @@ mod tests {
                     0,
                     status.folder_size == Some(true),
                     status.attributes == Some(true),
+                    status.date_modified == Some(true),
                     Arc::new(AtomicBool::new(false)),
                 )
                 .unwrap()
@@ -1006,6 +1070,7 @@ mod tests {
                 a.received,
                 status.folder_size == Some(true),
                 status.attributes == Some(true),
+                status.date_modified == Some(true),
                 Arc::new(AtomicBool::new(false)),
             )
             .unwrap();

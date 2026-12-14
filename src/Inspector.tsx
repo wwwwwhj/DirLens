@@ -1,4 +1,4 @@
-import {Button, Checkbox, Input, Select} from 'antd';
+import {Button, Input, Select} from 'antd';
 import {useState} from 'react';
 import type {Annotation, Detail, Purpose, Snapshot} from './ipc';
 import {count, date, formatBytes, formatPercent, label, ownerLevel, percentHint, zh, type PercentBasis, type Unit} from './zh';
@@ -55,6 +55,7 @@ export function Inspector({locked, drafts, item, detail, snapshot, pending, issu
             selected={basis === 'parent'} />
           <SizeShare caption="占磁盘已用" bytes={entry.sizeState === 'partial' ? null : entry.bytes} total={used} selected={basis === 'volume'} />
           <dt>大小来源</dt><dd>{zh.size[entry.sizeState]}</dd>
+          <dt>修改日期</dt><dd className="numbers">{entry.modified !== null ? date(entry.modified) : '--'}</dd>
         </dl>
       </section>
       <div className="inspector-actions">
@@ -185,10 +186,6 @@ function AnnotationForm({snapshotId, drafts, detail, save}: {
     <label htmlFor="note-text">备注</label>
     <Input.TextArea id="note-text" readOnly={saving || conflict} value={annotation.note} rows={3} maxLength={1000}
       onChange={(event) => change({note: event.target.value})} />
-    <Checkbox disabled={saving || conflict} checked={annotation.ignored}
-      onChange={(event) => change({ignored: event.target.checked})}>
-      在待解释列表中忽略此目录
-    </Checkbox>
     <Button htmlType="submit" disabled={conflict} loading={saving} type="primary">保存标注</Button>
   </form>;
 }

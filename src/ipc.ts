@@ -5,7 +5,7 @@ export type Purpose = 'program' | 'configuration' | 'user_data' | 'dependency_st
 export type Level = 'strong_evidence' | 'supported' | 'heuristic' | 'conflicting' | 'unknown';
 export type Strategy = 'protected' | 'official_tool_only' | 'manual_review' | 'explain_only';
 export type ApiError = {code: string; detail: string};
-export type Provider = {state: string; sdkLoaded: boolean; version: string | null; folderSize: boolean | null; fileSize: boolean | null; attributes: boolean | null; dbLoaded: boolean | null; instance: string; error: ApiError | null};
+export type Provider = {state: string; sdkLoaded: boolean; version: string | null; folderSize: boolean | null; fileSize: boolean | null; attributes: boolean | null; dateModified: boolean | null; dbLoaded: boolean | null; instance: string; error: ApiError | null};
 export type DriveInfo = {volumeId: string; scope: string; letter: string; label: string; driveType: 'fixed' | 'removable' | 'network' | 'other'; totalBytes: string | null; freeBytes: string | null; usedBytes: string | null};
 export type Snapshot = {volumeId: string; id: number; scope: string; started: number; finished: number | null; source: string; state: string; count: number; revision: number; sizeIndexed: boolean; attributesIndexed: boolean; current: boolean; volumeTotalBytes: string | null; volumeUsedBytes: string | null; sizeSource: 'everything_folder_index' | 'everything_file_rollup' | 'none'; missingSizeCount: number};
 export type SnapshotChange = {key: string; name: string; beforeBytes: string | null; afterBytes: string | null;
@@ -18,8 +18,8 @@ export type SnapshotComparison = {
     ownerChanged: number; ambiguousPath: number};
 };
 export type SizeState = 'indexed' | 'rolled_up' | 'partial' | 'not_indexed';
-export type FileSort = 'SIZE_DESC' | 'SIZE_ASC' | 'NAME_ASC' | 'NAME_DESC';
-export type FileEntry = {name: string; path: string; bytes: string | null; sizeState: SizeState; attributes: number | null; attribution: Attribution};
+export type FileSort = 'SIZE_DESC' | 'SIZE_ASC' | 'NAME_ASC' | 'NAME_DESC' | 'DATE_MODIFIED_DESC' | 'DATE_MODIFIED_ASC';
+export type FileEntry = {name: string; path: string; bytes: string | null; sizeState: SizeState; attributes: number | null; modified: number | null; attribution: Attribution};
 export type FileSelection = {parentId: number | null; sort: FileSort; offset: number; path: string};
 export type FilePage = {parentPath: string; totalCount: number; pageBytes: string | null; rows: FileEntry[]; nextOffset: number | null};
 export type Job = {id: number; kind: string; state: string; scope: string | null; started: number; finished: number | null; snapshotId: number | null; downloaded: number; listedTotal: number | null; firstBatchMs: number | null; error: ApiError | null};
@@ -36,13 +36,13 @@ export type Attribution = {
   systemScope: SystemScope; junkClass: JunkClass; deletability: Deletability; riskLevel: RiskLevel; softwareCategory: SoftwareCategory;
   summary: string; impact: string; precondition: string | null;
 };
-export type Directory = {pathEvidence: boolean; id: number; parentId: number | null; parentBytes: string | null; name: string; path: string; bytes: string | null; sizeState: SizeState; attributes: number | null; hasChildren: boolean; attribution: Attribution};
+export type Directory = {pathEvidence: boolean; id: number; parentId: number | null; parentBytes: string | null; name: string; path: string; bytes: string | null; sizeState: SizeState; attributes: number | null; modified: number | null; hasChildren: boolean; attribution: Attribution};
 export type Annotation = {note: string; owner: string; purpose: Purpose | null; ignored: boolean};
 export type SavedAnnotation = {annotation: Annotation; revision: number; observed: number; needsConfirmation: boolean};
 export type Detail = {
   directory: Directory; annotation: SavedAnnotation | null; observed: number; access: string;
 };
-export type Sort = 'largest' | 'smallest' | 'name' | 'name_desc' | 'deletability';
+export type Sort = 'largest' | 'smallest' | 'name' | 'name_desc' | 'deletability' | 'newest' | 'oldest';
 export type Unit = 'auto' | 'GB' | 'MB' | 'KB' | 'B';
 export type PercentBasis = 'parent' | 'volume';
 export type AppSettings = {
@@ -102,7 +102,7 @@ export const api = {
   projects: (snapshot: Snapshot) =>
     invoke<{path: string; node: number; count: number; incomplete: boolean; bytes: string | null}[]>('project_usage',
       {snapshotId: snapshot.id, revision: snapshot.revision}),
-  largeFiles: (snapshotId: number) => invoke<[string, string][]>('query_large_files', {snapshotId}),
+  largeFiles: (snapshotId: number) => invoke<[string, string, number | null][]>('query_large_files', {snapshotId}),
   files: (snapshotId: number, nodeId: number | null, sort: FileSort, offset = 0, limit = 200) =>
     invoke<FilePage>('query_directory_files', {snapshotId, nodeId, sort, offset, limit}),
   rollupSizes: (snapshotId: number) => invoke<number>('rollup_sizes_from_everything', {snapshotId}),

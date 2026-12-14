@@ -389,6 +389,7 @@ mod tests {
                     path: r"C:\Windows\System32".into(),
                     bytes: None,
                     attributes: None,
+                    modified: None,
                 }];
                 db::insert(
                     conn,

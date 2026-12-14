@@ -145,15 +145,17 @@ async function seek(selector, value, attribute = '') {
   }, selector, attribute ? value.toLowerCase() : value, attribute), `虚拟表中找不到 ${value}`, 20_000);
 }
 const nameSelector = '.grid-line .row-name';
-async function interactPath(path, expand = false) {
+async function interactPath(path, expand = false, selectOnly = false) {
   await seek(nameSelector, path, 'title');
-  assert(await js((path, expand) => {
+  assert(await js((path, expand, selectOnly) => {
     const name = [...document.querySelectorAll('.row-name')].find((el) => el.title === path);
-    const target = expand ? name?.closest('.grid-line')?.querySelector('.disclosure') : name;
+    const row = name?.closest('.grid-line');
+    const target = selectOnly ? row?.querySelector('.grid-size') :
+      expand ? row?.querySelector('.disclosure') : name;
     if (!target) return false;
     target.click();
     return true;
-  }, path, expand));
+  }, path, expand, selectOnly));
 }
 async function report(snap, nodeId, format) {
   const target = join(output, `验收报告.${format}`);
@@ -285,7 +287,7 @@ try {
       await until(async () => (await text('.size-lead strong')) === expected[unit], '文件详情单位未切换');
     }
   }
-  await interactPath(branch.path);
+  await interactPath(branch.path, false, true);
   await until(async () => (await text('.selected-heading h3')) === branch.name, '目录详情未显示');
   await send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39});
   await until(() => js(() => Boolean(document.querySelector('[data-kind=directory][aria-expanded=true]'))), '键盘未展开分支');
@@ -350,7 +352,6 @@ try {
     await seek(nameSelector, '历史记录 104.log');
     assert(await click('.collapse-all'));
     await interactPath(branch.path, true);
-    await interactPath(branch.path);
     await screenshot('fixture-tree-light.png');
   }
   assert(await click('.panel-toggle'));
@@ -381,8 +382,6 @@ try {
     await until(() => js(() => Boolean(document.querySelector('.catalog-list button:enabled'))), '软件清单未显示');
     assert(await click('.catalog-list button:enabled'));
     await until(() => text('[role="grid"]'), '关联软件结果未显示');
-    assert(await click('[aria-label="视图"] button', '待解释'));
-    await until(() => js(() => Boolean(document.querySelector('[role="grid"]'))), '待解释视图未切换');
     assert(await click('[aria-label="视图"] button', '目录树'));
     assert(await click('[data-filter=system]'));
     await until(() => js(() => document.querySelectorAll('[role="grid"] .row-name').length > 0), '系统筛选无结果');
@@ -498,7 +497,8 @@ try {
     await screenshot('fixture-files.png');
     test.results.explore = true;
     await send('Emulation.setDeviceMetricsOverride', {width: 760, height: 580, deviceScaleFactor: 1, mobile: false});
-    assert(await click('[aria-label="视图"] button', '软件解释'));
+    assert(await click('.settings-trigger'));
+    await until(() => click('[aria-label="设置分区"] .ant-segmented-item-label', '软件解释'), '软件解释分区未显示');
     await until(() => click('.rule-preview'), '无法展开完整规则说明');
     await until(() => text('.rule-detail'), '规则详情未展示');
     await screenshot('fixture-rule-detail.png');
@@ -519,7 +519,7 @@ try {
     assert(await click('main button, .control-deck button', '项目占用排行'));
     await until(async () => (await text('.ant-modal-body')).includes('快照中没有识别到'), '未展示项目汇总');
     assert(await click('.ant-modal-close'));
-    assert(await click('[aria-label="视图"] button', '设置'));
+    assert(await click('.settings-trigger'));
     await until(() => js(() => Boolean(document.querySelector('[aria-label="定期快照"]'))), '定期快照设置未显示');
     if (scheduled) assert.equal((await invoke('get_settings')).schedule.hours, 6);
   }

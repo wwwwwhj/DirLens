@@ -28,6 +28,7 @@ export const zh = {
   sort: {
     largest: '占用从大到小', smallest: '占用从小到大',
     name: '名称 A→Z', name_desc: '名称 Z→A', deletability: '可清理优先',
+    newest: '修改日期从新到旧', oldest: '修改日期从旧到新',
   } satisfies Record<Sort, string>,
   unit: {auto: '自动', GB: 'GB', MB: 'MB', KB: 'KB', B: 'B'} satisfies Record<Unit, string>,
   percentBasis: {parent: '占父目录', volume: '占磁盘已用'} satisfies Record<PercentBasis, string>,
@@ -138,6 +139,11 @@ export const zh = {
 export const label = (dict: Record<string, string>, value: string) => dict[value] ?? value;
 const dateTime = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium'});
 export const date = (value: number) => dateTime.format(value);
+export function shortDate(value: number | null) {
+  if (value === null) return '--';
+  const d = new Date(value);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 const integer = new Intl.NumberFormat('zh-CN');
 export const count = (value: number | bigint) => integer.format(value);
 const divisors = {GB: 1024n ** 3n, MB: 1024n ** 2n, KB: 1024n, B: 1n};

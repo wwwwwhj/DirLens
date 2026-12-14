@@ -17,7 +17,7 @@ import {Icon, Pill, TreeGrid, WidthHandle, UsageMeter, directoryKey, type Expans
 import {Inspector, type AnnotationDrafts} from './Inspector';
 import {Explore} from './Explore';
 import {GrowthView} from './GrowthView';
-import {RulesManager, ruleDraft} from './RulesManager';
+import {ruleDraft} from './RulesManager';
 import {SettingsPage, defaultSettings} from './SettingsPage';
 import {
   count, date, errorText, formatBytes, formatPercent, label, options, percentHint, percentWidth, zh,
@@ -32,19 +32,13 @@ const navigation = [
   {id: 'directory', text: '目录树', icon: 'tree'},
   {id: 'junk', text: '垃圾与缓存', icon: 'layers'},
   {id: 'software', text: '按软件', icon: 'apps'},
-  {id: 'unknown', text: '待解释', icon: 'info'},
   {id: 'development', text: '开发环境', icon: 'folderOpen'},
   {id: 'explore', text: '空间分析', icon: 'drive'},
   {id: 'growth', text: '快照对比', icon: 'growth'},
 ] as const;
-const maintenance = [
-  {id: 'rules', text: '软件解释', icon: 'rules'},
-  {id: 'settings', text: '设置', icon: 'settings'},
-] as const;
-const navSections = [['浏览与分析', navigation], ['维护与配置', maintenance]] as const;
 type AnalysisTab = typeof navigation[number]['id'];
 type BrowseTab = Exclude<AnalysisTab, 'growth' | 'explore'>;
-type Tab = AnalysisTab | typeof maintenance[number]['id'];
+type Tab = AnalysisTab | 'settings';
 const categories = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'] as const;
 const quickFilters = [
   {id: 'deletable', text: '可清理', view: {deletability: 'deletable'}},
@@ -71,7 +65,9 @@ function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [closeWarning, setCloseWarning] = useState(false);
   const [browseTab, setBrowseTab] = useState<BrowseTab>('directory');
+  const [settingsSection, setSettingsSection] = useState<'general' | 'rules'>('general');
   const [draft, setDraft] = useState<CustomRule>();
+  const [draftSeq, setDraftSeq] = useState(0);
   const [jumpRequest, setJumpRequest] = useState<JumpRequest>();
   const jumpSeq = useRef(0);
   const clearJump = useCallback(() => setJumpRequest(undefined), []);
@@ -241,12 +237,15 @@ function App() {
     label(zh.state, snapshot.state) : snapshots.isPending ? '正在读取采集记录…' :
     snapshots.isError ? '采集记录读取失败' : '尚无采集记录';
   const rollupAvailable = Boolean(snapshot && canRollup(snapshot) && provider.data?.fileSize === true);
-  const browsing = tab !== 'rules' && tab !== 'settings' && tab !== 'growth' && tab !== 'explore';
+  const browsing = tab !== 'settings' && tab !== 'growth' && tab !== 'explore';
   const comparing = tab === 'growth';
   const navigate = (next: Tab) => {
-    if (next !== 'rules' && next !== 'settings' && next !== 'growth' && next !== 'explore') setBrowseTab(next);
-    if (next === 'rules' && tab !== 'rules') setDraft(undefined);
-    if (next === 'settings' && tab !== 'settings') setConnectionRequest(0);
+    if (next !== 'settings' && next !== 'growth' && next !== 'explore') setBrowseTab(next);
+    if (next === 'settings') {
+      setSettingsSection('general');
+      setDraft(undefined);
+      setConnectionRequest(0);
+    }
     setTab(next);
   };
   const refreshSoftware = () => startJob(api.refreshSoftware);
@@ -268,7 +267,9 @@ function App() {
   };
   const diagnose = () => {void provider.refetch(); void drives.refetch();};
   const openConnection = () => {
-    setTab('settings'); setConnectionRequest((request) => request + 1);
+    setSettingsSection('general');
+    setTab('settings');
+    setConnectionRequest((request) => request + 1);
   };
   const reclassify = () => {
     if (snapshot && isCurrent(snapshot)) startJob(() => api.reclassifySnapshot(snapshot.id));
@@ -322,15 +323,13 @@ function App() {
         </div>
         <div className="rail-scroll">
           <nav aria-label="视图" className="rail-nav">
-            {navSections.map(([title, items]) => (
-              <div className="rail-nav-group" key={title} role="group" aria-label={title}>
-                <h2>{title}</h2>
-                {items.map((item) => <button key={item.id} type="button"
-                  aria-current={tab === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
-                  <Icon name={item.icon} /><span>{item.text}</span>
-                </button>)}
-              </div>
-            ))}
+            <div className="rail-nav-group" role="group" aria-label="浏览与分析">
+              <h2>浏览与分析</h2>
+              {navigation.map((item) => <button key={item.id} type="button"
+                aria-current={tab === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
+                <Icon name={item.icon} /><span>{item.text}</span>
+              </button>)}
+            </div>
           </nav>
           <section className="drive-section" aria-label="驱动器">
             <h2>驱动器</h2>
@@ -359,10 +358,18 @@ function App() {
             <span className="status-dot" data-ready={ready} data-live={provider.data?.state === 'ready'} aria-hidden="true" />
             <span>{connectionLabel}</span>
           </button>
-          <button className="icon-button theme-toggle" aria-label="切换深色模式" aria-pressed={dark} disabled={!preferences.data}
-            title={dark ? '切换浅色模式' : '切换深色模式'} onClick={() => changeSettings({theme: dark ? 'light' : 'dark'})}>
-            <span className="theme-icons"><Icon name="moon" /><Icon name="sun" /></span>
-          </button>
+          <div className="rail-bottom-actions">
+            <button className="icon-button theme-toggle" aria-label="切换深色模式" aria-pressed={dark} disabled={!preferences.data}
+              title={dark ? '切换浅色模式' : '切换深色模式'} onClick={() => changeSettings({theme: dark ? 'light' : 'dark'})}>
+              <span className="theme-icons"><Icon name="moon" /><Icon name="sun" /></span>
+            </button>
+            <button type="button" className="icon-button settings-trigger" aria-label="设置" title="设置"
+              aria-current={tab === 'settings' ? 'page' : undefined}
+              aria-pressed={tab === 'settings'}
+              onClick={() => navigate('settings')}>
+              <Icon name="settings" />
+            </button>
+          </div>
         </div>
       </aside>
       <div className="workbench">
@@ -374,7 +381,7 @@ function App() {
         <header className="work-header" data-tauri-drag-region="deep">
           {collapsed && sidebarToggle}
           <div className="workspace-title" data-tauri-drag-region="deep">
-            <h1>{[...navigation, ...maintenance].find((item) => item.id === tab)?.text}</h1>
+            <h1>{tab === 'settings' ? '设置' : navigation.find((item) => item.id === tab)?.text}</h1>
             <div className="workspace-caption"><strong className="scope-pill numbers">{scope}</strong>
               <span className="snapshot-caption" title={comparing ? undefined : snapshotState}>{comparing ?
                 `${count(snapshots.data?.filter((item) => item.state === 'complete' && item.volumeId !== '').length ?? 0)} 份完整快照` :
@@ -436,9 +443,11 @@ function App() {
           run={run} refresh={refreshSoftware} directoryTab={() => navigate('directory')}
           jumpRequest={jumpRequest} clearJump={clearJump}
           reportTarget={reportTarget} restorePanelFocus={() => panelToggle.current?.focus({preventScroll: true})}
-          success={success} maintain={(item, fromUnexplained) => {
-            setDraft(ruleDraft(item, fromUnexplained));
-            setTab('rules');
+          success={success} maintain={(item) => {
+            setDraft(ruleDraft(item));
+            setDraftSeq((n) => n + 1);
+            setSettingsSection('rules');
+            setTab('settings');
           }} />}
         {tab === 'explore' && (snapshot?.state === 'complete' ?
           <Explore key={snapshot.id} snapshot={snapshot} snapshots={snapshots.data ?? []}
@@ -464,9 +473,10 @@ function App() {
             navigate('software');
             setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId, softwareId});
           }} />}
-        {tab === 'rules' && <RulesManager initial={draft} active={active} canReclassify={isCurrent(snapshot)}
-          reclassify={reclassify} run={run} success={success} />}
-        {tab === 'settings' && <SettingsPage drive={currentDrive} latest={latest} attempt={lastAttempt.current}
+        {tab === 'settings' && <SettingsPage section={settingsSection}
+          onSectionChange={(next) => {setSettingsSection(next); if (next === 'general') setDraft(undefined);}}
+          ruleDraft={draft} ruleDraftSeq={draftSeq} run={run} success={success}
+          drive={currentDrive} latest={latest} attempt={lastAttempt.current}
           paused={!ready ? '等待 Everything 就绪' : active ? '正在执行其他任务' :
             snapshot && !isCurrent(snapshot) ? '当前为只读快照' : undefined}
           draftCount={pendingDrafts().length} review={() => setReviewDrafts(true)} settings={settings} change={changeSettings}
@@ -559,7 +569,7 @@ type WorkspaceProps = {
   directoryTab: () => void; success: (message: string) => void;
   jumpRequest?: JumpRequest; clearJump: () => void;
   reportTarget: HTMLElement | null; restorePanelFocus: () => void;
-  maintain: (item: GridItem, fromUnexplained?: boolean) => void;
+  maintain: (item: GridItem) => void;
 };
 function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, active, settings, settingsLoaded,
   changeSettings, volumeUsed, run, refresh, directoryTab, jumpRequest, clearJump, reportTarget, restorePanelFocus,
@@ -569,7 +579,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const showFiles = settings.showFiles && isCurrent(snapshot);
   const [selected, setSelected] = useState<GridItem>();
   const [sortChoice, setSortChoice] = useState<Partial<Record<BrowseTab, Sort>>>({});
-  const sort = sortChoice[tab] ?? ((tab === 'unknown' || tab === 'development') ? 'largest' : settings.defaultSort);
+  const sort = sortChoice[tab] ?? (tab === 'development' ? 'largest' : settings.defaultSort);
   const [selectionTab, setSelectionTab] = useState(tab);
   const [selectionSort, setSelectionSort] = useState(sort);
   // 导出和打开目录都依赖当前选中项，切换结果集时不能沿用上一页的目录。
@@ -628,8 +638,6 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     setPurpose(null);
     setSelected(undefined);
   }, []);
-  const [groupUnexplained, setGroupUnexplained] = useState(true);
-  const [unexplainedSoftware, setUnexplainedSoftware] = useState<{value: string; label: string}>();
   const [report, setReport] = useState<{item?: GridItem; all: boolean}>();
   if (report?.item?.kind === 'file' && !showFiles) setReport(undefined);
   const [exporting, setExporting] = useState(false);
@@ -659,29 +667,18 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     queryFn: () => api.projects(snapshot),
     enabled: visible && tab === 'development' && projectsOpen && snapshot.state === 'complete',
   });
-  const mode = tab === 'development' ? 'development' : tab === 'junk' ? 'junk' : tab === 'unknown' ? 'unexplained' : 'all';
+  const mode = tab === 'development' ? 'development' : tab === 'junk' ? 'junk' : 'all';
   const view: View = {
     ...branchView(hierarchical ? focus?.id ?? null : null), search: term, sort,
     mode: hierarchical ? 'branch' : mode, software: tab === 'software' ? software : null,
     ...(tab === 'development' ? {purpose: devPurpose} : {}),
     ...(tab === 'software' ? {purpose: selectedPurpose} : {}),
-    ...(tab === 'unknown' && groupUnexplained ? {groupUnexplained: true} : {}),
-    ...(tab === 'unknown' && unexplainedSoftware ? {unexplainedSoftware: unexplainedSoftware.value} : {}),
     ...filters.find((item) => item.id === filter)?.view,
   };
-  const groupView: View = {...view, sort: 'name', groupUnexplained: undefined, unexplainedSoftware: undefined};
-  const unexplainedGroups = useQuery({
-    queryKey: ['unexplained-software', snapshot?.id, snapshot?.revision, groupView],
-    queryFn: () => api.unexplainedSoftware(snapshot!, groupView),
-    enabled: Boolean(snapshot && visible && tab === 'unknown'),
-  });
   const detailId = selected?.kind === 'directory' ? selected.entry.id : null;
   const detail = useQuery({queryKey: ['detail', snapshot?.id, detailId, snapshot?.revision],
     queryFn: () => api.detail(snapshot!.id, detailId!),
-    enabled: Boolean(snapshot && visible && (showInspector || tab === 'unknown') && detailId !== null)});
-  const detailedDirectory = detail.data?.directory;
-  const draftUnexplained = selected?.kind === 'directory' && detailedDirectory?.id === selected.entry.id ?
-    () => maintain({...selected, entry: detailedDirectory}, true) : undefined;
+    enabled: Boolean(snapshot && visible && showInspector && detailId !== null)});
   const fileParentId = selected?.kind === 'file' ? selected.parentId : null;
   const fileParent = useQuery({
     queryKey: ['detail', snapshot?.id, fileParentId, snapshot?.revision],
@@ -757,7 +754,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const reportingFile = !wholeReport && reportItem?.kind === 'file';
   const clearFilter = () => {
     setSelected(undefined);
-    setPurpose(null); setDevPurpose(null); setQuick(undefined); setSearch(''); setTerm(''); setUnexplainedSoftware(undefined);
+    setPurpose(null); setDevPurpose(null); setQuick(undefined); setSearch(''); setTerm('');
   };
   type Place = {
     directory?: Directory; target?: Directory; search?: string; filter?: Filter;
@@ -783,7 +780,6 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     setSearch(place.search ?? '');
     setTerm(place.search ?? '');
     setQuick(place.filter ? {tab: 'directory', value: place.filter} : undefined);
-    setUnexplainedSoftware(undefined);
     const item = place.target ?? (place.search || place.filter ? undefined : place.directory);
     setSelected(item ? selectDirectory(item) : undefined);
     setReveal(place.target?.id === place.directory?.id ? undefined : place.target);
@@ -848,7 +844,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     {key: 'name', label: '复制名称', onClick: () => copyText(item.entry.name)},
     {key: 'path', label: '复制完整路径', onClick: () => copyText(item.kind === 'directory' ? fullDirectory(item.entry).then((entry) => entry.path) : item.entry.path)},
     {key: 'summary', label: '复制用途说明', onClick: () => copyText(item.entry.attribution.summary)},
-    ...(item.kind === 'directory' ? [{key: 'rule', label: '编写目录规则', onClick: () => void run(async () => maintain({...item, entry: await fullDirectory(item.entry)}, tab === 'unknown'))}] : []),
+    ...(item.kind === 'directory' ? [{key: 'rule', label: '编写目录规则', onClick: () => void run(async () => maintain({...item, entry: await fullDirectory(item.entry)}))}] : []),
   ];
   const focusedDirectory = focused.data?.directory ?? focus;
   const located = hierarchical && focusedDirectory ? selectDirectory(focusedDirectory) : inspected;
@@ -955,7 +951,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
           {visibleFilters.map((item) => <button key={item.id} data-filter={item.id}
             className="filter-chip" aria-pressed={filter === item.id}
             onClick={() => chooseFilter(item.id)}>{item.text}</button>)}
-          {(filter || search || (tab === 'development' && devPurpose) || (tab === 'software' && selectedPurpose) || (tab === 'unknown' && unexplainedSoftware)) && <button className="clear-filter" onClick={clearFilter}>
+          {(filter || search || (tab === 'development' && devPurpose) || (tab === 'software' && selectedPurpose)) && <button className="clear-filter" onClick={clearFilter}>
             清除筛选
           </button>}
         </div>
@@ -978,23 +974,9 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
         showFiles={showFiles} canFetchFiles={visible && ready && !active} expanded={expanded} toggle={toggle}
         selected={selected} select={setSelected} clearSelection={clearSelection} unit={unit} basis={basis} used={volumeUsed}
         focus={focusedDirectory} sortBy={sortBy} enter={jump} back={goBack}
-        unexplained={tab === 'unknown' ? {
-          group: (group) => {setGroupUnexplained(group); setSelected(undefined);}, draft: draftUnexplained,
-          software: unexplainedSoftware,
-          chooseSoftware: (group) => {setUnexplainedSoftware(group); setSelected(undefined);},
-          softwareOptions: (unexplainedGroups.data ?? []).map(([value, name]) => ({
-            value, label: value === 'unknown' ? '归属不明' : value === 'conflicting' ? '归属冲突' : name,
-          })),
-          softwareLoading: unexplainedGroups.isFetching,
-          softwareRetry: unexplainedGroups.isError ? () => void unexplainedGroups.refetch() : undefined,
-          issue: detail.error ? errorText(detail.error) : undefined,
-          retry: () => void detail.refetch(),
-          pending: detail.isFetching,
-        } : undefined}
         empty={tab === 'software' && software === null ?
           '选择一项软件查看关联目录' : hierarchical ? '当前范围没有可显示的目录或文件' :
             tab === 'development' ? '没有匹配的开发工具、依赖仓库或构建产物' :
-            tab === 'unknown' ? (term || filter || unexplainedSoftware ? '没有符合筛选条件的待解释目录' : '当前快照没有待解释目录') :
               '没有符合条件的目录'} />
     </main>
     <div className="inspector-shell" inert={!showInspector}>
@@ -1011,7 +993,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
             changeSettings({inspectorOpen: false});
           }
         }}
-        drafts={annotationDrafts} save={save} openDirectory={openDirectory} maintain={tab === 'unknown' ? draftUnexplained : maintain}
+        drafts={annotationDrafts} save={save} openDirectory={openDirectory} maintain={maintain}
         focus={() => {
           if (selected?.kind === 'directory') jump(detail.data?.directory ?? selected.entry);
         }} /> : <div id="details" hidden />}

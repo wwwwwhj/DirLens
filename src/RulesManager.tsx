@@ -1,5 +1,5 @@
 import {Button, Checkbox, Input, Modal, Select, Segmented, Switch, Table} from 'antd';
-import {useMemo, useState, type ReactNode} from 'react';
+import {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, type Attribution, type BuiltinRuleView, type CustomRule, type SoftwareCategory} from './ipc';
 import {Icon, Pill, type GridItem} from './Inventory';
@@ -36,8 +36,8 @@ type RuleRow = {
 };
 const custom = (rule: RuleRow['rule']): rule is CustomRule => 'matchType' in rule;
 
-export function RulesManager({initial, active, canReclassify, reclassify, run, success}: {
-  initial?: CustomRule; active: boolean; canReclassify: boolean; reclassify: () => void;
+export function RulesManager({embedded, initial, active, canReclassify, reclassify, run, success}: {
+  embedded?: boolean; initial?: CustomRule; active: boolean; canReclassify: boolean; reclassify: () => void;
   run: (work: () => Promise<unknown>) => Promise<void>; success: (text: string) => void;
 }) {
   const client = useQueryClient();
@@ -50,6 +50,9 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
   const [editor, setEditor] = useState<{rule: CustomRule; hint?: string} | undefined>(
     initial ? {rule: initial} : undefined,
   );
+  useEffect(() => {
+    if (initial) setEditor({rule: initial});
+  }, [initial]);
   const [deleting, setDeleting] = useState<CustomRule>();
   const [working, setWorking] = useState(false);
   const [transfer, setTransfer] = useState<'import' | 'export'>();
@@ -104,7 +107,7 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  return <main className="maintenance rules-page rules-view" aria-label="软件解释维护">
+  const content = <>
     <div className="rules-toolbar">
       <div className="rules-tools">
         <Input className="search rules-search" prefix={<Icon name="search" />} allowClear
@@ -227,7 +230,9 @@ export function RulesManager({initial, active, canReclassify, reclassify, run, s
         onChange={(event) => setJson(event.target.value)} />
       {problem && <p role="alert" className="notice rule-issue">{problem}</p>}
     </Modal>}
-  </main>;
+  </>;
+  return embedded ? <div className="rules-view rules-embedded" role="region" aria-label="软件解释维护">{content}</div> :
+    <main className="maintenance rules-page rules-view" aria-label="软件解释维护">{content}</main>;
 }
 
 function PathTester() {

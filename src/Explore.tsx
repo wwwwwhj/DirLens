@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {Button, Checkbox, Input, Segmented, Select, Table} from 'antd';
 import {useQuery} from '@tanstack/react-query';
 import {api, branchView, type Directory, type Snapshot, type Unit} from './ipc';
-import {date, errorText, formatBytes, zh} from './zh';
+import {date, errorText, formatBytes, shortDate, zh} from './zh';
 
 type Props = {
   snapshot: Snapshot; snapshots: Snapshot[]; unit: Unit; active: boolean;
@@ -173,11 +173,11 @@ function LargeFiles({snapshot, unit, active, directory}: Props) {
     enabled: live && !active, queryFn: () => api.largeFiles(snapshot.id)});
   if (!live) return <p>文件来自实时索引，请切换到当前完整快照。</p>;
   const counts = new Map<string, number>();
-  const files = (query.data ?? []).map(([path, bytes]) => {
+  const files = (query.data ?? []).map(([path, bytes, modified]) => {
     counts.set(bytes, (counts.get(bytes) ?? 0) + 1);
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
     const kind = types.find(([, list]) => list.split(' ').includes(ext))?.[0] ?? '其他';
-    return {path, bytes, kind};
+    return {path, bytes, modified, kind};
   });
   const groups = [...counts].filter(([, count]) => count > 1);
   const rows = files.filter(file => (!same || !groupBytes || file.bytes === groupBytes) && (type === '全部类型' || file.kind === type) &&
@@ -260,6 +260,11 @@ function LargeFiles({snapshot, unit, active, directory}: Props) {
           }},
           {title: '类型', dataIndex: 'kind', width: 105},
           {title: '逻辑大小', width: 108, render: (_, row) => formatBytes(row.bytes, unit)},
+          {title: '修改日期', width: 100, render: (_, row) => (
+            <span className="numbers" title={row.modified !== null ? date(row.modified) : undefined}>
+              {shortDate(row.modified)}
+            </span>
+          )},
           {title: '同大小', width: 78, render: (_, row) => counts.get(row.bytes)},
         ]} />}
   </>;

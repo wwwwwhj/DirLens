@@ -85,7 +85,7 @@ pub async fn project_usage(
 pub async fn query_large_files(
     service: State<'_, Service>,
     snapshot_id: i64,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, Option<i64>)>> {
     let service = service.inner().clone();
     background(move || service.large_files(snapshot_id)).await
 }

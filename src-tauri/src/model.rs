@@ -57,6 +57,7 @@ pub struct ProviderStatus {
     pub folder_size: Option<bool>,
     pub file_size: Option<bool>,
     pub attributes: Option<bool>,
+    pub date_modified: Option<bool>,
     pub db_loaded: Option<bool>,
     pub instance: &'static str,
     pub error: Option<Error>,
@@ -70,6 +71,7 @@ impl ProviderStatus {
             folder_size: None,
             file_size: None,
             attributes: None,
+            date_modified: None,
             db_loaded: None,
             instance: "default",
             error: None,
@@ -93,6 +95,7 @@ pub struct NativeRow {
     pub path: PathBuf,
     pub bytes: Option<i64>,
     pub attributes: Option<u32>,
+    pub modified: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +145,7 @@ pub struct Directory {
     pub bytes: Option<String>,
     pub size_state: &'static str,
     pub attributes: Option<u32>,
+    pub modified: Option<i64>,
     pub has_children: bool,
     pub attribution: Attribution,
 }
@@ -152,6 +156,8 @@ pub enum FileSort {
     SizeAsc,
     NameAsc,
     NameDesc,
+    DateModifiedDesc,
+    DateModifiedAsc,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +167,7 @@ pub struct FileEntry {
     pub bytes: Option<String>,
     pub size_state: &'static str,
     pub attributes: Option<u32>,
+    pub modified: Option<i64>,
     pub attribution: Attribution,
 }
 #[derive(Debug, Serialize)]

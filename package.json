@@ -1,6 +1,6 @@
 {
   "name": "dir-lens",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "scripts": {"dev": "vite", "typecheck": "tsc --noEmit", "build": "tsc --noEmit && vite build", "tauri": "tauri"},

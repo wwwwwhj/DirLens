@@ -1,8 +1,9 @@
-import {Button, Modal, Select, Switch} from 'antd';
+import {Button, Modal, Segmented, Select, Switch} from 'antd';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {api, type AppSettings, type DataDirProposal, type DriveInfo, type Provider, type Snapshot} from './ipc';
+import {api, type AppSettings, type CustomRule, type DataDirProposal, type DriveInfo, type Provider, type Snapshot} from './ipc';
 import {Icon} from './Inventory';
+import {RulesManager} from './RulesManager';
 import {count, date, errorText, formatBytes, label, options, zh} from './zh';
 
 export const defaultSettings: AppSettings = {
@@ -10,8 +11,12 @@ export const defaultSettings: AppSettings = {
   showFiles: true, inspectorOpen: true, snapshotsPerDrive: 3, autoRollupSizes: true, pathSoftwareInference: true,
 };
 
-export function SettingsPage({drive, latest, attempt, paused, draftCount, review, settings, change, loaded, saving, issue, retry, provider, providerIssue, diagnosing,
+export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq, run, success,
+  drive, latest, attempt, paused, draftCount, review, settings, change, loaded, saving, issue, retry, provider, providerIssue, diagnosing,
   diagnose, connectionRequest, active, fixture, canReclassify, refreshSoftware, reclassify, history, remove, clear}: {
+  section: 'general' | 'rules'; onSectionChange: (section: 'general' | 'rules') => void;
+  ruleDraft?: CustomRule; ruleDraftSeq: number;
+  run: (work: () => Promise<unknown>) => Promise<void>; success: (text: string) => void;
   attempt?: {enabledAt: number; time: number}; paused?: string; draftCount: number; review: () => void;
   drive?: DriveInfo; latest?: Snapshot; settings: AppSettings; change: (patch: Partial<AppSettings>) => void; loaded: boolean;
   saving: boolean; issue?: string; retry: () => void; provider?: Provider; providerIssue?: string; diagnosing: boolean;
@@ -76,13 +81,19 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
     finally {setMigrating(false);}
   };
   useEffect(() => {
-    if (connectionRequest) connection.current?.scrollIntoView({block: 'start'});
-  }, [connectionRequest]);
+    if (section === 'general' && connectionRequest) connection.current?.scrollIntoView({block: 'start'});
+  }, [section, connectionRequest]);
   const indexed = (value?: boolean | null) => value == null ? '未知' : value ? '已索引' : '未索引';
   const connectionTone = providerIssue ? 'error' : !provider || ['loading', 'busy'].includes(provider.state) ? 'pending' :
     ['ready', 'fixture'].includes(provider.state) ? 'ready' : 'error';
-  return <main className="maintenance settings-page settings-view" aria-label="应用设置">
+  return <main className="maintenance settings-page settings-view" data-section={section} aria-label="应用设置">
     <div className="maintenance-content">
+      <div className="settings-tabs">
+        <Segmented<'general' | 'rules'> aria-label="设置分区" value={section} onChange={onSectionChange}
+          options={[{label: '常规设置', value: 'general'}, {label: '软件解释', value: 'rules'}]} />
+      </div>
+      {section === 'rules' ? <RulesManager key={ruleDraftSeq} embedded initial={ruleDraft} active={active}
+        canReclassify={canReclassify} reclassify={reclassify} run={run} success={success} /> : <>
       {data.data?.settingsBackup && <p role="status" className="notice path">
         原设置无法读取，已恢复默认设置。备份保存在 {data.data.settingsBackup}
       </p>}
@@ -157,6 +168,7 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
           <div><dt>目录大小索引</dt><dd>{indexed(provider?.folderSize)}</dd></div>
           <div><dt>文件大小索引</dt><dd>{indexed(provider?.fileSize)}</dd></div>
           <div><dt>目录属性索引</dt><dd>{indexed(provider?.attributes)}</dd></div>
+          <div><dt>修改日期索引</dt><dd>{indexed(provider?.dateModified)}</dd></div>
           <div><dt>SDK</dt><dd>{!provider ? '--' : provider.sdkLoaded ? '已加载' : '未加载'}</dd></div>
           <div><dt>索引数据库</dt><dd>{provider?.dbLoaded == null ? '未知' : provider.dbLoaded ? '已加载' : '未加载'}</dd></div>
         </dl>
@@ -213,6 +225,7 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
           <span className="secondary">保留本地标注、应用设置与自定义软件规则。</span>
         </div>
       </section>
+      </>}
     </div>
     <Modal title={confirm === 'all' ? '清除分析缓存？' : '移除历史快照？'} open={Boolean(confirm)}
       okText={confirm === 'all' ? '清除缓存' : '移除快照'} cancelText="返回"

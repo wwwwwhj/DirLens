@@ -1,10 +1,10 @@
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {useQueries} from '@tanstack/react-query';
 import {useVirtualizer} from '@tanstack/react-virtual';
-import {Button, Checkbox, Dropdown, Select, type MenuProps} from 'antd';
+import {Dropdown, type MenuProps} from 'antd';
 import {api, type Cursor, type Directory, type FileEntry, type FileSort, type Snapshot, type Sort, type View} from './ipc';
 import {
-  count, errorText, formatBytes, formatPercent, ownerLevel, percentHint, percentWidth, zh, type PercentBasis, type Unit,
+  count, date, errorText, formatBytes, formatPercent, ownerLevel, percentHint, percentWidth, shortDate, zh, type PercentBasis, type Unit,
 } from './zh';
 
 const paths = {
@@ -30,7 +30,7 @@ const paths = {
   back: 'M20 12H5m5-5-5 5 5 5',
   rules: 'M5.5 4h13v16h-13z M9 8h6m-6 4h6m-6 4h4',
   sort: 'M6 8h12l-6 8z',
-  settings: 'M4 6h16 M4 12h16 M4 18h16 M8 3v6 M15 9v6 M10 15v6',
+  settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
 };
 export function Icon({name}: {name: keyof typeof paths}) {
   return <svg className="icon" width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -82,7 +82,7 @@ export function WidthHandle({panel = false}: {panel?: boolean}) {
   const resize = (value?: number) => {
     const el = host();
     if (!el) return;
-    const limit = panel ? Math.min(520, el.clientWidth - 340) : el.clientWidth - 380;
+    const limit = panel ? Math.min(520, el.clientWidth - 340) : el.clientWidth - 480;
     const size = Math.round(Math.max(panel ? 268 : 164, Math.min(value ?? 0, limit)));
     if (value === undefined) el.style.removeProperty(variable);
     else el.style.setProperty(variable, size + 'px');
@@ -100,7 +100,7 @@ export function WidthHandle({panel = false}: {panel?: boolean}) {
     if (!handle?.parentElement || !container) return;
     const observer = new ResizeObserver(() => {
       const min = panel ? 268 : 164;
-      const max = panel ? Math.min(520, container.clientWidth - 340) : container.clientWidth - 380;
+      const max = panel ? Math.min(520, container.clientWidth - 340) : container.clientWidth - 480;
       handle.setAttribute('aria-valuemin', String(min));
       handle.setAttribute('aria-valuemax', String(Math.max(min, max)));
       handle.setAttribute('aria-valuenow', String(Math.max(min, Math.min(max, Math.round(width())))));
@@ -139,9 +139,8 @@ export function parentSize(item: GridItem, scope: string, used: string | null) {
 
 const fileSorts: Record<Sort, FileSort> = {
   largest: 'SIZE_DESC', smallest: 'SIZE_ASC', name: 'NAME_ASC', name_desc: 'NAME_DESC', deletability: 'SIZE_DESC',
+  newest: 'DATE_MODIFIED_DESC', oldest: 'DATE_MODIFIED_ASC',
 };
-
-type SoftwareOption = {value: string; label: string};
 
 type Navigation = {
   menuFor: (item: GridItem) => MenuProps['items'];
@@ -150,15 +149,12 @@ type Navigation = {
 };
 
 export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, view, hierarchical, showFiles, canFetchFiles, expanded, toggle,
-  selected, select, clearSelection, unit, basis, used, empty, focus, scope, sortBy, enter, back, unexplained}: Navigation & {
+  selected, select, clearSelection, unit, basis, used, empty, focus, scope, sortBy, enter, back}: Navigation & {
   snapshot?: Snapshot; rowHeight: number; view: View; hierarchical: boolean; showFiles: boolean;
   canFetchFiles: boolean; expanded: Expansion; toggle: (directory: Directory) => void;
   selected?: GridItem; select: (item: GridItem) => void; clearSelection: () => void; unit: Unit; basis: PercentBasis;
   used: string | null; empty: string; focus?: Directory; scope: string;
   sortBy: (sort: Sort) => void; enter: (entry: Directory) => void; back?: () => void;
-  unexplained?: {group: (grouped: boolean) => void; draft?: () => void; issue?: string;
-    retry: () => void; pending: boolean; software?: SoftwareOption; softwareOptions: SoftwareOption[];
-    chooseSoftware: (option?: SoftwareOption) => void; softwareLoading: boolean; softwareRetry?: () => void};
 }) {
   const root = view.parent;
   const height = hierarchical ? rowHeight : 48;
@@ -339,45 +335,20 @@ export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, vi
       select(refreshed);
     }
   }, [refreshed, selected, select, selectedRoot, settled, clearSelection, reveal, nextTargetPage, finishReveal]);
-  return <>
-    {unexplained && <div className="unexplained-tools" role="group" aria-label="待解释目录选项">
-      <div className="unexplained-software">
-        <label htmlFor="unexplained-software">按软件分组</label>
-        <Select<SoftwareOption> id="unexplained-software" aria-label="按软件分组" size="small"
-          placeholder="全部软件" labelInValue allowClear showSearch={{optionFilterProp: 'label'}}
-          value={unexplained.software} options={unexplained.softwareOptions}
-          onChange={unexplained.chooseSoftware} disabled={!snapshot}
-          loading={unexplained.softwareLoading} notFoundContent={unexplained.softwareLoading ?
-            '正在读取分组…' : unexplained.softwareRetry ? '分组读取失败' : '没有匹配的软件分组'} />
-        {unexplained.softwareRetry &&
-          <Button size="small" onClick={unexplained.softwareRetry}>重试读取分组</Button>}
-      </div>
-      <Checkbox checked={Boolean(view.groupUnexplained)} disabled={!snapshot}
-        onChange={(event) => unexplained.group(event.target.checked)}
-        title="有同类上级时合并子目录；上级大小未知时保留已知大小的子目录">
-        合并同类子目录
-      </Checkbox>
-      {refreshed && unexplained.issue && !unexplained.draft ?
-        <Button className="unexplained-action" size="small" onClick={unexplained.retry} title={unexplained.issue}>重试读取目录</Button> :
-        <Button className="unexplained-action" size="small" icon={<Icon name="rules" />} disabled={!refreshed || !unexplained.draft}
-          loading={Boolean(refreshed && unexplained.pending && !unexplained.draft)}
-          onClick={unexplained.draft}>为选中目录编写规则</Button>}
-    </div>}
-    <VirtualGrid menuFor={menuFor} reveal={reveal} finishReveal={finishReveal} key={JSON.stringify([snapshot?.id, snapshot?.revision, view, hierarchical, height])} rowHeight={height} lines={lines}
-      position={hierarchical ? position : undefined} root={root} pending={Boolean(replay) || results.some((result) => result.isFetching)}
-      hierarchical={hierarchical} selected={selected?.key} select={select} toggle={toggle} unit={unit}
-      basis={basis} used={used} scope={scope} empty={empty} loading={loading} sort={view.sort}
-      sortBy={sortBy} enter={enter} back={back} unexplained={Boolean(unexplained)} />
-  </>;
+  return <VirtualGrid menuFor={menuFor} reveal={reveal} finishReveal={finishReveal} key={JSON.stringify([snapshot?.id, snapshot?.revision, view, hierarchical, height])} rowHeight={height} lines={lines}
+    position={hierarchical ? position : undefined} root={root} pending={Boolean(replay) || results.some((result) => result.isFetching)}
+    hierarchical={hierarchical} selected={selected?.key} select={select} toggle={toggle} unit={unit}
+    basis={basis} used={used} scope={scope} empty={empty} loading={loading} sort={view.sort}
+    sortBy={sortBy} enter={enter} back={back} />;
 }
 
 function VirtualGrid({menuFor, reveal: target, finishReveal, lines, rowHeight, position, root, pending, hierarchical, selected, select, toggle, unit, basis, used, scope,
-  empty, loading, sort, sortBy, enter, back, unexplained}: Navigation & {
+  empty, loading, sort, sortBy, enter, back}: Navigation & {
   rowHeight: number; position?: {current: TreePosition | null}; root: number | null; pending: boolean;
   lines: Line[]; hierarchical: boolean; selected?: string; select: (item: GridItem) => void;
   toggle: (directory: Directory) => void; unit: Unit; basis: PercentBasis; used: string | null;
   scope: string; empty: string; loading: boolean; sort: Sort; sortBy: (sort: Sort) => void;
-  enter: (entry: Directory) => void; back?: () => void; unexplained: boolean;
+  enter: (entry: Directory) => void; back?: () => void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
@@ -518,14 +489,16 @@ function VirtualGrid({menuFor, reveal: target, finishReveal, lines, rowHeight, p
   };
   return <div ref={grid} className="treegrid" data-height={rowHeight} role={hierarchical ? 'treegrid' : 'grid'}
     aria-label={hierarchical ? '目录与文件树' : '目录结果'} aria-rowcount={loading ? 1 : lines.length + 1}
-    aria-colcount={4} aria-activedescendant={!loading && activeInView ? `grid-line-${active}` : undefined}
+    aria-colcount={5} aria-activedescendant={!loading && activeInView ? `grid-line-${active}` : undefined}
     tabIndex={0} onKeyDown={keydown}>
     <div role="row" aria-rowindex={1} className="grid-head grid-columns">
       <SortHeader resizable title="名称" direction={sort === 'name' ? 'ascending' : sort === 'name_desc' ? 'descending' : undefined}
         action={() => sortBy(sort === 'name' ? 'name_desc' : 'name')} />
       <SortHeader title="占用与占比" direction={sort === 'smallest' ? 'ascending' : sort === 'largest' ? 'descending' : undefined}
         action={() => sortBy(sort === 'largest' ? 'smallest' : 'largest')} />
-      <span role="columnheader">{unexplained ? '待解释原因' : '所属软件 / 作用'}</span>
+      <span role="columnheader">所属软件 / 作用</span>
+      <SortHeader title="修改日期" direction={sort === 'oldest' ? 'ascending' : sort === 'newest' ? 'descending' : undefined}
+        action={() => sortBy(sort === 'newest' ? 'oldest' : 'newest')} />
       <SortHeader title="可删除性" direction={sort === 'deletability' ? 'other' : undefined}
         action={() => sortBy('deletability')} />
     </div>
@@ -565,11 +538,11 @@ function VirtualGrid({menuFor, reveal: target, finishReveal, lines, rowHeight, p
                 }
               }}>
               {item ? <GridCells line={{...line, item}} hierarchical={hierarchical} unit={unit}
-                basis={basis} used={used} scope={scope} guides={guides} unexplained={unexplained}
+                basis={basis} used={used} scope={scope} guides={guides}
                 select={() => activate(() => select(item))}
                 enter={() => {if (item.kind === 'directory') enter(item.entry);}}
-                toggle={() => activate(() => {if (item.kind === 'directory') expandOrClose(line, item.entry);})} /> :
-                !('item' in line) && <div role="gridcell" aria-colspan={4} className="grid-marker">
+                toggle={() => activate(() => {if (item.kind === 'directory') {select(item); expandOrClose(line, item.entry);}})} /> :
+                !('item' in line) && <div role="gridcell" aria-colspan={5} className="grid-marker">
                   {guides}{line.action ?
                     <button tabIndex={-1} onClick={() => activate(line.action!)}>{line.label}</button> :
                     <span role="status">{line.label}</span>}
@@ -593,7 +566,7 @@ function GridLoading() {
     <p role="status">正在读取目录…</p>
     <div className="grid-skeleton" aria-hidden="true">
       {[0, 1, 2, 3].map((row) => <div className="grid-skeleton-row grid-columns" key={row}>
-        <span /><span /><span /><span />
+        <span /><span /><span /><span /><span />
       </div>)}
     </div>
   </div>;
@@ -617,10 +590,10 @@ function Guides({chain, highlighted}: {chain: {key: string}[]; highlighted: Set<
   </span> : null;
 }
 
-function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle, guides, enter, unexplained}: {
+function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle, guides, enter}: {
   line: Line & {item: GridItem}; hierarchical: boolean; unit: Unit; basis: PercentBasis;
   used: string | null; scope: string; select: () => void; toggle: () => void;
-  guides: ReactNode; enter: () => void; unexplained: boolean;
+  guides: ReactNode; enter: () => void;
 }) {
   const {item} = line;
   const {entry} = item;
@@ -630,8 +603,6 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
   const percentage = formatPercent(entry.bytes, total);
   const basisLabel = basis === 'parent' ? '父目录' : '磁盘已用';
   const owner = attribution.candidates[0];
-  const reason = attribution.ownerLevel === 'conflicting' ? '归属冲突' :
-    attribution.ownerLevel === 'unknown' ? '归属不明' : '用途待解释';
   const ownerNames = attribution.candidates.map(({name}) => name).join('、');
   const system = attribution.systemScope === 'system_core' || attribution.systemScope === 'system_component';
   const highlight = ['junk', 'suspected_junk', 'rebuildable_cache', 'log_temp'].includes(attribution.junkClass);
@@ -645,19 +616,23 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
   return <>
     <div role="gridcell" className="grid-name" onClick={select}>
       {guides}
-      {hierarchical && line.expanded !== undefined ? <button className="disclosure" tabIndex={-1}
+      {hierarchical && line.expanded !== undefined ? <button type="button" className="disclosure" tabIndex={-1}
         data-tree-action aria-label={`${line.expanded ? '收起' : '展开'} ${entry.name}`} aria-expanded={line.expanded}
-        title="单击展开或收起，双击目录名称进入"
-        onClick={(event) => {event.stopPropagation(); if (event.detail < 2) toggle();}}>
-        <Icon name="chevron" /><Icon name={line.expanded ? 'folderOpen' : 'folder'} />
+        onClick={(event) => {event.stopPropagation(); toggle();}}>
+        <span className="disclosure-chevron" title={line.expanded ? '收起' : '展开'}><Icon name="chevron" /></span>
+        <Icon name={line.expanded ? 'folderOpen' : 'folder'} />
+        <span className="row-name" title={entry.path}>
+          <strong>{entry.name}</strong>
+          {subtitle && <small>{subtitle}</small>}
+        </span>
       </button> : <>
         {hierarchical && <span className="disclosure-gap" />}
         <Icon name={item.kind === 'directory' ? 'folder' : 'file'} />
+        <button type="button" className="row-name" tabIndex={-1} title={entry.path}>
+          <strong>{entry.name}</strong>
+          {subtitle && <small>{subtitle}</small>}
+        </button>
       </>}
-      <button className="row-name" tabIndex={-1} title={entry.path}>
-        <strong>{entry.name}</strong>
-        {subtitle && <small>{subtitle}</small>}
-      </button>
       {hierarchical && missingParent && <Pill value="unknown">父目录未收录</Pill>}
       {system ? <Pill value={attribution.systemScope}>系统</Pill> :
         highlight && <Pill value={attribution.junkClass}>{zh.junkClass[attribution.junkClass]}</Pill>}
@@ -675,16 +650,15 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
       <UsageMeter part={entry.bytes} total={total} label={basisLabel} />
     </div>
     <div role="gridcell" className="grid-owner" title={attribution.summary} onClick={select}>
-      {unexplained ? <>
-        <strong>{reason}</strong>
-        {ownerNames && <small title={ownerNames}>{ownerNames}</small>}
-      </> : <>
-        <div className="owner-name" data-unknown={!owner && attribution.purpose === 'unknown'}>
-          <strong title={ownerNames}>{owner?.name ?? (attribution.purpose === 'unknown' ? '未识别' : zh.purpose[attribution.purpose])}</strong>
-          {owner && <span className="owner-level">{ownerLevel(attribution.ownerLevel, owner.id, item.kind === 'directory' ? item.entry.pathEvidence : attribution.evidence.some(({kind}) => kind === 'path_software'))}</span>}
-        </div>
-        {hasContext && <small title={attribution.summary}>{attribution.summary}</small>}
-      </>}
+      <div className="owner-name" data-unknown={!owner && attribution.purpose === 'unknown'}>
+        <strong title={ownerNames}>{owner?.name ?? (attribution.purpose === 'unknown' ? '未识别' : zh.purpose[attribution.purpose])}</strong>
+        {owner && <span className="owner-level">{ownerLevel(attribution.ownerLevel, owner.id, item.kind === 'directory' ? item.entry.pathEvidence : attribution.evidence.some(({kind}) => kind === 'path_software'))}</span>}
+      </div>
+      {hasContext && <small title={attribution.summary}>{attribution.summary}</small>}
+    </div>
+    <div role="gridcell" className="grid-date numbers"
+      title={entry.modified !== null ? date(entry.modified) : '修改日期未索引'} onClick={select}>
+      {shortDate(entry.modified)}
     </div>
     <div role="gridcell" className="grid-advice" onClick={select}>
       <Pill value={attribution.deletability}>{zh.deletability[attribution.deletability]}</Pill>

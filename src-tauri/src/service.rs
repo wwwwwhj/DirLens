@@ -124,6 +124,7 @@ impl Service {
             let mut status = ProviderStatus::new("fixture");
             status.folder_size = Some(false);
             status.file_size = Some(true);
+            status.date_modified = Some(true);
             status
         } else {
             self.sdk.status()
@@ -326,6 +327,7 @@ impl Service {
         }
         let size = status.folder_size == Some(true);
         let attrs = status.attributes == Some(true);
+        let date_modified = status.date_modified == Some(true);
         let source = if self.fixture {
             "测试数据（合成）"
         } else {
@@ -366,8 +368,14 @@ impl Service {
             let mut batch = if self.fixture {
                 fixture(scope, offset)
             } else {
-                self.sdk
-                    .query(Path::new(scope), offset, size, attrs, cancel.clone())?
+                self.sdk.query(
+                    Path::new(scope),
+                    offset,
+                    size,
+                    attrs,
+                    date_modified,
+                    cancel.clone(),
+                )?
             };
             let next = next_page_end(end, offset, &batch);
             let limited = limit_inventory_page(offset, &mut batch, db::MAX_ROWS);
@@ -503,7 +511,7 @@ impl Service {
             || !paths.iter().all(|path| {
                 !path.contains('�')
                     && path.matches(':').count() == 1
-                    && indexed.iter().any(|(p, n)| p == path && n == &bytes)
+                    && indexed.iter().any(|(p, n, _)| p == path && n == &bytes)
             })
         {
             return Err(Error::new(
@@ -524,7 +532,7 @@ impl Service {
         Ok(result)
     }
 
-    pub fn large_files(&self, id: i64) -> Result<Vec<(String, String)>> {
+    pub fn large_files(&self, id: i64) -> Result<Vec<(String, String, Option<i64>)>> {
         let (info, root) = self
             .db
             .read(move |conn| db::directory_path(conn, id, None))?;
@@ -546,7 +554,11 @@ impl Service {
                 return Err(Error::new("sdk_scope", "SDK 返回了卷范围以外的文件"));
             }
             if let Some(bytes) = row.bytes.filter(|size| *size > 0) {
-                files.push((row.path.to_string_lossy().into_owned(), bytes.to_string()));
+                files.push((
+                    row.path.to_string_lossy().into_owned(),
+                    bytes.to_string(),
+                    row.modified,
+                ));
             }
         }
         Ok(files)
@@ -585,6 +597,12 @@ impl Service {
                 }
                 FileSort::NameAsc => rows.sort_by_cached_key(name),
                 FileSort::NameDesc => rows.sort_by_cached_key(|row| Reverse(name(row))),
+                FileSort::DateModifiedDesc => rows.sort_by_cached_key(|row| {
+                    (row.modified.is_none(), Reverse(row.modified), name(row))
+                }),
+                FileSort::DateModifiedAsc => {
+                    rows.sort_by_cached_key(|row| (row.modified.is_none(), row.modified, name(row)))
+                }
             }
             let total = rows.len() as u32;
             let rows: Vec<_> = rows
@@ -1196,6 +1214,7 @@ fn fixture_files(dir: &Path) -> Vec<NativeRow> {
                 path: dir.join(format!("历史记录 {i:03}.log")),
                 bytes: Some((i + 1) * 1024),
                 attributes: Some(0x20),
+                modified: Some(1_735_689_600_000 + i * 3_600_000),
             })
             .collect();
     }
@@ -1204,14 +1223,19 @@ fn fixture_files(dir: &Path) -> Vec<NativeRow> {
     {
         return Vec::new();
     }
-    [("a.txt", 512), ("b.bin", 4096), ("c.log", 1024)]
-        .into_iter()
-        .map(|(name, bytes)| NativeRow {
-            path: dir.join(name),
-            bytes: Some(bytes),
-            attributes: Some(0x20),
-        })
-        .collect()
+    [
+        ("a.txt", 512, 0_i64),
+        ("b.bin", 4096, 1),
+        ("c.log", 1024, 2),
+    ]
+    .into_iter()
+    .map(|(name, bytes, index)| NativeRow {
+        path: dir.join(name),
+        bytes: Some(bytes),
+        attributes: Some(0x20),
+        modified: Some(1_735_689_600_000 + index * 86_400_000),
+    })
+    .collect()
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1279,6 +1303,7 @@ fn fixture(scope: &str, offset: u32) -> Batch {
             },
             bytes: None,
             attributes: None,
+            modified: Some(1_735_689_600_000 + (i as i64) * 60_000),
         })
         .collect();
     Batch {
@@ -1364,6 +1389,7 @@ mod tests {
                             path: path.into(),
                             bytes: Some(bytes),
                             attributes: None,
+                            modified: None,
                         })
                         .collect(),
                 })
@@ -1421,6 +1447,7 @@ mod tests {
                             path: Path::new(root).join(format!("file-{i:03}.bin")),
                             bytes: Some(i + 1),
                             attributes: None,
+                            modified: None,
                         }
                     })
                     .collect();
@@ -1520,7 +1547,7 @@ mod tests {
         assert_eq!(files.len(), 111);
         assert!(files[0].0.ends_with("历史记录 104.log"));
         assert_eq!(files[0].1, (105 * 1024).to_string());
-        assert_eq!(files.iter().filter(|(_, size)| size == "512").count(), 2);
+        assert_eq!(files.iter().filter(|(_, size, _)| size == "512").count(), 2);
     }
 
     #[test]
@@ -1535,6 +1562,7 @@ mod tests {
                 path: r"C:\合成测试目录 000000\Nested".into(),
                 bytes: None,
                 attributes: None,
+                modified: None,
             }])
             .collect();
         let prepared = db::prepare(
@@ -1578,6 +1606,7 @@ mod tests {
                     path: file.into(),
                     bytes,
                     attributes: None,
+                    modified: None,
                 },
             )
             .unwrap();
@@ -1671,6 +1700,7 @@ mod tests {
                 path: path.into(),
                 bytes: Some(123),
                 attributes: None,
+                modified: None,
             }],
             &Rules::load(&catalog).unwrap(),
             &[temp.0.as_path()],
