@@ -248,7 +248,7 @@ pub fn export_file(
     })
 }
 
-fn local_folder(path: &Path) -> bool {
+pub(crate) fn local_folder(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -390,7 +390,11 @@ mod tests {
                     bytes: None,
                     attributes: None,
                 }];
-                db::insert(conn, id, db::prepare("C:\\", rows, &rules, &own)?)?;
+                db::insert(
+                    conn,
+                    id,
+                    db::prepare("C:\\", rows, &rules, &[own.as_path()])?,
+                )?;
                 db::finish(conn, id, "complete")
             })
             .unwrap();

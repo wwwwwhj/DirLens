@@ -1,4 +1,4 @@
-# Windows V0.7.5 验收矩阵
+# Windows V0.8.0 验收矩阵
 
 使用同一台 Windows x64 电脑的普通用户桌面启动应用与 Everything 完整版默认实例。机器需要已有 WebView2 Runtime、Rust MSVC 工具链、`node_modules` 和离线 Cargo 缓存。验收数据和报告写入仓库 `.work/`，测试完保留少量截图和汇总，清理本轮的解包、报告、WebView2 状态及 SQLite 目录。
 
@@ -34,16 +34,16 @@ pwsh -NoProfile -File scripts/package-portable.ps1
 
 ```powershell
 $version = (Get-Content src-tauri/tauri.conf.json -Encoding utf8 -Raw | ConvertFrom-Json).version
-$name = "folder-inspector-$version-windows-x64"
+$name = "dir-lens-$version-windows-x64"
 $run = ".work/verification-$([guid]::NewGuid())"
 Expand-Archive -LiteralPath "artifacts/$name.zip" -DestinationPath "$run/unpacked"
 $release = "$run/unpacked/$name"
-node scripts/windows-flow.mjs "$release/folder-inspector.exe" $run/real real
+node scripts/windows-flow.mjs "$release/dir-lens.exe" $run/real real
 cargo build --manifest-path src-tauri/Cargo.toml --locked --offline --features tauri/custom-protocol
 New-Item -ItemType Directory -Path $run/debug
-Copy-Item -LiteralPath src-tauri/target/debug/folder-inspector.exe -Destination $run/debug
+Copy-Item -LiteralPath src-tauri/target/debug/dir-lens.exe -Destination $run/debug
 Copy-Item -LiteralPath "$release/vendor" -Destination $run/debug -Recurse
-node scripts/windows-flow.mjs $run/debug/folder-inspector.exe $run/fixture fixture
+node scripts/windows-flow.mjs $run/debug/dir-lens.exe $run/fixture fixture
 ```
 
 Release 发行版会忽略 `--fixture`。合成流程用配套 Debug EXE、同一份前端构建和解包后的 SDK 资源，以测试实际 WebView2 上的 100,000 条虚拟化、目录与文件分页和显示交互。合成和真实流程检查旧清理命令均不可用，验证当前快照不能被单独移除。合成数据禁止打开资源管理器，真实流程核对入口和无效目录编号。
@@ -62,7 +62,7 @@ Release 发行版会忽略 `--fixture`。合成流程用配套 Debug EXE、同�
 
 ```powershell
 $output = '.work/scheduled-' + [guid]::NewGuid().ToString('N')
-node scripts/windows-flow.mjs src-tauri/target/debug/folder-inspector.exe $output fixture --scheduled
+node scripts/windows-flow.mjs src-tauri/target/debug/dir-lens.exe $output fixture --scheduled
 ```
 
 脚本仅在隔离的合成卷配置中写入已到期的计划，不点击首次采集按钮。验证自动采集、补算、重启后快照保留、目录分布、大文件候选、开发环境和定期快照设置。合成模式不启动 Everything 工作线程，不读取本机软件清单、同名进程和服务，不探测合成目录的真实文件身份。脚本还会检查草稿拦截、窗口最大化与还原、侧栏折叠、小窗口详情和矩形图联动。合成验收不代表真实软件的残留判定效果。

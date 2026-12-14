@@ -12,6 +12,7 @@ mod rules;
 mod service;
 mod settings;
 mod software;
+mod storage;
 
 use tauri::{Manager, path::BaseDirectory};
 
@@ -21,24 +22,45 @@ fn main() {
         .setup(|app| {
             let fixture =
                 cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--fixture");
-            let mut home = app.path().app_local_data_dir()?;
-            if let Some(path) = std::env::var_os("FOLDER_INSPECTOR_ACCEPTANCE_DIR") {
+            let mut home = app.path().home_dir()?.join(".dir-lens");
+            let mut acceptance_mode = false;
+            if let Some(path) = std::env::var_os("DIR_LENS_ACCEPTANCE_DIR")
+                .or_else(|| std::env::var_os("FOLDER_INSPECTOR_ACCEPTANCE_DIR"))
+            {
                 let path = std::path::PathBuf::from(path);
                 if path.is_absolute() && path.is_dir() {
                     home = path;
+                    acceptance_mode = true;
                 }
             }
             if fixture {
                 home = home.join("fixture-only");
             }
+            let legacy_dirs = if !acceptance_mode && !fixture {
+                let mut dirs = Vec::new();
+                if let Ok(local) = app.path().app_local_data_dir() {
+                    let legacy_fi = local
+                        .parent()
+                        .map(|p| p.join("local.folder-inspector.desktop"));
+                    dirs.push(local);
+                    if let Some(dir) = legacy_fi {
+                        dirs.push(dir);
+                    }
+                }
+                dirs
+            } else {
+                Vec::new()
+            };
+            let storage = storage::initialize(home, &legacy_dirs, acceptance_mode, fixture)?;
+            let webview_dir = storage.data_dir.join("webview");
             let dll = app.path().resolve(
                 "vendor/everything/Everything64.dll",
                 BaseDirectory::Resource,
             )?;
-            let service = service::Service::new(home.clone(), dll, fixture)?;
+            let service = service::Service::with_storage(storage, dll, fixture)?;
             app.manage(service);
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .data_directory(home.join("webview"))
+                .data_directory(webview_dir)
                 .build()?;
             Ok(())
         })
@@ -80,7 +102,11 @@ fn main() {
             commands::reclassify_snapshot,
             commands::open_directory,
             commands::remove_snapshot,
+            commands::pick_data_directory,
+            commands::schedule_data_dir_migration,
+            commands::cancel_data_dir_migration,
+            commands::restart_app,
         ])
         .run(tauri::generate_context!())
-        .expect("运行目录说明器");
+        .expect("运行 DirLens 目录镜");
 }

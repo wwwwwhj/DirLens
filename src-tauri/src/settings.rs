@@ -406,7 +406,7 @@ fn merge(rules: &mut Vec<CustomRule>, rule: CustomRule) {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     use std::io::Read;
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -422,7 +422,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     Ok(Some(serde_json::from_slice(&contents)?))
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec_pretty(value)?;
     if data.len() > MAX_JSON {
         return Err(Error::new("limits", "本地配置 JSON 超出大小上限"));

@@ -94,7 +94,7 @@ async function start() {
   const port = await heldPort();
   const start = performance.now();
   child = spawn(resolve(executable), mode === 'fixture' ? ['--fixture'] : [], {
-    cwd: dirname(resolve(executable)), stdio: 'ignore', env: {...process.env, FOLDER_INSPECTOR_ACCEPTANCE_DIR: home,
+    cwd: dirname(resolve(executable)), stdio: 'ignore', env: {...process.env, DIR_LENS_ACCEPTANCE_DIR: home,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`},
   });
   const tab = await until(async () => {

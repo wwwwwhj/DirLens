@@ -36,6 +36,10 @@ const COMMANDS: &[&str] = &[
     "reclassify_snapshot",
     "open_directory",
     "remove_snapshot",
+    "pick_data_directory",
+    "schedule_data_dir_migration",
+    "cancel_data_dir_migration",
+    "restart_app",
 ];
 
 fn main() {

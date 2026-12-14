@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)] [string] $PortableExecutable,
     [string] $Output = ('.work/sdk-edge-' + [guid]::NewGuid().ToString('N'))
 )
@@ -90,11 +90,11 @@ index_folder_size=1
 
 $build = cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run --message-format json
 $native = $build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
-    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'folder-inspector' -and $_.profile.test -and $_.executable
+    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'dir-lens' -and $_.profile.test -and $_.executable
 } | Select-Object -Last 1 -ExpandProperty executable
 if (!$native) { throw '找不到 Windows SDK 测试程序。' }
 
-$env:FOLDER_INSPECTOR_SDK_SIZED_ROOT = $index
+$env:DIR_LENS_SDK_SIZED_ROOT = $index
 $results = [ordered]@{
     clientSha256 = (Get-FileHash -LiteralPath $source).Hash
     clientVersion = (Get-Item -LiteralPath $source).VersionInfo.ProductVersion
@@ -103,7 +103,7 @@ $results = [ordered]@{
     unresponsive = 'BLOCKED_ENV'
 }
 function Invoke-NativeProbe([string] $State, [string] $ResultKey) {
-    $env:FOLDER_INSPECTOR_EXPECT_SDK_STATE = $State
+    $env:DIR_LENS_EXPECT_SDK_STATE = $State
     try {
         & $native --exact everything::tests::real_sdk_reports_controlled_state --ignored --nocapture
         $results[$ResultKey] = 'PASS_WINDOWS'

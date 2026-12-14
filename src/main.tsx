@@ -172,8 +172,7 @@ function App() {
     if (done.kind === 'rollup' || done.kind === 'reclassify') {
       keys.push('grid', 'grid-files', 'detail', 'classification', 'software-summary');
     }
-    if (done.kind === 'software') keys.push('software-summary');
-    if (done.kind === 'software') keys.push('grid-files');
+    if (done.kind === 'software') keys.push('software-summary', 'grid-files');
     for (const key of keys) {
       void client.invalidateQueries({queryKey: [key]});
     }
@@ -310,15 +309,15 @@ function App() {
   const sidebarToggle = <SidebarToggle collapsed={collapsed} toggle={() => setCollapsed(value => !value)} />;
   return <ConfigProvider locale={zhCN} theme={appTheme}>
     {notify}
-    <Modal title="确认关闭目录说明器？" open={closeWarning} okText="关闭窗口" cancelText="留在应用"
+    <Modal title="确认关闭 DirLens 目录镜？" open={closeWarning} okText="关闭窗口" cancelText="留在应用"
       onCancel={() => setCloseWarning(false)} onOk={closeWindow}>
       {annotationDrafts.current.size > 0 && <p>关闭将丢失 {annotationDrafts.current.size} 条未保存的标注草稿。</p>}
       {active && <p>后台任务尚未完成，关闭会中断任务。</p>}
     </Modal>
     <div className="app" data-collapsed={collapsed}>
       <aside id="sidebar" className="rail" aria-label="导航与驱动器" inert={collapsed}>
-        <div className="brand" title={'目录说明器 ' + version} data-tauri-drag-region="deep">
-          <Icon name="folderOpen" /><strong>目录说明器</strong>
+        <div className="brand" title={'DirLens 目录镜 ' + version} data-tauri-drag-region="deep">
+          <Icon name="folderOpen" /><strong>DirLens 目录镜</strong>
           {!collapsed && sidebarToggle}
         </div>
         <div className="rail-scroll">
@@ -476,7 +475,7 @@ function App() {
           provider={provider.data} diagnosing={provider.isFetching}
           providerIssue={provider.error ? errorText(provider.error) : undefined}
           diagnose={diagnose}
-          connectionRequest={connectionRequest} active={active} canReclassify={isCurrent(snapshot)}
+          connectionRequest={connectionRequest} active={active} fixture={fixture} canReclassify={isCurrent(snapshot)}
           history={(snapshots.data ?? []).filter((entry) => !entry.current && entry.state !== 'collecting')}
           remove={async (entry) => {
             await api.removeSnapshot(entry);

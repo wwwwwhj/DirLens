@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Release = 'src-tauri/target/release',
     [string]$Output = 'artifacts',
     [string]$SupplementalRules
@@ -9,7 +9,7 @@ $release = (Resolve-Path -LiteralPath $Release).Path
 $outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output)).FullName
 $version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw -Encoding utf8 | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的发布版本。' }
-$name = "folder-inspector-$version-windows-x64"
+$name = "dir-lens-$version-windows-x64"
 $zip = Join-Path $outputDir "$name.zip"
 $work = [IO.Directory]::CreateDirectory((Join-Path (Get-Location) '.work')).FullName
 $temporary = (New-Item -ItemType Directory -Path (Join-Path $work "portable-$([guid]::NewGuid().ToString('N'))")).FullName
@@ -17,7 +17,7 @@ try {
     $stage = Join-Path $temporary $name
     $resources = Join-Path $stage 'vendor/everything'
     [IO.Directory]::CreateDirectory($resources) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $release 'folder-inspector.exe') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $release 'dir-lens.exe') -Destination $stage
     foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
         Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
     }

@@ -45,6 +45,10 @@
     "allow-test-path-explanation",
     "allow-reclassify-snapshot",
     "allow-open-directory",
-    "allow-remove-snapshot"
+    "allow-remove-snapshot",
+    "allow-pick-data-directory",
+    "allow-schedule-data-dir-migration",
+    "allow-cancel-data-dir-migration",
+    "allow-restart-app"
   ]
 }

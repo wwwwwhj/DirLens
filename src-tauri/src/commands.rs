@@ -494,3 +494,47 @@ pub async fn remove_snapshot(
     let service = service.inner().clone();
     background(move || service.remove_snapshot(snapshot_id, revision)).await
 }
+
+#[tauri::command]
+pub async fn pick_data_directory(
+    app: AppHandle,
+    service: State<'_, Service>,
+) -> Result<Option<crate::storage::DataDirProposal>> {
+    let service = service.inner().clone();
+    background(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("选择 DirLens 数据目录")
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let path = picked
+            .into_path()
+            .map_err(|e| Error::new("storage_path", e.to_string()))?;
+        service.propose_data_dir(path).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn schedule_data_dir_migration(
+    service: State<'_, Service>,
+    target_path: Option<String>,
+    copy_existing: bool,
+) -> Result<AppData> {
+    let service = service.inner().clone();
+    background(move || service.schedule_data_dir_migration(target_path, copy_existing)).await
+}
+
+#[tauri::command]
+pub async fn cancel_data_dir_migration(service: State<'_, Service>) -> Result<AppData> {
+    let service = service.inner().clone();
+    background(move || service.cancel_data_dir_migration()).await
+}
+
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    app.restart();
+}

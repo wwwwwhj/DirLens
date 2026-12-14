@@ -169,7 +169,7 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 fn reply_window() -> Result<HWND> {
-    let class = w!("FolderInspector.EverythingSdk2.Reply");
+    let class = w!("DirLens.EverythingSdk2.Reply");
     unsafe {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -903,8 +903,9 @@ mod tests {
     #[test]
     #[ignore = "requires a controlled real Everything process on a Windows test desktop"]
     fn real_sdk_reports_controlled_state() {
-        let expected =
-            std::env::var("FOLDER_INSPECTOR_EXPECT_SDK_STATE").expect("set the expected SDK state");
+        let expected = std::env::var("DIR_LENS_EXPECT_SDK_STATE")
+            .or_else(|_| std::env::var("FOLDER_INSPECTOR_EXPECT_SDK_STATE"))
+            .expect("set the expected SDK state");
         let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
         let sdk = Everything::spawn(dll);
         let start = Instant::now();
@@ -929,7 +930,9 @@ mod tests {
             }
             "ready" => {
                 let root = PathBuf::from(
-                    std::env::var_os("FOLDER_INSPECTOR_SDK_SIZED_ROOT").expect("size fixture root"),
+                    std::env::var_os("DIR_LENS_SDK_SIZED_ROOT")
+                        .or_else(|| std::env::var_os("FOLDER_INSPECTOR_SDK_SIZED_ROOT"))
+                        .expect("size fixture root"),
                 );
                 assert_eq!(status.db_loaded, Some(true));
                 assert_eq!(status.folder_size, Some(true));
@@ -1059,7 +1062,9 @@ mod tests {
         replacement.max = 1;
         let empty = worker.query(&replacement, &active, &rx).unwrap();
         assert_eq!(empty.total, 0);
-        if let Some(root) = std::env::var_os("FOLDER_INSPECTOR_TEST_PATH") {
+        if let Some(root) = std::env::var_os("DIR_LENS_TEST_PATH")
+            .or_else(|| std::env::var_os("FOLDER_INSPECTOR_TEST_PATH"))
+        {
             let dir = root.encode_wide().collect::<Vec<_>>();
             assert!(dir.len() > 260);
             let root = PathBuf::from(root);

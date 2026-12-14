@@ -2,9 +2,9 @@
 RequestExecutionLevel user
 ManifestDPIAware true
 SetCompressor lzma
-Name "目录说明器"
+Name "DirLens 目录镜"
 OutFile "${INSTALLER}"
-InstallDir "$LOCALAPPDATA\Programs\Folder Inspector"
+InstallDir "$LOCALAPPDATA\Programs\DirLens"
 Icon "${APP_ICON}"
 UninstallIcon "${APP_ICON}"
 
@@ -15,17 +15,17 @@ UninstallIcon "${APP_ICON}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-!define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FolderInspectorDesktop"
+!define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DirLensDesktop"
 
 Function .onInit
     ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
     StrCmp $0 "" done
-    StrCmp $INSTDIR "$LOCALAPPDATA\Programs\Folder Inspector" 0 done
+    StrCmp $INSTDIR "$LOCALAPPDATA\Programs\DirLens" 0 done
     StrCpy $INSTDIR $0
 done:
 FunctionEnd
 
-Section "目录说明器" SEC_MAIN
+Section "DirLens 目录镜" SEC_MAIN
     ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
     StrCmp $0 "" fresh_install
     StrCmp $0 "$INSTDIR" upgrade_ready
@@ -37,7 +37,7 @@ fresh_install:
     Abort
 upgrade_ready:
     SetOutPath "$INSTDIR"
-    File "${RELEASE}\folder-inspector.exe"
+    File "${RELEASE}\dir-lens.exe"
     SetOutPath "$INSTDIR\vendor\everything"
     File "${RELEASE}\vendor\everything\Everything64.dll"
     File "${RELEASE}\vendor\everything\LICENSE.txt"
@@ -45,11 +45,11 @@ upgrade_ready:
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\uninstall.exe"
     SetShellVarContext current
-    CreateShortcut "$SMPROGRAMS\目录说明器.lnk" "$INSTDIR\folder-inspector.exe"
-    WriteRegStr HKCU "${APP_KEY}" "DisplayName" "目录说明器"
+    CreateShortcut "$SMPROGRAMS\DirLens 目录镜.lnk" "$INSTDIR\dir-lens.exe"
+    WriteRegStr HKCU "${APP_KEY}" "DisplayName" "DirLens 目录镜"
     WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "${APP_VERSION}"
-    WriteRegStr HKCU "${APP_KEY}" "Publisher" "目录说明器"
-    WriteRegStr HKCU "${APP_KEY}" "DisplayIcon" "$INSTDIR\folder-inspector.exe"
+    WriteRegStr HKCU "${APP_KEY}" "Publisher" "DirLens"
+    WriteRegStr HKCU "${APP_KEY}" "DisplayIcon" "$INSTDIR\dir-lens.exe"
     WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${APP_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegDWORD HKCU "${APP_KEY}" "NoModify" 1
@@ -63,11 +63,11 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
-    Delete "$SMPROGRAMS\目录说明器.lnk"
+    Delete "$SMPROGRAMS\DirLens 目录镜.lnk"
     Delete "$INSTDIR\vendor\everything\Everything64.dll"
     Delete "$INSTDIR\vendor\everything\LICENSE.txt"
     Delete "$INSTDIR\vendor\everything\NOTICE.md"
-    Delete "$INSTDIR\folder-inspector.exe"
+    Delete "$INSTDIR\dir-lens.exe"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR\vendor\everything"
     RMDir "$INSTDIR\vendor"

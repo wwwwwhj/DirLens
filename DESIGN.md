@@ -1,5 +1,5 @@
 ---
-name: "目录说明器 (Folder Inspector)"
+name: "DirLens 目录镜 (dir-lens)"
 description: "An offline desktop workbench with alabaster and warm graphite surfaces."
 colors:
   primary: "#007AFF"

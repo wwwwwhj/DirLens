@@ -1,5 +1,5 @@
-param(
-    [string]$Executable = 'src-tauri/target/release/folder-inspector.exe',
+﻿param(
+    [string]$Executable = 'src-tauri/target/release/dir-lens.exe',
     [switch]$Fixture,
     [switch]$RunNativeSdkTest,
     [switch]$RunFullFlow
@@ -21,13 +21,13 @@ if ($RunNativeSdkTest) {
     $fixtureRoot = $fixture
     $fixture = Join-Path $fixture ('中文 空格 ' + [char]::ConvertFromUtf32(0x1F4C1))
     while ($fixture.Length -le 280) { $fixture = Join-Path $fixture ('长路径-' + ('验' * 45)) }
-    $previousPath = $env:FOLDER_INSPECTOR_TEST_PATH
+    $previousPath = $env:DIR_LENS_TEST_PATH
     try {
         [IO.Directory]::CreateDirectory($fixture) | Out-Null
-        $env:FOLDER_INSPECTOR_TEST_PATH = $fixture
+        $env:DIR_LENS_TEST_PATH = $fixture
         cargo test --manifest-path src-tauri/Cargo.toml --locked real_sdk_queries_scopes_and_replaces_pending_reply -- --ignored --nocapture
     } finally {
-        $env:FOLDER_INSPECTOR_TEST_PATH = $previousPath
+        $env:DIR_LENS_TEST_PATH = $previousPath
         if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
     }
 }

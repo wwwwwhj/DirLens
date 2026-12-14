@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Installer = '',
     [string]$Output = ('.work/installed-' + [guid]::NewGuid().ToString('N'))
 )
@@ -7,19 +7,19 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
 if (-not $Installer) {
     $version = (Get-Content -Raw -Encoding utf8 src-tauri/tauri.conf.json | ConvertFrom-Json).version
-    $Installer = "artifacts/folder-inspector-$version-windows-x64-setup.exe"
+    $Installer = "artifacts/dir-lens-$version-windows-x64-setup.exe"
 }
 $exe = (Resolve-Path -LiteralPath $Installer).Path
 $folder = [IO.Path]::GetFullPath($Output)
-$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FolderInspectorDesktop'
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '目录说明器.lnk'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DirLensDesktop'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DirLens 目录镜.lnk'
 if ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $shortcut)) {
     throw '请选择新的验收输出目录，当前用户应没有已安装版本或同名快捷方式。'
 }
 [IO.Directory]::CreateDirectory($folder) | Out-Null
 $install = Join-Path $folder 'program'
 $uninstall = Join-Path $install 'uninstall.exe'
-$desktopExe = Join-Path $install 'folder-inspector.exe'
+$desktopExe = Join-Path $install 'dir-lens.exe'
 try {
     $process = Start-Process -FilePath $exe -ArgumentList '/S', "/D=$install" -Wait -PassThru -WindowStyle Hidden
     if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $desktopExe)) { throw "Windows 安装失败，退出码 $($process.ExitCode)" }

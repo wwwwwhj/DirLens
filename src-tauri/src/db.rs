@@ -387,14 +387,16 @@ pub fn prepare(
     scope: &str,
     rows: Vec<NativeRow>,
     rules: &Rules,
-    own_folder: &Path,
+    own_folders: &[&Path],
 ) -> Result<Vec<Prepared>> {
     rows.into_iter()
         .filter(|r| {
             in_scope(scope, &r.path)
                 && r.path.file_name().is_some()
                 && r.path.parent().is_some()
-                && !crate::software::path_matches(&r.path, own_folder, true)
+                && !own_folders
+                    .iter()
+                    .any(|folder| crate::software::path_matches(&r.path, folder, true))
         })
         .map(|row| {
             let native = encode(&row.path);
@@ -1677,7 +1679,7 @@ mod size_tests {
                 })
                 .collect(),
             &Rules::load(&catalog).unwrap(),
-            &home.0,
+            &[home.0.as_path()],
         )
         .unwrap();
         insert(&mut conn, id, prepared).unwrap();
@@ -1727,7 +1729,7 @@ mod size_tests {
                 .into_iter().map(|(path,bytes)| NativeRow {
                     path: path.into(), bytes: Some(bytes), attributes: None,
                 }).collect();
-            insert(conn,id,prepare(r"C:\",rows,&Rules::load(&catalog)?,Path::new(r"D:\Test"))?)?;
+            insert(conn,id,prepare(r"C:\",rows,&Rules::load(&catalog)?,&[Path::new(r"D:\Test")])?)?;
             finish(conn,id,"complete")?;
             conn.execute("INSERT INTO candidate SELECT snapshot,id,name,name FROM directory WHERE snapshot=?1",[id])?;
             Ok(id)
@@ -1815,7 +1817,7 @@ mod size_tests {
             insert(
                 conn,
                 id,
-                prepare(scope, rows, &rules, &home.0.join("excluded")).unwrap(),
+                prepare(scope, rows, &rules, &[home.0.join("excluded").as_path()]).unwrap(),
             )
             .unwrap();
             conn.execute("UPDATE directory SET purpose='unknown',junk_class='unknown',owner_level='unknown',system_scope='unknown' WHERE snapshot=?1",[id]).unwrap();
@@ -1975,7 +1977,7 @@ mod size_tests {
                 })
                 .collect(),
             &rules,
-            &home.0,
+            &[home.0.as_path()],
         )
         .unwrap();
         insert(&mut conn, new_id, rows).unwrap();
@@ -2142,7 +2144,13 @@ mod size_tests {
         insert(
             &mut conn,
             second,
-            prepare(r"C:\", rows, &Rules::load(&catalog).unwrap(), &home.0).unwrap(),
+            prepare(
+                r"C:\",
+                rows,
+                &Rules::load(&catalog).unwrap(),
+                &[home.0.as_path()],
+            )
+            .unwrap(),
         )
         .unwrap();
         let after = finish(&mut conn, second, "complete").unwrap();
@@ -2991,7 +2999,12 @@ mod tests {
                 attributes: None,
             })
             .collect();
-        insert(&mut conn, id, prepare(root, rows, &rules, &temp.0).unwrap()).unwrap();
+        insert(
+            &mut conn,
+            id,
+            prepare(root, rows, &rules, &[temp.0.as_path()]).unwrap(),
+        )
+        .unwrap();
         let info = finish(&mut conn, id, "complete").unwrap();
         let mut primary = page(&conn, id, info.revision, View::default(), None, 1).unwrap();
         let node_id = primary.rows.remove(0).id;
@@ -3096,7 +3109,7 @@ mod tests {
         insert(
             &mut conn,
             fresh,
-            prepare(root, rows, &rules, &temp.0).unwrap(),
+            prepare(root, rows, &rules, &[temp.0.as_path()]).unwrap(),
         )
         .unwrap();
         let info = finish(&mut conn, fresh, "complete").unwrap();
@@ -3147,7 +3160,7 @@ mod tests {
             insert(
                 &mut conn,
                 id,
-                prepare("C:\\", rows, &rules, Path::new("E:\\test")).unwrap(),
+                prepare("C:\\", rows, &rules, &[Path::new("E:\\test")]).unwrap(),
             )
             .unwrap();
         };
@@ -3198,7 +3211,12 @@ mod tests {
             })
             .collect();
         let a = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
-        insert(&mut conn, a, prepare("C:\\", rows, &rules, &path).unwrap()).unwrap();
+        insert(
+            &mut conn,
+            a,
+            prepare("C:\\", rows, &rules, &[path.as_path()]).unwrap(),
+        )
+        .unwrap();
         let first = finish(&mut conn, a, "complete").unwrap();
         let page_a = page(
             &conn,

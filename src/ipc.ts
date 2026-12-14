@@ -79,7 +79,14 @@ export type ClassificationSummary = {
   topCandidateBytes: string | null; topCandidateCount: number; topCandidatesMissingSize: number;
 };
 export type SoftwarePage = {observed: number; records: {id: string; groupId: string | null; name: string; publisher: string | null; version: string | null; installation: string | null; sources: string[]}[]; total: number; limitations: string[]};
-export type AppData = {settingsBackup: string | null; path: string; cacheBytes: string; logBytes: string; managedBytes: string; complete: boolean};
+export type AppData = {
+  settingsBackup: string | null; configPath: string; path: string; isDefaultDataDir: boolean;
+  pendingDataDir: string | null; migrationNotice: string | null; migrationError: string | null;
+  cacheBytes: string; logBytes: string; webviewBytes: string; managedBytes: string; complete: boolean;
+};
+export type DataDirProposal = {
+  targetPath: string; currentPath: string; requiredBytes: string; freeBytes: string; isDefault: boolean;
+};
 export type Export = {path: string; count: number};
 export const api = {
   provider: () => invoke<Provider>('get_provider_status'),
@@ -121,6 +128,11 @@ export const api = {
   export: (snapshot: Snapshot, selection: number[] | FileSelection, format: 'json' | 'csv') =>
     invoke<Export | null>('export_report', {snapshotId: snapshot.id, revision: snapshot.revision, selection, format}),
   data: () => invoke<AppData>('get_app_data_status'),
+  pickDataDirectory: () => invoke<DataDirProposal | null>('pick_data_directory'),
+  scheduleDataDirMigration: (targetPath: string | null, copyExisting: boolean) =>
+    invoke<AppData>('schedule_data_dir_migration', {targetPath, copyExisting}),
+  cancelDataDirMigration: () => invoke<AppData>('cancel_data_dir_migration'),
+  restartApp: () => invoke<void>('restart_app'),
   clear: () => invoke<void>('clear_analysis_cache'),
   settings: () => invoke<AppSettings>('get_settings'),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>('save_settings', {settings}),

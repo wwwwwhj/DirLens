@@ -5,13 +5,14 @@ use crate::{
     rules::{self, ExplanationRulesPayload, Rules},
     settings::Store,
     software::{self, Catalog},
+    storage::{self, DataDirProposal, StoragePaths},
 };
 use serde::Serialize;
 use std::{
     collections::{HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::Write,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -71,42 +72,45 @@ pub struct Service {
     catalog: Arc<Mutex<Arc<Catalog>>>,
     catalog_init: Arc<Mutex<()>>,
     rules_cache: Arc<Mutex<Option<CachedRules>>>,
-    _lock: Arc<File>,
+    _app_lock: Arc<File>,
+    _data_lock: Arc<File>,
     fixture: bool,
-    root: PathBuf,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    is_default_data_dir: bool,
+    migration_notice: Option<String>,
+    migration_error: Option<String>,
 }
 impl Service {
+    #[cfg(test)]
     pub fn new(root: PathBuf, dll: PathBuf, fixture: bool) -> Result<Self> {
-        fs::create_dir_all(&root)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(root.join("session.lock"))
-            .map_err(|e| {
-                Error::new(
-                    "app_lock",
-                    format!("本地数据目录无法独占，请检查是否已经打开应用 ({e})"),
-                )
-            })?;
+        let storage = storage::initialize(root, &[], true, fixture)?;
+        Self::with_storage(storage, dll, fixture)
+    }
+
+    pub fn with_storage(storage: StoragePaths, dll: PathBuf, fixture: bool) -> Result<Self> {
         let service = Self {
-            db: Db::open(root.join("analysis"))?,
+            db: Db::open(storage.data_dir.join("analysis"))?,
             sdk: if fixture {
                 Everything::disconnected()
             } else {
                 Everything::spawn(dll)
             },
             check: Default::default(),
-            preferences: Arc::new(Store::new(root.clone())),
+            preferences: Arc::new(Store::new(storage.config_dir.clone())),
             queue: Default::default(),
             admission: Default::default(),
             catalog: Default::default(),
             catalog_init: Default::default(),
             rules_cache: Default::default(),
-            _lock: Arc::new(lock),
+            _app_lock: storage._app_lock,
+            _data_lock: storage._data_lock,
             fixture,
-            root,
+            config_dir: storage.config_dir,
+            data_dir: storage.data_dir,
+            is_default_data_dir: storage.is_default_data_dir,
+            migration_notice: storage.notice,
+            migration_error: storage.error,
         };
         if !fixture {
             // Resolve software evidence during WebView startup so the first inventory can reuse it.
@@ -367,7 +371,12 @@ impl Service {
             };
             let next = next_page_end(end, offset, &batch);
             let limited = limit_inventory_page(offset, &mut batch, db::MAX_ROWS);
-            let prepared = db::prepare(scope, batch.rows, &rules, &self.root)?;
+            let prepared = db::prepare(
+                scope,
+                batch.rows,
+                &rules,
+                &[self.config_dir.as_path(), self.data_dir.as_path()],
+            )?;
             let added = self
                 .db
                 .write_task(move |conn| db::insert(conn, snapshot, prepared))?;
@@ -838,17 +847,86 @@ impl Service {
         .sum::<u64>();
         let log = ["activity.log", "activity.previous.log"]
             .iter()
-            .map(|name| bytes(&self.root.join(name)))
+            .map(|name| bytes(&self.data_dir.join(name)))
             .sum::<u64>();
-        let (total, complete) = own_bytes(&self.root, 20000);
+        let webview_dir = self.data_dir.join("webview");
+        let (webview, webview_complete) = if webview_dir.is_dir() {
+            own_bytes(&webview_dir, 20000)
+        } else {
+            (0, true)
+        };
+        let (total, data_complete) = own_bytes(&self.data_dir, 20000);
         AppData {
             settings_backup: self.preferences.recovery_backup(),
-            path: self.root.to_string_lossy().into_owned(),
+            config_path: self.config_dir.to_string_lossy().into_owned(),
+            path: self.data_dir.to_string_lossy().into_owned(),
+            is_default_data_dir: self.is_default_data_dir,
+            pending_data_dir: storage::read_pending(&self.config_dir),
+            migration_notice: self.migration_notice.clone(),
+            migration_error: self.migration_error.clone(),
             cache_bytes: cache.to_string(),
             log_bytes: log.to_string(),
+            webview_bytes: webview.to_string(),
             managed_bytes: total.to_string(),
-            complete,
+            complete: data_complete && webview_complete,
         }
+    }
+    fn migration_required_bytes(&self) -> u64 {
+        let logs = ["activity.log", "activity.previous.log"]
+            .iter()
+            .map(|name| fs::metadata(self.data_dir.join(name)).map_or(0, |m| m.len()))
+            .sum::<u64>();
+        storage::bytes_on_disk(&self.db.home).saturating_add(logs)
+    }
+    pub fn propose_data_dir(&self, picked: PathBuf) -> Result<DataDirProposal> {
+        if self.fixture {
+            return Err(Error::new(
+                "storage_fixture",
+                "合成快照模式不支持更改数据目录",
+            ));
+        }
+        let required = self.migration_required_bytes();
+        let (target, free) =
+            storage::resolve_picked_dir(&picked, &self.config_dir, &self.data_dir, required)?;
+        let is_default = storage::same_path(&target, &self.config_dir);
+        Ok(DataDirProposal {
+            target_path: target.to_string_lossy().into_owned(),
+            current_path: self.data_dir.to_string_lossy().into_owned(),
+            required_bytes: required.to_string(),
+            free_bytes: free.to_string(),
+            is_default,
+        })
+    }
+    pub fn schedule_data_dir_migration(
+        &self,
+        target_path: Option<String>,
+        copy_existing: bool,
+    ) -> Result<AppData> {
+        if self.fixture {
+            return Err(Error::new(
+                "storage_fixture",
+                "合成快照模式不支持更改数据目录",
+            ));
+        }
+        let _gate = self.admission.lock().expect("admission lock");
+        let queue = self.queue.lock().expect("job lock");
+        if queue.items.iter().any(|j| j.view.finished.is_none()) {
+            return Err(Error::new("job_busy", "请等待后台任务结束后再迁移数据目录"));
+        }
+        drop(queue);
+        let required = self.migration_required_bytes();
+        storage::schedule_migration(
+            &self.config_dir,
+            &self.data_dir,
+            target_path.map(PathBuf::from),
+            required,
+            copy_existing,
+        )?;
+        Ok(self.data_status())
+    }
+    pub fn cancel_data_dir_migration(&self) -> Result<AppData> {
+        storage::cancel_migration(&self.config_dir)?;
+        Ok(self.data_status())
     }
     pub fn remove_snapshot(&self, id: i64, revision: u32) -> Result<()> {
         self.maintain_cache(move |conn| db::remove_snapshot(conn, id, revision))
@@ -869,9 +947,9 @@ impl Service {
         self.db.call(work)
     }
     fn log(&self, job: &Job) {
-        let log = self.root.join("activity.log");
+        let log = self.data_dir.join("activity.log");
         if fs::metadata(&log).is_ok_and(|m| m.len() > 128 * 1024) {
-            let previous = self.root.join("activity.previous.log");
+            let previous = self.data_dir.join("activity.previous.log");
             if previous.exists() && fs::remove_file(&previous).is_err() {
                 return;
             }
@@ -1139,9 +1217,15 @@ fn fixture_files(dir: &Path) -> Vec<NativeRow> {
 #[serde(rename_all = "camelCase")]
 pub struct AppData {
     pub settings_backup: Option<String>,
+    pub config_path: String,
     pub path: String,
+    pub is_default_data_dir: bool,
+    pub pending_data_dir: Option<String>,
+    pub migration_notice: Option<String>,
+    pub migration_error: Option<String>,
     pub cache_bytes: String,
     pub log_bytes: String,
+    pub webview_bytes: String,
     pub managed_bytes: String,
     pub complete: bool,
 }
@@ -1457,7 +1541,7 @@ mod tests {
             "C:\\",
             rows,
             &Rules::load(&Catalog::default()).unwrap(),
-            &temp.0,
+            &[temp.0.as_path()],
         )
         .unwrap();
         let initial = svc
@@ -1589,7 +1673,7 @@ mod tests {
                 attributes: None,
             }],
             &Rules::load(&catalog).unwrap(),
-            &temp.0,
+            &[temp.0.as_path()],
         )
         .unwrap();
         *svc.catalog.lock().unwrap() = Arc::new(catalog);

@@ -1,7 +1,7 @@
 import {Button, Modal, Select, Switch} from 'antd';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
-import {useQuery} from '@tanstack/react-query';
-import {api, type AppSettings, type DriveInfo, type Provider, type Snapshot} from './ipc';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {api, type AppSettings, type DataDirProposal, type DriveInfo, type Provider, type Snapshot} from './ipc';
 import {Icon} from './Inventory';
 import {count, date, errorText, formatBytes, label, options, zh} from './zh';
 
@@ -11,14 +11,15 @@ export const defaultSettings: AppSettings = {
 };
 
 export function SettingsPage({drive, latest, attempt, paused, draftCount, review, settings, change, loaded, saving, issue, retry, provider, providerIssue, diagnosing,
-  diagnose, connectionRequest, active, canReclassify, refreshSoftware, reclassify, history, remove, clear}: {
+  diagnose, connectionRequest, active, fixture, canReclassify, refreshSoftware, reclassify, history, remove, clear}: {
   attempt?: {enabledAt: number; time: number}; paused?: string; draftCount: number; review: () => void;
   drive?: DriveInfo; latest?: Snapshot; settings: AppSettings; change: (patch: Partial<AppSettings>) => void; loaded: boolean;
   saving: boolean; issue?: string; retry: () => void; provider?: Provider; providerIssue?: string; diagnosing: boolean;
-  diagnose: () => void; connectionRequest: number; active: boolean; canReclassify: boolean;
+  diagnose: () => void; connectionRequest: number; active: boolean; fixture?: boolean; canReclassify: boolean;
   history: Snapshot[]; remove: (entry: Snapshot) => Promise<void>;
   refreshSoftware: () => void; reclassify: () => void; clear: () => Promise<void>;
 }) {
+  const client = useQueryClient();
   const plan = settings.schedule;
   const target = drive?.driveType === 'fixed' && drive.volumeId ? drive : undefined;
   const matches = plan && plan.volumeId === target?.volumeId && plan.scope === target.scope;
@@ -36,6 +37,44 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
       entry.volumeId ? label(zh.state, entry.state) : '旧版'].join(' · ');
   const [clearing, setClearing] = useState(false);
   const [clearIssue, setClearIssue] = useState('');
+  const [proposal, setProposal] = useState<DataDirProposal>();
+  const [pickingDir, setPickingDir] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [dirIssue, setDirIssue] = useState('');
+  const pickDataDir = async () => {
+    if (draftCount > 0) {review(); return;}
+    setDirIssue('');
+    setPickingDir(true);
+    try {
+      const picked = await api.pickDataDirectory();
+      if (picked) setProposal(picked);
+    } catch (error) {setDirIssue(errorText(error));}
+    finally {setPickingDir(false);}
+  };
+  const restoreDefaultDir = () => {
+    if (draftCount > 0) {review(); return;}
+    if (!data.data) return;
+    setDirIssue('');
+    setProposal({
+      targetPath: data.data.configPath,
+      currentPath: data.data.path,
+      requiredBytes: String(BigInt(data.data.cacheBytes) + BigInt(data.data.logBytes)),
+      freeBytes: '',
+      isDefault: true,
+    });
+  };
+  const commitMigration = async (restartNow: boolean) => {
+    if (!proposal) return;
+    setMigrating(true);
+    setDirIssue('');
+    try {
+      const updated = await api.scheduleDataDirMigration(proposal.isDefault ? null : proposal.targetPath, true);
+      client.setQueryData(['app-data'], updated);
+      setProposal(undefined);
+      if (restartNow) await api.restartApp();
+    } catch (error) {setDirIssue(errorText(error));}
+    finally {setMigrating(false);}
+  };
   useEffect(() => {
     if (connectionRequest) connection.current?.scrollIntoView({block: 'start'});
   }, [connectionRequest]);
@@ -125,17 +164,41 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
       </section>
       <section className="settings-section" aria-labelledby="local-settings">
         <h2 id="local-settings">维护与本机数据</h2>
+        {data.data?.migrationNotice && <p role="status" className="notice">{data.data.migrationNotice}</p>}
+        {data.data?.migrationError && <p role="alert" className="notice">{data.data.migrationError}</p>}
         <dl className="settings-group capability-matrix local-data">
           <div><dt>分析缓存</dt><dd className="numbers">{formatBytes(data.data?.cacheBytes ?? null, settings.unit)}</dd></div>
+          <div><dt>WebView 缓存</dt><dd className="numbers">{formatBytes(data.data?.webviewBytes ?? null, settings.unit)}</dd></div>
           <div><dt>应用日志</dt><dd className="numbers">{formatBytes(data.data?.logBytes ?? null, settings.unit)}</dd></div>
-          <div><dt>本机数据占用</dt><dd className="numbers">{formatBytes(data.data?.managedBytes ?? null, settings.unit)}</dd></div>
-          <div className="local-data-path"><dt>数据目录</dt><dd className="path">{data.data?.path ?? '--'}</dd></div>
+          <div><dt>数据目录占用</dt><dd className="numbers">{formatBytes(data.data?.managedBytes ?? null, settings.unit)}</dd></div>
+          <div className="local-data-path"><dt>数据目录（{data.data?.isDefaultDataDir === false ? '自定义' : '默认'}）</dt>
+            <dd className="path">{data.data?.path ?? '--'}</dd></div>
+          <div className="local-data-path"><dt>配置目录（用户目录 .dir-lens）</dt>
+            <dd className="path">{data.data?.configPath ?? '--'}</dd></div>
           <div className="local-data-path"><dt>自定义规则</dt><dd className="path">{rules.data?.userRulesPath ??
-            (data.data ? `${data.data.path}\\user-rules.json` : '--')}</dd></div>
+            (data.data ? `${data.data.configPath}\\user-rules.json` : '--')}</dd></div>
         </dl>
+        {data.data?.pendingDataDir && <div className="notice" role="status">
+          <p>已计划在下次启动时将数据目录迁移至 <span className="path">{data.data.pendingDataDir}</span></p>
+          <div className="panel-actions settings-maintenance">
+            <Button type="primary" disabled={active || migrating} onClick={() => void api.restartApp()}>立即重启并迁移</Button>
+            <Button disabled={active || migrating} onClick={async () => {
+              setDirIssue('');
+              try {
+                const updated = await api.cancelDataDirMigration();
+                client.setQueryData(['app-data'], updated);
+              } catch (error) {setDirIssue(errorText(error));}
+            }}>取消待迁移</Button>
+          </div>
+        </div>}
+        {dirIssue && !proposal && <p className="notice" role="alert">{dirIssue}</p>}
         {data.data?.complete === false && <p className="notice" role="status">部分本机数据无法统计。</p>}
         {data.error && <p className="notice" role="alert">{errorText(data.error)}</p>}
         <div className="panel-actions settings-maintenance">
+          <Button icon={<Icon name="folderOpen" />} disabled={active || saving || fixture || pickingDir || !data.data}
+            loading={pickingDir} onClick={() => void pickDataDir()}>更改数据目录…</Button>
+          {data.data?.isDefaultDataDir === false && <Button disabled={active || saving || fixture || migrating}
+            onClick={restoreDefaultDir}>恢复默认目录</Button>}
           <Button icon={<Icon name="apps" />} disabled={active} onClick={refreshSoftware}>刷新本机软件清单</Button>
           <Button icon={<Icon name="rules" />} disabled={!canReclassify || active} onClick={reclassify}>重新识别当前快照</Button>
         </div>
@@ -168,6 +231,24 @@ export function SettingsPage({drive, latest, attempt, paused, draftCount, review
         confirm && <><p>{snapshotLabel(confirm)}</p>
           <p>移除后将无法再查阅或对比这份快照。磁盘上的目录、文件和已保存的标注均会保留。</p></>}
       {clearIssue && <p className="notice" role="alert">{clearIssue}</p>}
+    </Modal>
+    <Modal title={proposal?.isDefault ? '恢复默认数据目录？' : '迁移数据目录？'} open={Boolean(proposal)}
+      onCancel={() => {if (!migrating) setProposal(undefined);}}
+      footer={[
+        <Button key="cancel" disabled={migrating} onClick={() => setProposal(undefined)}>取消</Button>,
+        <Button key="later" disabled={migrating || active} loading={migrating}
+          onClick={() => void commitMigration(false)}>仅保存，稍后手动重启</Button>,
+        <Button key="restart" type="primary" disabled={migrating || active} loading={migrating}
+          onClick={() => void commitMigration(true)}>立即重启并迁移</Button>,
+      ]}>
+      {proposal && <>
+        <p><strong>当前目录：</strong><span className="path">{proposal.currentPath}</span></p>
+        <p><strong>目标目录：</strong><span className="path">{proposal.targetPath}</span></p>
+        <p>预计需要迁移 {formatBytes(proposal.requiredBytes, settings.unit)}
+          {proposal.freeBytes && `，目标驱动器可用 ${formatBytes(proposal.freeBytes, settings.unit)}`}。</p>
+        <p>重启应用时将自动迁移快照与标注数据库，并重建 WebView 缓存至新目录，随后释放原目录占用；配置文件与自定义规则保留在配置目录。</p>
+      </>}
+      {dirIssue && <p className="notice" role="alert">{dirIssue}</p>}
     </Modal>
   </main>;
 }
