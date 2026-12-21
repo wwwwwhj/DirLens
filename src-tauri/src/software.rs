@@ -1,6 +1,4 @@
-mod local;
 use crate::model::*;
-pub use local::LocalProduct;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -9,9 +7,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use windows::{
+    ApplicationModel::Package,
     Management::Deployment::PackageManager,
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -39,8 +38,6 @@ pub struct SoftwareRecord {
 pub struct Catalog {
     pub observed: u64,
     pub records: Vec<SoftwareRecord>,
-    #[serde(skip)]
-    pub local: Vec<LocalProduct>,
     pub limitations: Vec<String>,
     #[serde(skip)]
     pub incomplete: bool,
@@ -73,6 +70,15 @@ pub fn path_matches(path: &Path, rule: &Path, descendants: bool) -> bool {
             return false;
         };
         if actual == expected {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (actual.as_os_str().to_str(), expected.as_os_str().to_str())
+            && a.is_ascii()
+            && b.is_ascii()
+        {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
             continue;
         }
         let units = |part: Component<'_>| part.as_os_str().encode_wide().collect::<Vec<_>>();
@@ -156,10 +162,464 @@ impl Key {
     }
 }
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResidueHints {
     processes: std::collections::BTreeSet<String>,
     services: std::collections::BTreeSet<String>,
     incomplete: bool,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveProcessCheck {
+    pub processes: Vec<String>,
+    pub incomplete: bool,
+}
+
+fn expected_process_names(path: &Path, attribution: &Attribution) -> Vec<&'static str> {
+    let lower = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut names: Vec<&'static str> = Vec::new();
+    let mut add = |list: &[&'static str]| {
+        for &p in list {
+            if !names.contains(&p) {
+                names.push(p);
+            }
+        }
+    };
+    let cand_names: Vec<String> = attribution
+        .candidates
+        .iter()
+        .map(|c| c.name.to_lowercase())
+        .collect();
+    let rule_scopes: Vec<String> = attribution
+        .evidence
+        .iter()
+        .filter(|e| e.kind == "rule")
+        .map(|e| e.scope.to_ascii_lowercase())
+        .collect();
+    let has_rule = |prefix: &str| {
+        attribution.candidates.iter().any(|c| {
+            c.id.strip_prefix("rule:")
+                .is_some_and(|id| id.starts_with(prefix))
+        })
+    };
+    let has_owner = |owner: &str| cand_names.iter().any(|n| n == owner);
+    let has_scope = |needle: &str| rule_scopes.iter().any(|s| s.contains(needle));
+
+    if has_rule("chrome-") || lower.contains("\\google\\chrome") {
+        add(&["chrome"]);
+    }
+    if has_rule("edge-") || lower.contains("\\microsoft\\edge") {
+        add(&["msedge"]);
+    }
+    if has_rule("brave-") || lower.contains("\\brave-browser") {
+        add(&["brave"]);
+    }
+    if has_rule("vivaldi-") || lower.contains("\\vivaldi\\") {
+        add(&["vivaldi"]);
+    }
+    if has_rule("firefox-") || lower.contains("\\firefox\\") {
+        add(&["firefox"]);
+    }
+    if has_rule("opera-") || lower.contains("\\opera software\\") {
+        add(&["opera"]);
+    }
+    if has_rule("360se-") || lower.contains("\\360se") {
+        add(&["360se"]);
+    }
+    if has_rule("360chrome") || lower.contains("\\360chrome") {
+        add(&["360chrome"]);
+    }
+    if has_rule("qqbrowser-") || lower.contains("\\qqbrowser") {
+        add(&["qqbrowser"]);
+    }
+    if has_rule("quark-") || lower.contains("\\quark\\") {
+        add(&["quark"]);
+    }
+    if has_rule("vscode-insiders") || lower.contains("\\code - insiders") {
+        add(&["code - insiders"]);
+    } else if has_rule("vscode-") || lower.contains("\\roaming\\code\\") {
+        add(&["code"]);
+    }
+    if has_rule("cursor-") || lower.contains("\\cursor\\") || lower.contains("\\cursor-agent") {
+        add(&["cursor", "cursor-agent"]);
+    }
+    if has_rule("windsurf-") || lower.contains("\\windsurf\\") {
+        add(&["windsurf"]);
+    }
+    if has_rule("trae-") || lower.contains("\\trae\\") {
+        add(&["trae"]);
+    }
+    if has_rule("qoder-") || lower.contains("\\qoder\\") {
+        add(&["qoder", "qoder ide"]);
+    }
+    if has_rule("t3code-") || lower.contains("\\t3code-v2") {
+        add(&["t3 code (beta)", "t3code"]);
+    }
+    if has_rule("zed-") || lower.contains("\\zed\\") {
+        add(&["zed"]);
+    }
+    if has_rule("sublime-") || lower.contains("\\sublime text\\") {
+        add(&["sublime_text", "plugin_host"]);
+    }
+    if has_rule("typescript-") || lower.contains("\\microsoft\\typescript") {
+        add(&[
+            "code",
+            "code - insiders",
+            "cursor",
+            "windsurf",
+            "vscodium",
+            "zed",
+            "trae",
+            "devenv",
+            "node",
+        ]);
+    }
+    if has_rule("vscode-cpptools") || lower.contains("\\vscode-cpptools") {
+        add(&["code", "code - insiders", "cpptools"]);
+    }
+    if has_rule("visualstudio-")
+        || has_rule("nuget-")
+        || has_rule("msbuild-")
+        || has_owner("nuget")
+        || has_owner("msbuild")
+        || has_owner("visual studio")
+        || has_scope("nuget")
+        || has_scope("msbuild")
+        || lower.contains("\\microsoft\\msbuild")
+        || lower.contains("\\nuget\\")
+        || lower.contains("\\.nuget\\packages")
+    {
+        add(&["devenv", "dotnet", "msbuild"]);
+    }
+    if has_rule("jetbrains-") || lower.contains("\\jetbrains\\") {
+        add(&[
+            "idea64",
+            "pycharm64",
+            "webstorm64",
+            "clion64",
+            "rider64",
+            "goland64",
+            "datagrip64",
+            "phpstorm64",
+            "rubymine64",
+            "rustrover64",
+            "dataspell64",
+            "jetbrains-toolbox",
+        ]);
+    }
+    if has_rule("android-") || lower.contains("\\androidstudio") {
+        add(&["studio64"]);
+    }
+    if has_rule("claude-")
+        || has_owner("claude code")
+        || has_scope("claude")
+        || lower.contains("\\.claude")
+        || lower.contains("\\claude\\")
+    {
+        add(&["claude"]);
+    }
+    if has_rule("ai-codex")
+        || has_rule("codex-")
+        || has_owner("codex")
+        || has_scope(".codex")
+        || lower.contains("\\.codex")
+    {
+        add(&["codex"]);
+    }
+    if has_rule("copilot-cli")
+        || has_owner("github copilot cli")
+        || has_scope("copilot/pkg")
+        || lower.contains("\\copilot\\pkg")
+    {
+        add(&["copilot"]);
+    }
+    if has_rule("ai-ollama")
+        || has_owner("ollama")
+        || has_scope("ollama")
+        || lower.contains("\\.ollama")
+        || lower.contains("\\ollama")
+    {
+        add(&["ollama", "ollama app"]);
+    }
+    if has_rule("docker-")
+        || has_owner("docker")
+        || has_scope("docker")
+        || lower.contains("\\docker\\")
+    {
+        add(&["docker desktop", "docker", "com.docker.backend"]);
+    }
+    if has_rule("podman-")
+        || has_owner("podman")
+        || has_scope("containers")
+        || lower.contains("\\share\\containers")
+    {
+        add(&["podman", "podman desktop"]);
+    }
+    if has_rule("npm-")
+        || has_rule("pnpm-")
+        || has_rule("yarn-")
+        || has_rule("node-gyp")
+        || has_rule("electron-")
+        || has_owner("npm")
+        || has_owner("pnpm")
+        || has_owner("yarn")
+        || has_scope("npm-cache")
+        || has_scope("pnpm")
+        || has_scope("yarn/cache")
+        || lower.contains("\\npm-cache")
+        || lower.contains("\\pnpm\\")
+        || lower.contains("\\yarn\\")
+        || lower.contains("\\node-gyp")
+        || lower.contains("\\electron\\")
+    {
+        add(&["node", "npm", "pnpm", "yarn"]);
+    }
+    if has_rule("bun-") || has_owner("bun") || has_scope(".bun") || lower.contains("\\.bun") {
+        add(&["bun", "bunx"]);
+    }
+    if has_rule("pip-")
+        || has_rule("uv-")
+        || has_rule("poetry-")
+        || has_rule("conda-")
+        || has_rule("pyenv-")
+        || has_rule("pytest-")
+        || has_owner("pip")
+        || has_owner("uv")
+        || has_owner("poetry")
+        || has_owner("conda")
+        || has_owner("pyenv")
+        || has_owner("pytest")
+        || has_scope("pip/cache")
+        || has_scope("uv/cache")
+        || has_scope("pypoetry")
+        || has_scope("conda")
+        || has_scope(".pyenv")
+        || has_scope(".pytest_cache")
+        || lower.contains("\\pip\\")
+        || lower.contains("\\uv\\")
+        || lower.contains("\\pypoetry\\")
+        || lower.contains("\\conda\\")
+        || lower.contains("\\.conda")
+        || lower.contains("\\.pyenv")
+        || lower.contains("\\.pytest_cache")
+    {
+        add(&["python", "pythonw", "uv", "poetry", "conda", "pytest"]);
+    }
+    if has_rule("go-")
+        || has_owner("go")
+        || has_scope("go-build")
+        || has_scope("go/pkg/mod")
+        || lower.contains("\\go-build")
+        || lower.contains("\\go\\pkg\\mod")
+    {
+        add(&["go"]);
+    }
+    if has_rule("cargo-")
+        || has_rule("rustup-")
+        || has_owner("cargo")
+        || has_owner("rustup")
+        || has_scope(".cargo")
+        || has_scope(".rustup")
+        || lower.contains("\\.cargo")
+        || lower.contains("\\.rustup")
+    {
+        add(&["cargo", "rustc", "rustup", "rust-analyzer"]);
+    }
+    if has_rule("gradle-")
+        || has_owner("gradle")
+        || has_scope(".gradle")
+        || lower.contains("\\.gradle")
+    {
+        add(&["gradle", "java", "javaw"]);
+    }
+    if has_rule("office-")
+        || has_rule("outlook-")
+        || has_owner("microsoft office")
+        || has_scope("microsoft/office/")
+        || has_scope("microsoft/outlook/")
+        || lower.contains("\\microsoft\\office\\")
+        || lower.contains("\\microsoft\\outlook\\")
+    {
+        add(&["winword", "excel", "powerpnt", "outlook"]);
+    }
+    if has_rule("onedrive-") || lower.contains("\\onedrive") {
+        add(&["onedrive"]);
+    }
+    if has_rule("google-drivefs") || lower.contains("\\drivefs") {
+        add(&["googledrivefs"]);
+    }
+    if has_rule("adobe-") || lower.contains("\\adobe\\") {
+        add(&[
+            "adobe premiere pro",
+            "afterfx",
+            "adobe media encoder",
+            "adobe audition",
+            "audition",
+            "photoshop",
+        ]);
+    }
+    if has_rule("wechat-") || lower.contains("xwechat") || lower.contains("wechat files") {
+        add(&["wechat", "weixin"]);
+    }
+    if has_rule("wxwork-") || lower.contains("\\wxwork") {
+        add(&["wxwork"]);
+    }
+    if has_rule("qq-") || lower.contains("\\tencent files") || lower.contains("\\qq\\") {
+        add(&["qq"]);
+    }
+    if has_rule("wps-") || lower.contains("\\kingsoft\\") {
+        add(&["wps", "et", "wpp", "wpscloudsvr"]);
+    }
+    if has_rule("discord-ptb") || lower.contains("\\discordptb") {
+        add(&["discordptb"]);
+    } else if has_rule("discord-canary") || lower.contains("\\discordcanary") {
+        add(&["discordcanary"]);
+    } else if has_rule("discord-") || lower.contains("\\discord\\") {
+        add(&["discord"]);
+    }
+    if has_rule("vesktop-") || lower.contains("\\vesktop") {
+        add(&["vesktop"]);
+    }
+    if has_rule("slack-") || lower.contains("\\slack\\") {
+        add(&["slack"]);
+    }
+    if has_rule("teams-") || lower.contains("msteams") {
+        add(&["teams", "ms-teams"]);
+    }
+    if has_rule("lark-")
+        || has_scope("larkshell")
+        || has_scope("larkinternational")
+        || lower.contains("\\larkshell")
+        || lower.contains("\\larkinternational")
+    {
+        add(&["feishu", "lark"]);
+    }
+    if has_rule("steam-") || lower.contains("\\steam") {
+        add(&["steam", "steamwebhelper"]);
+    }
+    if has_rule("epic-") || lower.contains("\\epicgameslauncher") {
+        add(&["epicgameslauncher"]);
+    }
+    if has_rule("ea-") || lower.contains("\\ea desktop") || lower.contains("\\origin\\") {
+        add(&["eadesktop", "eabackgroundservice", "origin"]);
+    }
+    if has_rule("gog-") || lower.contains("\\gog.com\\galaxy") {
+        add(&["galaxyclient"]);
+    }
+    if has_rule("ubisoft-") || lower.contains("\\ubisoft game launcher") {
+        add(&["upc", "ubisoftconnect"]);
+    }
+    if has_rule("battlenet-") || has_rule("battle-") || lower.contains("\\battle.net") {
+        add(&["battle.net"]);
+    }
+    if has_rule("jianying-") || lower.contains("\\jianyingpro") {
+        add(&["jianyingpro"]);
+    }
+    if has_rule("capcut-") || lower.contains("\\capcut") {
+        add(&["capcut"]);
+    }
+    if has_rule("kiro-") || lower.contains("\\roaming\\kiro") {
+        add(&["kiro"]);
+    }
+    if has_rule("codebuddy-") || lower.contains("\\roaming\\codebuddy") {
+        add(&["codebuddy"]);
+    }
+    if has_rule("notion-") || lower.contains("\\roaming\\notion") {
+        add(&["notion"]);
+    }
+    if has_rule("obsidian-") || lower.contains("\\roaming\\obsidian") {
+        add(&["obsidian"]);
+    }
+    if has_rule("nvidia-app-") || lower.contains("\\nvidia app\\") {
+        add(&["nvidia app"]);
+    }
+    if has_rule("wemeet-") || lower.contains("\\tencent\\wemeet") {
+        add(&["wemeetapp", "wemeet"]);
+    }
+    if has_rule("baidunetdisk-")
+        || has_rule("baidu-")
+        || lower.contains("\\baiduyunguanjia")
+        || lower.contains("\\baidunetdisk")
+    {
+        add(&["baidunetdisk", "baiduyunguanjia"]);
+    }
+    if has_rule("squirrel-") || has_scope("squirreltemp") || lower.contains("\\squirreltemp") {
+        add(&["update", "squirrel"]);
+    }
+    if has_rule("obs-") || has_owner("obs studio") || lower.contains("\\obs-studio") {
+        add(&["obs64", "obs32"]);
+    }
+
+    names
+}
+
+/// Returns only the currently running process names that match this entry's expected software owners.
+pub fn running_processes_for_entry(path: &Path, attribution: &Attribution) -> ActiveProcessCheck {
+    use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
+    let expected = expected_process_names(path, attribution);
+    if expected.is_empty() {
+        return ActiveProcessCheck::default();
+    }
+    let mut found = std::collections::BTreeSet::new();
+    let mut incomplete = false;
+    if let Ok(handle) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = unsafe { Process32FirstW(handle, &mut entry) };
+        while next.is_ok() {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            let lower = name.to_lowercase();
+            let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+            if expected.contains(&stem) {
+                found.insert(name);
+            }
+            next = unsafe { Process32NextW(handle, &mut entry) };
+        }
+        if let Err(error) = next {
+            incomplete = error.code() != ERROR_NO_MORE_ITEMS.to_hresult();
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    } else {
+        incomplete = true;
+    }
+    ActiveProcessCheck {
+        processes: found.into_iter().collect(),
+        incomplete,
+    }
+}
+
+fn process_alias(stem: &str) -> Option<&'static str> {
+    match stem {
+        "chrome" => Some("app:google.chrome"),
+        "msedge" => Some("app:microsoft.edge"),
+        "code" => Some("app:microsoft.vscode"),
+        "idea64" => Some("app:jetbrains.idea"),
+        "pycharm64" => Some("app:jetbrains.pycharm"),
+        "webstorm64" => Some("app:jetbrains.webstorm"),
+        "clion64" => Some("app:jetbrains.clion"),
+        "rider64" => Some("app:jetbrains.rider"),
+        "goland64" => Some("app:jetbrains.goland"),
+        "datagrip64" => Some("app:jetbrains.datagrip"),
+        "phpstorm64" => Some("app:jetbrains.phpstorm"),
+        "rubymine64" => Some("app:jetbrains.rubymine"),
+        "rustrover64" => Some("app:jetbrains.rustrover"),
+        "studio64" => Some("app:google.androidstudio"),
+        "resolve" => Some("app:blackmagic.resolve"),
+        "wechat" | "weixin" => Some("app:tencent.wechat"),
+        "wxwork" => Some("app:tencent.wecom"),
+        "wps" => Some("app:kingsoft.wps"),
+        _ => None,
+    }
 }
 
 // 只返回已有软件分组的匹配标识，不保存进程列表、命令行或服务配置。
@@ -167,6 +627,11 @@ pub fn residue_hints(ids: &std::collections::HashSet<String>) -> ResidueHints {
     use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
     let mut hints = ResidueHints::default();
     let matching = |name: &str| {
+        if let Some(alias) = process_alias(name)
+            && ids.contains(alias)
+        {
+            return Some(alias.to_owned());
+        }
         crate::ownership::identity("local:hint", name)
             .map(|(id, _)| id)
             .filter(|id| ids.contains(id))
@@ -352,7 +817,56 @@ fn install_location(path: PathBuf, roots: &BTreeMap<String, PathBuf>) -> Option<
     Some(parent)
 }
 
-pub fn collect(infer_software: bool) -> Catalog {
+fn package_records(packages: &[Package], roots: &BTreeMap<String, PathBuf>) -> Vec<SoftwareRecord> {
+    let mut records = Vec::with_capacity(packages.len());
+    for pkg in packages {
+        let Ok(id) = pkg.Id() else {
+            continue;
+        };
+        let Ok(full) = id.FullName() else {
+            continue;
+        };
+        let Some(name) = pkg
+            .DisplayName()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| id.Name().ok())
+        else {
+            continue;
+        };
+        // 优先读取登记的路径字符串。仅在旧系统缺少 IPackage8 时使用原有包登记接口。
+        let path = pkg
+            .InstalledPath()
+            .or_else(|error| {
+                if error.code() == windows::Win32::Foundation::E_NOINTERFACE {
+                    pkg.InstalledLocation()?.Path()
+                } else {
+                    Err(error)
+                }
+            })
+            .ok()
+            .and_then(|p| install_location(PathBuf::from(OsString::from_wide(&p)), roots));
+        records.push(SoftwareRecord {
+            id: format!("package:{full}"),
+            name: name.to_string_lossy(),
+            publisher: pkg
+                .PublisherDisplayName()
+                .ok()
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_string_lossy()),
+            version: id
+                .Version()
+                .ok()
+                .map(|v| format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision)),
+            sources: vec![format!("MSIX/AppX / 当前用户 / {full}")],
+            installation: path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            location: path,
+        });
+    }
+    records
+}
+
+pub fn collect() -> Catalog {
     let mut catalog = Catalog {
         observed: now(),
         ..Default::default()
@@ -418,8 +932,8 @@ pub fn collect(infer_software: bool) -> Catalog {
                 }
             };
             for index in 0.. {
-                let mut buf = [0u16; 256];
-                let mut len = 256;
+                let mut buf = [0u16; 257];
+                let mut len = buf.len() as u32;
                 let code = unsafe {
                     RegEnumKeyExW(
                         key.0,
@@ -435,14 +949,31 @@ pub fn collect(infer_software: bool) -> Catalog {
                 if code == ERROR_NO_MORE_ITEMS {
                     break;
                 }
+                if code == ERROR_MORE_DATA {
+                    catalog.incomplete = true;
+                    catalog
+                        .limitations
+                        .push(format!("{user} {label} 位子键名称过长已跳过"));
+                    continue;
+                }
                 if code != ERROR_SUCCESS {
+                    catalog.incomplete = true;
                     catalog
                         .limitations
                         .push(format!("{user} {label} 位枚举中断 ({})", code.0));
                     break;
                 }
-                let Ok(record) = Key::open(key.0, PCWSTR(buf.as_ptr()), view) else {
-                    continue;
+                let record = match Key::open(key.0, PCWSTR(buf.as_ptr()), view) {
+                    Ok(record) => record,
+                    Err(code) => {
+                        if code != ERROR_FILE_NOT_FOUND.0 {
+                            catalog.incomplete = true;
+                            catalog
+                                .limitations
+                                .push(format!("{user} {label} 位子键读取受限 ({code})"));
+                        }
+                        continue;
+                    }
                 };
                 let Some(name) = record.text(w!("DisplayName")) else {
                     continue;
@@ -479,7 +1010,7 @@ pub fn collect(infer_software: bool) -> Catalog {
                     publisher.as_deref().unwrap_or("").to_lowercase(),
                     version.as_deref().unwrap_or(""),
                     path.as_ref()
-                        .map(|p| format!("{:?}", encode(p)))
+                        .map(|p| path_key(p))
                         .unwrap_or_else(|| subkey.to_lowercase())
                 );
                 let entry = records.entry(signature).or_insert_with(|| SoftwareRecord {
@@ -507,53 +1038,39 @@ pub fn collect(infer_software: bool) -> Catalog {
             .and_then(|manager| manager.FindPackagesByUserSecurityId(&HSTRING::new()));
         match packages {
             Ok(packages) => {
-                for pkg in packages {
-                    let Ok(id) = pkg.Id() else {
-                        continue;
-                    };
-                    let Ok(full) = id.FullName() else {
-                        continue;
-                    };
-                    let Some(name) = pkg
-                        .DisplayName()
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| id.Name().ok())
-                    else {
-                        continue;
-                    };
-                    let path = pkg
-                        .InstalledLocation()
-                        .and_then(|p| p.Path())
-                        .ok()
-                        .and_then(|p| {
-                            install_location(PathBuf::from(OsString::from_wide(&p)), &catalog.roots)
-                        });
-                    catalog.records.push(SoftwareRecord {
-                        id: format!("package:{full}"),
-                        name: name.to_string_lossy(),
-                        publisher: pkg
-                            .PublisherDisplayName()
+                let packages: Vec<_> = packages.into_iter().collect();
+                let roots = &catalog.roots;
+                // 读取本地化显示名可能阻塞。最多四组，按原枚举顺序合并，失败的组在当前 MTA 重试。
+                std::thread::scope(|scope| {
+                    let groups = packages.chunks(packages.len().div_ceil(4).max(1));
+                    let workers = groups
+                        .map(|group| {
+                            let worker =
+                                std::thread::Builder::new().spawn_scoped(scope, move || {
+                                    unsafe {
+                                        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?
+                                    };
+                                    let records = package_records(group, roots);
+                                    unsafe { CoUninitialize() };
+                                    Some(records)
+                                });
+                            (group, worker)
+                        })
+                        .collect::<Vec<_>>();
+                    for (group, worker) in workers {
+                        let records = worker
                             .ok()
-                            .filter(|p| !p.is_empty())
-                            .map(|p| p.to_string_lossy()),
-                        version: id
-                            .Version()
-                            .ok()
-                            .map(|v| format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision)),
-                        sources: vec![format!("MSIX/AppX / 当前用户 / {full}")],
-                        installation: path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        location: path,
-                    });
-                }
+                            .and_then(|w| w.join().ok())
+                            .flatten()
+                            .unwrap_or_else(|| package_records(group, roots));
+                        catalog.records.extend(records);
+                    }
+                });
             }
             Err(error) => catalog.limitations.push(format!(
                 "当前用户 MSIX/AppX 枚举不可用 ({:#x})",
                 error.code().0
             )),
-        }
-        if infer_software {
-            catalog.local = local::collect(&catalog);
         }
         unsafe {
             CoUninitialize();
@@ -632,5 +1149,67 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn expected_process_names_match_via_real_rules() {
+        let mut catalog = Catalog::default();
+        catalog.roots.insert(
+            "LocalAppData".into(),
+            PathBuf::from(r"C:\Users\Demo\AppData\Local"),
+        );
+        catalog.roots.insert(
+            "RoamingAppData".into(),
+            PathBuf::from(r"C:\Users\Demo\AppData\Roaming"),
+        );
+        catalog
+            .roots
+            .insert("UserProfile".into(), PathBuf::from(r"C:\Users\Demo"));
+        let rules = crate::rules::Rules::load(&catalog).unwrap();
+
+        let cpptools_path = Path::new(r"C:\Users\Demo\AppData\Local\Microsoft\vscode-cpptools");
+        let cpptools_procs =
+            expected_process_names(cpptools_path, &rules.explain(cpptools_path, None));
+        assert!(cpptools_procs.contains(&"cpptools"));
+
+        let pnpm_path = Path::new(r"C:\Users\Demo\AppData\Local\pnpm\store");
+        let pnpm_procs = expected_process_names(pnpm_path, &rules.explain(pnpm_path, None));
+        assert!(pnpm_procs.contains(&"pnpm"));
+
+        let uv_path = Path::new(r"C:\Users\Demo\AppData\Local\uv\cache");
+        let uv_procs = expected_process_names(uv_path, &rules.explain(uv_path, None));
+        assert!(uv_procs.contains(&"uv"));
+
+        let discord_ptb = Path::new(r"C:\Users\Demo\AppData\Roaming\discordptb\Cache");
+        let discord_procs = expected_process_names(discord_ptb, &rules.explain(discord_ptb, None));
+        assert!(discord_procs.contains(&"discordptb"));
+
+        let claude_ver = Path::new(r"C:\Users\Demo\.local\share\claude\versions");
+        let claude_procs = expected_process_names(claude_ver, &rules.explain(claude_ver, None));
+        assert!(claude_procs.contains(&"claude"));
+
+        let ollama_path = Path::new(r"C:\Users\Demo\.ollama\models");
+        let ollama_procs = expected_process_names(ollama_path, &rules.explain(ollama_path, None));
+        assert!(ollama_procs.contains(&"ollama"));
+
+        let go_path = Path::new(r"C:\Users\Demo\AppData\Local\go-build");
+        assert!(expected_process_names(go_path, &rules.explain(go_path, None)).contains(&"go"));
+
+        let cargo_path = Path::new(r"C:\Users\Demo\.cargo\registry");
+        assert!(
+            expected_process_names(cargo_path, &rules.explain(cargo_path, None)).contains(&"cargo")
+        );
+
+        let gradle_path = Path::new(r"C:\Users\Demo\.gradle\caches");
+        assert!(
+            expected_process_names(gradle_path, &rules.explain(gradle_path, None))
+                .contains(&"gradle")
+        );
+
+        let office_path = Path::new(r"C:\Users\Demo\AppData\Local\Microsoft\Office\16.0\Wef");
+        assert!(
+            expected_process_names(office_path, &rules.explain(office_path, None))
+                .contains(&"winword")
+        );
     }
 }

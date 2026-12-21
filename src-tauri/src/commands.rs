@@ -1,15 +1,14 @@
-use crate::{
+use dir_lens::{
     db::{self, ClassificationSummary, Cursor, Page, Summary, View},
     growth::{self, Comparison, SnapshotRef},
     model::*,
-    report::{self, Export, Format},
     rules::ExplanationRulesPayload,
     service::{AppData, Job, Service},
     settings::{AppSettings, CustomRule, CustomRuleInput, ImportRulesResult},
-    software::{SoftwareRecord, decode},
+    software::SoftwareRecord,
 };
 use serde::Serialize;
-use tauri::{AppHandle, State, async_runtime::spawn_blocking};
+use tauri::{AppHandle, Manager, State, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
 async fn background<T: Send + 'static>(
@@ -30,45 +29,21 @@ pub async fn list_drives(service: State<'_, Service>) -> Result<Vec<DriveInfo>> 
     background(move || Ok(service.drives())).await
 }
 #[tauri::command]
-pub async fn compare_files(
-    service: State<'_, Service>,
-    snapshot_id: i64,
-    paths: [String; 2],
-    bytes: String,
-    progress: tauri::ipc::Channel<u32>,
-) -> Result<crate::duplicates::Verdict> {
-    let service = service.inner().clone();
-    background(move || {
-        service.compare_files(snapshot_id, paths, bytes, |percent| {
-            let _ = progress.send(percent);
-        })
-    })
-    .await
-}
-#[tauri::command]
-pub fn cancel_compare_files(service: State<'_, Service>) {
-    service
-        .check
-        .cancel
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-}
-#[tauri::command]
 pub async fn check_residue(
     service: State<'_, Service>,
     snapshot_id: i64,
-) -> Result<crate::software::ResidueHints> {
+) -> Result<dir_lens::software::ResidueHints> {
     let service = service.inner().clone();
     background(move || {
-        let summary = service
+        let (info, ids) = service
             .db
-            .read(move |conn| db::summary(conn, snapshot_id, true))?;
-        summary.snapshot.require_current()?;
-        if summary.snapshot.volume_id == "fixture" {
+            .read(move |conn| db::software_group_ids(conn, snapshot_id))?;
+        #[cfg(any(test, debug_assertions))]
+        if info.volume_id == "fixture" {
             return Ok(Default::default());
         }
-        crate::service::verify_volume(&summary.snapshot)?;
-        let ids = summary.group_bytes.into_iter().map(|row| row.0).collect();
-        Ok(crate::software::residue_hints(&ids))
+        dir_lens::service::verify_volume(&info)?;
+        Ok(dir_lens::software::residue_hints(&ids))
     })
     .await
 }
@@ -85,9 +60,32 @@ pub async fn project_usage(
 pub async fn query_large_files(
     service: State<'_, Service>,
     snapshot_id: i64,
-) -> Result<Vec<(String, String, Option<i64>)>> {
+) -> Result<Vec<LargeFileItem>> {
     let service = service.inner().clone();
     background(move || service.large_files(snapshot_id)).await
+}
+#[tauri::command]
+pub async fn inspect_entry_runtime(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+    node_id: Option<i64>,
+    file_path: Option<String>,
+    file_bytes: Option<String>,
+    file_attrs: Option<u32>,
+) -> Result<dir_lens::inspect::EntryRuntimeInspect> {
+    let service = service.inner().clone();
+    background(move || {
+        service.inspect_entry_runtime(snapshot_id, node_id, file_path, file_bytes, file_attrs)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn query_storage_insights(
+    service: State<'_, Service>,
+    snapshot_id: i64,
+) -> Result<dir_lens::insights::StorageInsights> {
+    let service = service.inner().clone();
+    background(move || service.storage_insights(snapshot_id)).await
 }
 #[tauri::command]
 pub async fn query_directory_files(
@@ -110,23 +108,19 @@ pub async fn rollup_sizes_from_everything(
     background(move || service.start_rollup(snapshot_id)).await
 }
 #[tauri::command]
-pub fn start_inventory(
-    service: State<'_, Service>,
-    scope: String,
-    expected_volume: Option<String>,
-) -> Result<u32> {
-    match expected_volume {
-        Some(id) => service.start_on_volume(&scope, Some(id)),
-        None => service.start(&scope),
-    }
+pub async fn start_inventory(service: State<'_, Service>, scope: String) -> Result<u32> {
+    let service = service.inner().clone();
+    background(move || service.start(&scope)).await
 }
 #[tauri::command]
-pub fn get_job_status(service: State<'_, Service>, job_id: u32) -> Result<Job> {
-    service.job(job_id)
+pub async fn get_job_status(service: State<'_, Service>, job_id: u32) -> Result<Job> {
+    let service = service.inner().clone();
+    background(move || service.job(job_id)).await
 }
 #[tauri::command]
-pub fn cancel_job(service: State<'_, Service>, job_id: u32) -> Result<Job> {
-    service.cancel(job_id)
+pub async fn cancel_job(service: State<'_, Service>, job_id: u32) -> Result<Job> {
+    let service = service.inner().clone();
+    background(move || service.cancel(job_id)).await
 }
 #[tauri::command]
 pub async fn list_snapshots(service: State<'_, Service>, scope: String) -> Result<Vec<Snapshot>> {
@@ -175,19 +169,6 @@ pub async fn query_directories(
     .await
 }
 #[tauri::command]
-pub async fn list_unexplained_software_groups(
-    service: State<'_, Service>,
-    snapshot_id: i64,
-    revision: u32,
-    view: View,
-) -> Result<Vec<(String, String)>> {
-    let db = service.db.clone();
-    background(move || {
-        db.read(move |conn| db::unexplained_software_groups(conn, snapshot_id, revision, view))
-    })
-    .await
-}
-#[tauri::command]
 pub async fn get_directory_detail(
     service: State<'_, Service>,
     snapshot_id: i64,
@@ -214,26 +195,11 @@ pub async fn get_summary(
             .db
             .read(move |conn| db::summary(conn, snapshot_id, software))?;
         if software {
-            let catalog = service.catalog();
+            let catalog = service.catalog()?;
             // 枚举不完整时不推断登记消失。
             summary.catalog_incomplete = catalog.incomplete;
-            if service.preferences.settings()?.path_software_inference {
-                for product in &catalog.local {
-                    if let Some((id, _)) = crate::ownership::identity("local:exe", &product.name) {
-                        summary
-                            .local_programs
-                            .entry(id)
-                            .or_default()
-                            .push(db::ProgramEvidence {
-                                version: product.version.clone(),
-                                signer: product.signer.clone(),
-                                shortcut: product.shortcut.is_some(),
-                            });
-                    }
-                }
-            }
             for record in &catalog.records {
-                if let Some((id, _)) = crate::ownership::identity(&record.id, &record.name) {
+                if let Some((id, _)) = dir_lens::ownership::identity(&record.id, &record.name) {
                     let versions = summary.registered.entry(id).or_default();
                     if let Some(version) = &record.version
                         && !version.is_empty()
@@ -257,8 +223,9 @@ pub async fn get_classification_summary(
     background(move || db.read(move |conn| db::classification_summary(conn, snapshot_id))).await
 }
 #[tauri::command]
-pub fn refresh_software_catalog(service: State<'_, Service>) -> Result<u32> {
-    service.refresh_catalog()
+pub async fn refresh_software_catalog(service: State<'_, Service>) -> Result<u32> {
+    let service = service.inner().clone();
+    background(move || service.refresh_catalog()).await
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,7 +253,7 @@ pub async fn list_software(
     }
     let service = service.inner().clone();
     background(move || {
-        let catalog = service.catalog();
+        let catalog = service.catalog()?;
         let search = search.trim().to_lowercase();
         let mut total = 0;
         let mut records = Vec::new();
@@ -298,7 +265,7 @@ pub async fn list_software(
             if total >= offset && records.len() < 80 {
                 records.push(Registration {
                     record: record.clone(),
-                    group_id: crate::ownership::identity(&record.id, &record.name).map(|v| v.0),
+                    group_id: dir_lens::ownership::identity(&record.id, &record.name).map(|v| v.0),
                 });
             }
             total += 1;
@@ -329,68 +296,12 @@ pub async fn set_user_annotation(
             .db
             .read(move |conn| db::node(conn, snapshot_id, node_id))?;
         entry.info.require_current()?;
-        crate::service::verify_volume(&entry.info)?;
-        let identity = if entry.info.volume_id == "fixture" {
-            None
-        } else {
-            db::file_identity(&decode(&entry.native)).1
-        };
+        dir_lens::service::verify_volume(&entry.info)?;
         service.during_annotation(|| {
             service.db.call(move |conn| {
-                db::save_annotation(
-                    conn,
-                    snapshot_id,
-                    node_id,
-                    expected_revision,
-                    annotation,
-                    identity,
-                )
+                db::save_annotation(conn, snapshot_id, node_id, expected_revision, annotation)
             })
         })
-    })
-    .await
-}
-#[tauri::command]
-pub async fn export_report(
-    app: AppHandle,
-    service: State<'_, Service>,
-    snapshot_id: i64,
-    revision: u32,
-    selection: report::Selection,
-    format: Format,
-) -> Result<Option<Export>> {
-    if matches!(&selection, report::Selection::Directories(ids) if ids.len() > 200) {
-        return Err(Error::new("limits", "一次最多选择 200 个目录"));
-    }
-    let service = service.inner().clone();
-    background(move || {
-        let extension = format.extension();
-        let title = if matches!(&selection, report::Selection::File(_)) {
-            "文件说明"
-        } else {
-            "目录说明"
-        };
-        let Some(target) = app
-            .dialog()
-            .file()
-            .add_filter(extension.to_ascii_uppercase(), &[extension])
-            .set_file_name(format!("{title}-{}-{snapshot_id}.{extension}", now()))
-            .blocking_save_file()
-        else {
-            return Ok(None);
-        };
-        let target = target
-            .into_path()
-            .map_err(|e| Error::new("export_target", e.to_string()))?;
-        match selection {
-            report::Selection::Directories(ids) => {
-                report::export(&service.db, snapshot_id, revision, ids, format, &target)
-            }
-            report::Selection::File(file) => {
-                report::export_file(&service, snapshot_id, revision, file, format, &target)
-            }
-        }
-        .map(Some)
     })
     .await
 }
@@ -499,15 +410,14 @@ pub async fn remove_snapshot(
 pub async fn pick_data_directory(
     app: AppHandle,
     service: State<'_, Service>,
-) -> Result<Option<crate::storage::DataDirProposal>> {
+) -> Result<Option<dir_lens::storage::DataDirProposal>> {
     let service = service.inner().clone();
     background(move || {
-        let Some(picked) = app
-            .dialog()
-            .file()
-            .set_title("选择 DirLens 数据目录")
-            .blocking_pick_folder()
-        else {
+        let mut dialog = app.dialog().file().set_title("选择 DirLens 数据目录");
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(picked) = dialog.blocking_pick_folder() else {
             return Ok(None);
         };
         let path = picked

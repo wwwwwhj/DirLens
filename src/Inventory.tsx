@@ -1,10 +1,11 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
-import {useQueries} from '@tanstack/react-query';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {useQueries, useQueryClient} from '@tanstack/react-query';
 import {useVirtualizer} from '@tanstack/react-virtual';
 import {Dropdown, type MenuProps} from 'antd';
 import {api, type Cursor, type Directory, type FileEntry, type FileSort, type Snapshot, type Sort, type View} from './ipc';
 import {
-  count, date, errorText, formatBytes, formatPercent, ownerLevel, percentHint, percentWidth, shortDate, zh, type PercentBasis, type Unit,
+  count, date, decodeAttributeFlags, errorText, formatBytes, formatPercent, ownerLevel, percentHint, percentWidth, shortDate, zh,
+  type PercentBasis, type Unit,
 } from './zh';
 
 const paths = {
@@ -89,11 +90,16 @@ export function WidthHandle({panel = false}: {panel?: boolean}) {
   };
   const save = () => {
     const value = host()?.style.getPropertyValue(variable);
-    if (value) localStorage.setItem(variable, value);
-    else localStorage.removeItem(variable);
+    try {
+      if (value) localStorage.setItem(variable, value);
+      else localStorage.removeItem(variable);
+    } catch {
+      // 忽略受限或满额的本地存储错误。
+    }
   };
   useLayoutEffect(() => {
-    const value = localStorage.getItem(variable);
+    let value: string | null = null;
+    try {value = localStorage.getItem(variable);} catch {value = null;}
     if (value && /^\d+px$/.test(value)) host()?.style.setProperty(variable, value);
     const handle = ref.current;
     const container = host();
@@ -174,13 +180,13 @@ export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, vi
     if (stalePage(req) && !staleParents.has(req.parent)) staleParents.set(req.parent, req);
   }
   const pageOffset = (req: Request) => req.kind === 'file' ? req.offset : req.cursor?.offset;
-  const load = (request: Request) => setPaging((current) => {
+  const load = useCallback((request: Request) => setPaging((current) => {
     const pages = current?.generation === generation ? current.requests : [];
     if (pages.some((page) => page.parent === request.parent && page.kind === request.kind &&
       pageOffset(page) === pageOffset(request))) return current;
     return {generation, requests: [...pages, request]};
-  });
-  const parents = [root, ...(hierarchical ? expanded.keys() : [])];
+  }), [generation, setPaging]);
+  const parents = [root, ...(hierarchical ? [...expanded.values()].filter((entry) => entry.hasChildren || showFiles).map((entry) => entry.id) : [])];
   const requests: Request[] = parents.flatMap((parent) => {
     const branch: Request[] = [];
     if (parent === root || (parent !== null && expanded.get(parent)?.hasChildren)) {
@@ -208,6 +214,12 @@ export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, vi
       'code' in error && (error.code === 'provider_busy' || error.code === 'database_busy'),
     retryDelay: (attempt: number) => (attempt + 1) * 250,
   }))});
+  const client = useQueryClient();
+  const expired = results.some((r) => r.error && 'code' in r.error && r.error.code === 'snapshot_stale');
+  useEffect(() => {
+    // 采集批次会改变游标版本，只有实际撞上过期页时才请求最新快照，避免按批重载树。
+    if (expired) void client.invalidateQueries({queryKey: ['snapshots', scope]});
+  }, [client, expired, scope, snapshot?.revision]);
   const pages = new Map<number | null, number[]>();
   requests.forEach(({parent}, index) => {
     const indices = pages.get(parent) ?? [];
@@ -237,76 +249,93 @@ export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, vi
       return {generation, requests};
     });
   }, [replay, nextCursor, generation, setPaging]);
-  const lines: Line[] = [];
-  const filesSeen = new Set<string>();
-  let nextTargetPage: Request | undefined;
-  const append = (parent: number | null, depth: number, parentKey?: string, parentBytes = used) => {
-    const indices = pages.get(parent) ?? [];
-    const first = lines.length;
-    for (const kind of ['directory', 'file'] as const) {
-      const group = indices.filter((index) => requests[index].kind === kind);
-      let loaded = 0;
-      for (const [pageIndex, index] of group.entries()) {
-        const result = results[index];
-        const data = result.data;
-        const key = `${parent}-${kind}-${pageIndex}`;
-        if (!data) {
-          if (result.isError) lines.push({
-            key, depth, parentKey, label: `重试 · ${errorText(result.error)}`,
-            action: () => void result.refetch(),
-          });
-          else if (result.isFetching) lines.push({
-            key, depth, parentKey, label: kind === 'file' ? '正在读取文件…' : '正在读取目录…',
-          });
-          else if (kind === 'file' && snapshot) lines.push({
-            key, depth, parentKey, label: 'Everything 就绪后可读取文件',
-          });
-          break;
-        }
-        if (data.kind === 'directory') {
-          for (const entry of data.page.rows) {
-            const id = directoryKey(entry.id);
-            const open = hierarchical && expanded.has(entry.id);
-            const canExpand = hierarchical && (entry.hasChildren || showFiles);
-            lines.push({key: id, depth, parentKey, item: {key: id, kind: 'directory', entry},
-              expanded: canExpand ? open : undefined});
-            if (open && canExpand) append(entry.id, depth + 1, id, entry.sizeState === 'partial' ? null : entry.bytes);
+  const resultsRef = useRef(results);
+  resultsRef.current = results;
+  const requestsRef = useRef(requests);
+  requestsRef.current = requests;
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
+  const staleParentsRef = useRef(staleParents);
+  staleParentsRef.current = staleParents;
+  const resultsKey = results.map((r) => `${r.status}:${r.fetchStatus}:${r.dataUpdatedAt}`).join('|');
+  const requestsKey = requests.map((r) => `${r.parent}:${r.kind}:${pageOffset(r) ?? 'null'}`).join('|');
+  const {lines, nextTargetPage} = useMemo(() => {
+    const currentResults = resultsRef.current;
+    const currentRequests = requestsRef.current;
+    const currentPages = pagesRef.current;
+    const currentStaleParents = staleParentsRef.current;
+    const lines: Line[] = [];
+    const filesSeen = new Set<string>();
+    let nextTargetPage: Request | undefined;
+    const append = (parent: number | null, depth: number, parentKey?: string, parentBytes = used) => {
+      const indices = currentPages.get(parent) ?? [];
+      const first = lines.length;
+      for (const kind of ['directory', 'file'] as const) {
+        const group = indices.filter((index) => currentRequests[index].kind === kind);
+        let loaded = 0;
+        for (const [pageIndex, index] of group.entries()) {
+          const result = currentResults[index];
+          const data = result.data;
+          const key = `${parent}-${kind}-${pageIndex}`;
+          if (!data) {
+            if (result.isError) lines.push({
+              key, depth, parentKey, label: `重试 · ${errorText(result.error)}`,
+              action: () => void result.refetch(),
+            });
+            else if (result.isFetching) lines.push({
+              key, depth, parentKey, label: kind === 'file' ? '正在读取文件…' : '正在读取目录…',
+            });
+            else if (kind === 'file' && snapshot) lines.push({
+              key, depth, parentKey, label: 'Everything 就绪后可读取文件',
+            });
+            break;
           }
-          const cursor = data.page.next;
-          if (staleParents.has(parent)) continue;
-          if (pageIndex === group.length - 1 && cursor && reveal &&
-            (!hierarchical || reveal.parentId === parent)) {
-            nextTargetPage = {parent, kind: 'directory', cursor};
+          if (data.kind === 'directory') {
+            for (const entry of data.page.rows) {
+              const id = directoryKey(entry.id);
+              const open = hierarchical && expanded.has(entry.id);
+              const canExpand = hierarchical && (entry.hasChildren || showFiles);
+              lines.push({key: id, depth, parentKey, item: {key: id, kind: 'directory', entry},
+                expanded: canExpand ? open : undefined});
+              if (open && canExpand) append(entry.id, depth + 1, id, entry.sizeState === 'partial' ? null : entry.bytes);
+            }
+            const cursor = data.page.next;
+            if (currentStaleParents.has(parent)) continue;
+            if (pageIndex === group.length - 1 && cursor && reveal &&
+              (!hierarchical || reveal.parentId === parent)) {
+              nextTargetPage = {parent, kind: 'directory', cursor};
+            }
+            if (pageIndex === group.length - 1 && cursor) lines.push({
+              key, depth, parentKey,
+              label: parent === null || !hierarchical ? '加载更多目录…' : '加载更多子目录…',
+              action: () => load({parent, kind: 'directory', cursor}),
+            });
+          } else {
+            data.page.rows.forEach((entry, rowIndex) => {
+              const fileKey = `file-${parent}-${entry.path}`;
+              if (filesSeen.has(fileKey)) return;
+              filesSeen.add(fileKey);
+              lines.push({key: fileKey, depth, parentKey,
+                item: {key: fileKey, kind: 'file', entry, parentId: parent, parentBytes,
+                  sort: fileSort, offset: loaded + rowIndex}});
+            });
+            loaded += data.page.rows.length;
+            const offset = data.page.nextOffset;
+            if (pageIndex === group.length - 1 && offset !== null) lines.push({
+              key, depth, parentKey,
+              label: `加载更多文件（已载 ${count(loaded)} / 共 ${count(data.page.totalCount)}）…`,
+              action: () => load({parent, kind: 'file', offset}),
+            });
           }
-          if (pageIndex === group.length - 1 && cursor) lines.push({
-            key, depth, parentKey,
-            label: parent === null || !hierarchical ? '加载更多目录…' : '加载更多子目录…',
-            action: () => load({parent, kind: 'directory', cursor}),
-          });
-        } else {
-          data.page.rows.forEach((entry, rowIndex) => {
-            const fileKey = `file-${parent}-${entry.path}`;
-            if (filesSeen.has(fileKey)) return;
-            filesSeen.add(fileKey);
-            lines.push({key: fileKey, depth, parentKey,
-              item: {key: fileKey, kind: 'file', entry, parentId: parent, parentBytes,
-                sort: fileSort, offset: loaded + rowIndex}});
-          });
-          loaded += data.page.rows.length;
-          const offset = data.page.nextOffset;
-          if (pageIndex === group.length - 1 && offset !== null) lines.push({
-            key, depth, parentKey,
-            label: `加载更多文件（已载 ${count(loaded)} / 共 ${count(data.page.totalCount)}）…`,
-            action: () => load({parent, kind: 'file', offset}),
-          });
         }
       }
-    }
-    if (depth > 0 && lines.length === first) {
-      lines.push({key: `empty-${parent}`, depth, parentKey, label: '此目录没有可显示的子项'});
-    }
-  };
-  append(root, 0, undefined, focus?.sizeState === 'partial' ? null : focus ? focus.bytes : used);
+      if (depth > 0 && lines.length === first) {
+        lines.push({key: `empty-${parent}`, depth, parentKey, label: '此目录没有可显示的子项'});
+      }
+    };
+    append(root, 0, undefined, focus?.sizeState === 'partial' ? null : focus ? focus.bytes : used);
+    return {lines, nextTargetPage};
+  }, [root, hierarchical, expanded, showFiles, snapshot, fileSort, used, focus, reveal, load, resultsKey, requestsKey]);
   const loading = Boolean(snapshot && results[0]?.isPending && results[0].isFetching &&
     !lines.some((line) => 'item' in line) && !results.some((result) => result.isError));
   // 焦点目录的子项才在表内。等新页返回后再判定，避免刷新时误清空正在看的详情。
@@ -334,7 +363,7 @@ export function TreeGrid({menuFor, reveal, finishReveal, snapshot, rowHeight, vi
         refreshed.offset !== selected.offset || refreshed.sort !== selected.sort)))) {
       select(refreshed);
     }
-  }, [refreshed, selected, select, selectedRoot, settled, clearSelection, reveal, nextTargetPage, finishReveal]);
+  }, [refreshed, selected, select, selectedRoot, settled, clearSelection, reveal, nextTargetPage, finishReveal, load]);
   return <VirtualGrid menuFor={menuFor} reveal={reveal} finishReveal={finishReveal} key={JSON.stringify([snapshot?.id, snapshot?.revision, view, hierarchical, height])} rowHeight={height} lines={lines}
     position={hierarchical ? position : undefined} root={root} pending={Boolean(replay) || results.some((result) => result.isFetching)}
     hierarchical={hierarchical} selected={selected?.key} select={select} toggle={toggle} unit={unit}
@@ -360,17 +389,27 @@ function VirtualGrid({menuFor, reveal: target, finishReveal, lines, rowHeight, p
   });
   const visible = virtual.getVirtualItems();
   const restore = useRef(true);
+  // 标注保存会重放分页，等到原选中行重新进入行集后再恢复一次。
+  const restoreSelection = useRef(selected);
   const reveal = useRef<string | null>(null);
   useLayoutEffect(() => {
     const container = scroll.current;
-    if (!container || !position || loading) return;
+    if (!container || loading) return;
     // 按行标识恢复位置，排序后原来的像素偏移可能已经指向另一个目录。
     if (restore.current) {
-      const saved = position.current;
+      const selectedIndex = restoreSelection.current ? indices.get(restoreSelection.current) : undefined;
+      if (restoreSelection.current && selectedIndex === undefined && pending) return;
+      const saved = position?.current;
       if (saved && saved.root === root) {
         const index = indices.get(saved.key);
         if (index === undefined && pending) return;
         if (index !== undefined) container.scrollTop = index * rowHeight + Math.min(saved.inset, rowHeight - 1);
+      }
+      if (selectedIndex !== undefined) {
+        const top = selectedIndex * rowHeight;
+        if (top < container.scrollTop || top + rowHeight > container.scrollTop + container.clientHeight) {
+          container.scrollTop = Math.max(0, top - (container.clientHeight - rowHeight) / 2);
+        }
       }
       restore.current = false;
     }
@@ -388,7 +427,7 @@ function VirtualGrid({menuFor, reveal: target, finishReveal, lines, rowHeight, p
     return () => {
       const top = container.scrollTop;
       const first = lines[Math.floor(top / rowHeight)];
-      if (first && 'item' in first) position.current = {root, key: first.key, inset: top % rowHeight};
+      if (position && first && 'item' in first) position.current = {root, key: first.key, inset: top % rowHeight};
     };
   }, [position, root, loading, pending, indices, lines, rowHeight]);
   useLayoutEffect(() => {
@@ -613,6 +652,7 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
     owner && attribution.purpose !== 'unknown' ? zh.purpose[attribution.purpose] : undefined;
   const exact = entry.bytes === null ? zh.size[entry.sizeState] :
     `${formatBytes(entry.bytes, 'B')} · ${zh.size[entry.sizeState]}`;
+  const attrBadges = decodeAttributeFlags(entry.attributes).badges;
   return <>
     <div role="gridcell" className="grid-name" onClick={select}>
       {guides}
@@ -634,6 +674,9 @@ function GridCells({line, hierarchical, unit, basis, used, scope, select, toggle
         </button>
       </>}
       {hierarchical && missingParent && <Pill value="unknown">父目录未收录</Pill>}
+      {attrBadges.slice(0, 2).map((badge) => (
+        <span key={badge.label} className="pill" data-tone={badge.tone} title={badge.title}>{badge.label}</span>
+      ))}
       {system ? <Pill value={attribution.systemScope}>系统</Pill> :
         highlight && <Pill value={attribution.junkClass}>{zh.junkClass[attribution.junkClass]}</Pill>}
       {item.kind === 'directory' && <span className="row-actions">

@@ -108,13 +108,6 @@ export const zh = {
     busy: 'SDK 任务进行中',
     unavailable: 'IPC 不可用',
   },
-  access: {
-    accessible: '允许读取目录身份',
-    denied: '访问受限',
-    not_found: '当前磁盘上未找到',
-    unavailable: '当前访问状态未知',
-    identity_unknown: '目录身份未知',
-  },
   coverage: '覆盖当前 Everything 索引可见范围。排除项、未索引卷和采集期间的变化可能造成缺项。',
   size: {indexed: '索引逻辑大小', rolled_up: '从文件索引汇总', partial: '部分估算，可能未计入全部文件', not_indexed: '大小未索引'},
   sizeSource: {
@@ -128,6 +121,7 @@ export const zh = {
     path_software: '路径识别',
     rule: '用途规则',
     software: '软件登记',
+    // 旧快照保留采集时的证据，阅读时不再访问对应文件。
     exe_product: '程序版本信息',
     shortcut: '快捷方式目标',
     code_signer: '签名发布者',
@@ -194,4 +188,58 @@ export function errorText(issue: unknown) {
     return issue.detail;
   }
   return issue instanceof Error ? issue.message : String(issue);
+}
+
+export type AttributeBadge = {tone: string; label: string; title: string};
+
+export function decodeAttributeFlags(attrs: number | null) {
+  if (attrs === null) {
+    return {
+      cloudPlaceholder: false, cloudPartial: false, sparse: false, compressed: false,
+      reparsePoint: false, offline: false, hidden: false, system: false, readonly: false,
+      badges: [] as AttributeBadge[],
+    };
+  }
+  const recallOnOpen = (attrs & 0x40000) !== 0;
+  const recallOnData = (attrs & 0x400000) !== 0;
+  const offline = (attrs & 0x1000) !== 0;
+  const cloudPlaceholder = recallOnOpen || (recallOnData && offline);
+  const cloudPartial = !cloudPlaceholder && recallOnData;
+  const sparse = (attrs & 0x200) !== 0;
+  const compressed = (attrs & 0x800) !== 0;
+  const reparsePoint = (attrs & 0x400) !== 0;
+  const hidden = (attrs & 0x2) !== 0;
+  const system = (attrs & 0x4) !== 0;
+  const readonly = (attrs & 0x1) !== 0;
+  const badges: AttributeBadge[] = [];
+  if (cloudPlaceholder) {
+    badges.push({
+      tone: 'attr-cloud', label: '云占位',
+      title: '云端占位符（如 OneDrive 按需文件），无法从索引大小判断本地占用或可释放空间。',
+    });
+  } else if (cloudPartial) {
+    badges.push({
+      tone: 'attr-cloud', label: '按需缓存',
+      title: '部分本地化的云盘文件：实际本地分配可能小于逻辑大小。',
+    });
+  }
+  if (reparsePoint) {
+    badges.push({
+      tone: 'attr-reparse', label: '重解析点',
+      title: '包含符号链接或目录联接（Junction），删除或操作可能影响真实目标路径。',
+    });
+  }
+  if (sparse) {
+    badges.push({
+      tone: 'attr-sparse', label: '稀疏',
+      title: 'NTFS 稀疏文件（常见于 WSL/虚拟机磁盘），实际物理占用可能远小于逻辑大小。',
+    });
+  }
+  if (compressed) {
+    badges.push({
+      tone: 'attr-sparse', label: '压缩',
+      title: 'NTFS 透明压缩文件，实际物理占用通常小于逻辑大小。',
+    });
+  }
+  return {cloudPlaceholder, cloudPartial, sparse, compressed, reparsePoint, offline, hidden, system, readonly, badges};
 }

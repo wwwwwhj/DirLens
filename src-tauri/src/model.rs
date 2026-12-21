@@ -41,6 +41,11 @@ impl From<std::io::Error> for Error {
         Self::new("io", err.to_string())
     }
 }
+impl From<serde_json::Error> for Error {
+    fn from(err: serde_json::Error) -> Self {
+        Self::new("encoding", err.to_string())
+    }
+}
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -158,6 +163,14 @@ pub enum FileSort {
     NameDesc,
     DateModifiedDesc,
     DateModifiedAsc,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeFileItem {
+    pub path: String,
+    pub bytes: String,
+    pub modified: Option<i64>,
+    pub attributes: Option<u32>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,7 +347,6 @@ pub struct Detail {
     pub directory: Directory,
     pub annotation: Option<SavedAnnotation>,
     pub observed: u64,
-    pub access: &'static str,
 }
 
 pub fn checked_scope(scope: &str) -> Result<String> {
@@ -372,7 +384,7 @@ pub fn valid_absolute_path(path: &str) -> bool {
 pub fn in_scope(root: &str, path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
-    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(d) if d.to_ascii_uppercase() == root.as_bytes()[0]))
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(d) if root.as_bytes().first().is_some_and(|&r| d.eq_ignore_ascii_case(&r))))
         && matches!(parts.next(), Some(Component::RootDir))
         && parts.all(|part| matches!(part, Component::Normal(_)))
 }
@@ -386,7 +398,7 @@ impl TestDir {
         let work = Self::work();
         std::fs::create_dir_all(&work).unwrap();
         let path = work.join(format!(
-            "milestone1-{name}-{}-{}",
+            "dir-lens-test-{name}-{}-{}",
             std::process::id(),
             now()
         ));

@@ -1,0 +1,35 @@
+{
+  "version": "0.8.2",
+  "description": "Windows x64 local disk usage analyzer, software attribution engine, and regret-ranked maintenance advisor powered by Everything.",
+  "homepage": "https://github.com/dir-lens/dir-lens",
+  "license": "Unknown",
+  "notes": [
+    "Requires Everything (full version, default instance) running for live index collection and x64 WebView2 Runtime for GUI.",
+    "DirLens is strictly read-only and never deletes or moves analyzed files."
+  ],
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/dir-lens/dir-lens/releases/download/v0.8.2/dir-lens-0.8.2-windows-x64.zip",
+      "hash": "8f0f64fcb5c3475732cf230585003ade200d1d12ae48c0c3ee13090ab2dcf488",
+      "extract_dir": "dir-lens-0.8.2-windows-x64"
+    }
+  },
+  "bin": [
+    "dir-lens-cli.exe"
+  ],
+  "shortcuts": [
+    [
+      "dir-lens.exe",
+      "DirLens 目录镜"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/dir-lens/dir-lens/releases/download/v$version/dir-lens-$version-windows-x64.zip",
+        "extract_dir": "dir-lens-$version-windows-x64"
+      }
+    }
+  }
+}

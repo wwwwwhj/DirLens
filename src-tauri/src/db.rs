@@ -9,19 +9,74 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
 };
 
+mod capture;
+pub(crate) mod files;
+mod search_blocks;
+pub(crate) use capture::Capture;
+
 pub const MAX_ROWS: u32 = 1_000_000;
+const NEW_PAGE_BYTES: u32 = 16 * 1024;
+const MAX_DB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const CHECKPOINT_BYTES: u32 = 32 * 1024 * 1024;
 const MAX_PAGE: u32 = 200;
+const SEARCH_WINDOW: u32 = 1024;
 const PAGE_BYTES: usize = 512 * 1024;
 pub const SOURCE: &str = "Everything SDK2";
+
+// 仅在桌面验收环境记录进程累计量，重叠任务共用计数，不能将各段相加。日志不含路径。
+pub(crate) fn phase(stage: &'static str) {
+    use std::{
+        io::Write,
+        sync::{Mutex, OnceLock},
+    };
+    static OUT: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let home = PathBuf::from(std::env::var_os("DIR_LENS_ACCEPTANCE_DIR")?);
+        if !home.is_absolute() {
+            return None;
+        }
+        fs::File::create_new(home.join("capture-metrics.tsv"))
+            .ok()
+            .map(Mutex::new)
+    }) else {
+        return;
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessIoCounters(process: isize, counters: *mut u64) -> i32;
+    }
+    let mut values = [0u64; 6];
+    // SAFETY: IO_COUNTERS consists of six consecutive ULONGLONG fields, filled synchronously.
+    if let Ok(mut f) = out.lock()
+        && unsafe { GetProcessIoCounters(GetCurrentProcess(), values.as_mut_ptr()) } != 0
+    {
+        let _ = writeln!(f, "{}\t{stage}\t{}\t{}", now(), values[3], values[4]);
+    }
+}
 pub const COVERAGE: &str = "仅本次采集时默认实例索引可见的目录。排除项、未索引卷和采集期间的变化可能造成缺项。大小为索引递归逻辑大小，可能受硬链接等影响。";
 const SNAPSHOT: &str = "id,scope,started,finished,source,state,count,revision,size_indexed,attributes_indexed,current,volume_total_bytes,volume_used_bytes,size_source,missing_size_count,volume_id";
 type Work = Box<dyn FnOnce(&mut Connection) + Send>;
+pub(crate) struct Pending<T>(mpsc::Receiver<Result<T>>);
+
+impl<T> Pending<T> {
+    pub(crate) fn wait(self) -> Result<T> {
+        self.0
+            .recv()
+            .map_err(|_| Error::new("database", "数据库线程已退出"))?
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     tx: SyncSender<Work>,
+    search: std::sync::Arc<search_blocks::Worker>,
     pub home: PathBuf,
 }
 impl Db {
@@ -46,13 +101,19 @@ impl Db {
         result
             .recv()
             .map_err(|_| Error::new("database", "数据库线程未启动"))??;
-        Ok(Self { tx, home })
+        let search = search_blocks::Worker::start(home.join("inventory.sqlite3"));
+        let db = Self { tx, search, home };
+        db.refresh_search();
+        Ok(db)
+    }
+    pub(crate) fn refresh_search(&self) {
+        self.search.request();
     }
     pub fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.dispatch(work, false)
+        self.dispatch(work, false)?.wait()
     }
 
     // 重新识别在另一个 WAL 连接提交。版本检查和后续查询必须共享同一个读快照。
@@ -73,17 +134,24 @@ impl Db {
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.dispatch(work, true)
+        self.dispatch(work, true)?.wait()
+    }
+
+    pub(crate) fn queue_insert(&self, snapshot: i64, rows: Vec<Prepared>) -> Result<Pending<u32>> {
+        self.dispatch(move |conn| insert(conn, snapshot, rows), true)
     }
 
     fn dispatch<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         wait: bool,
-    ) -> Result<T> {
+    ) -> Result<Pending<T>> {
         let (tx, rx) = mpsc::sync_channel(1);
         let task: Work = Box::new(move |conn| {
-            let _ = tx.send(work(conn));
+            let result = work(conn);
+            // 事务结束后再释放 ATTACH。否则历史读取会长期占用文件和页缓存。
+            let cleanup = files::release(conn);
+            let _ = tx.send(result.and_then(|value| cleanup.map(|()| value)));
         });
         if wait {
             self.tx
@@ -94,17 +162,113 @@ impl Db {
                 .try_send(task)
                 .map_err(|_| Error::new("database_busy", "缓存队列已满，请稍后重试"))?;
         }
-        rx.recv()
-            .map_err(|_| Error::new("database", "数据库线程已退出"))?
+        Ok(Pending(rx))
     }
 }
+pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > 9 {
+        return Err(Error::new(
+            "database_version",
+            format!("数据库版本过新 (v{version})，请使用更新版本的 DirLens"),
+        ));
+    }
+    Ok(version)
+}
+
+fn prepare_owner_tables(conn: &Connection) -> Result<()> {
+    // 软件归属和路径排序可能涉及整卷。限制临时页缓存，允许大排序溢写，避免峰值随路径总长增长。
+    conn.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-12288;")?;
+    // 旧快照继续读逐目录关联。新快照把同一解释的候选只存一次，读取时还原节点。
+    conn.execute_batch(
+        "CREATE TEMP TABLE evidence_nodes(evidence INTEGER,node INTEGER,
+            PRIMARY KEY(evidence,node)) WITHOUT ROWID;",
+    )?;
+    if supported_version(conn)? >= 8 {
+        conn.execute_batch(
+            "CREATE TEMP VIEW linked_candidate AS
+             SELECT snapshot,node,software,name FROM candidate
+             UNION ALL
+             SELECT c.snapshot,n.node,c.software,c.name FROM evidence_candidate c
+             JOIN evidence_nodes n ON n.evidence=c.evidence;",
+        )?;
+    } else {
+        conn.execute_batch("CREATE TEMP VIEW linked_candidate AS SELECT * FROM candidate;")?;
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE owner_map(
+        source TEXT, label TEXT, product TEXT, title TEXT, PRIMARY KEY(source,label)) WITHOUT ROWID;
+        CREATE INDEX owner_product ON owner_map(product);
+        CREATE TEMP TABLE owner_snapshot(id INTEGER, revision INTEGER);
+        CREATE TEMP TABLE scoped_owner(snapshot INTEGER,node INTEGER,source TEXT,product TEXT,title TEXT);
+        CREATE INDEX scoped_product ON scoped_owner(product,node);
+        CREATE TEMP TABLE software_owner(node INTEGER PRIMARY KEY, product TEXT NOT NULL,title TEXT NOT NULL);
+        CREATE INDEX software_product ON software_owner(product,node);
+        CREATE TEMP VIEW owner_candidates AS
+            SELECT c.snapshot,c.node,m.source,m.product,m.title
+            FROM linked_candidate c JOIN owner_map m ON m.source=c.software AND m.label=c.name
+            UNION ALL SELECT snapshot,node,source,product,title FROM scoped_owner;",
+    )?;
+    Ok(())
+}
+
+pub fn open_readonly(home: &Path) -> Result<Connection> {
+    let db = home.join("inventory.sqlite3");
+    if !db.is_file() {
+        return Err(Error::new(
+            "database_missing",
+            format!(
+                "未找到快照数据库 {}，请先在 DirLens 中采集至少一个驱动器快照",
+                db.display()
+            ),
+        ));
+    }
+    let conn = Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA busy_timeout=3000; PRAGMA cache_size=-16000;")?;
+    supported_version(&conn)?;
+    prepare_owner_tables(&conn)?;
+    Ok(conn)
+}
+
+// 老库保留现有页大小。所有写连接都按字节预算换算，避免换页后把上限放大四倍。
+pub(crate) fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
+    let page: u32 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    conn.execute_batch(&format!(
+        "PRAGMA max_page_count={}; PRAGMA wal_autocheckpoint={};",
+        MAX_DB_BYTES / u64::from(page),
+        CHECKPOINT_BYTES / page
+    ))
+}
+
 fn initialize(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-        PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA max_page_count=524288;
+    // 旧程序必须在修改日志模式、结构或采集状态之前拒绝新版本库。
+    let version = supported_version(&conn)?;
+    // v0 也可能是有数据的旧库。仅全新空库可以把中间检查点合并到最后一次。
+    let fresh = version == 0
+        && conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if fresh {
+        conn.pragma_update(None, "page_size", NEW_PAGE_BYTES)?;
+    }
+    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        PRAGMA temp_store=FILE; PRAGMA cache_size=-8192;
+        BEGIN;
         CREATE TABLE IF NOT EXISTS snapshot(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER,
             source TEXT NOT NULL, state TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
             size_indexed INTEGER NOT NULL, attributes_indexed INTEGER NOT NULL, current INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS directory_search_index(
+            snapshot INTEGER PRIMARY KEY REFERENCES snapshot(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL, blocks INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS directory_search_block(
+            snapshot INTEGER NOT NULL REFERENCES directory_search_index(snapshot) ON DELETE CASCADE,
+            part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(snapshot,part)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS explanation(id INTEGER PRIMARY KEY, snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
             value TEXT NOT NULL, UNIQUE(snapshot,value));
         CREATE TABLE IF NOT EXISTS directory(id INTEGER PRIMARY KEY AUTOINCREMENT, snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
@@ -112,7 +276,6 @@ fn initialize(path: &Path) -> Result<Connection> {
             bytes INTEGER, attrs INTEGER, purpose TEXT NOT NULL, owner_level TEXT NOT NULL, attribution INTEGER NOT NULL,
             UNIQUE(snapshot,native));
         CREATE INDEX IF NOT EXISTS directory_snapshot_id ON directory(snapshot,id);
-        CREATE INDEX IF NOT EXISTS directory_name ON directory(snapshot,name,id);
         CREATE INDEX IF NOT EXISTS directory_size ON directory(snapshot,bytes DESC,id);
         CREATE INDEX IF NOT EXISTS directory_purpose ON directory(snapshot,purpose,id);
         CREATE TABLE IF NOT EXISTS candidate(snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
@@ -120,8 +283,8 @@ fn initialize(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS candidate_filter ON candidate(snapshot,software,node);
         CREATE TABLE IF NOT EXISTS annotation(scope TEXT NOT NULL,native BLOB NOT NULL, snapshot INTEGER NOT NULL,
             revision INTEGER NOT NULL, observed INTEGER NOT NULL, value TEXT NOT NULL, identity BLOB, PRIMARY KEY(scope,native));
-        UPDATE snapshot SET state='interrupted', finished=strftime('%s','now')*1000, revision=revision+1 WHERE state='collecting';")?;
-    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        UPDATE snapshot SET state='interrupted', finished=strftime('%s','now')*1000, revision=revision+1 WHERE state='collecting';
+        COMMIT;")?;
     if version == 0 {
         let tx = conn.transaction()?;
         tx.execute_batch("INSERT INTO explanation(snapshot,value) SELECT DISTINCT snapshot,attribution FROM directory;
@@ -150,7 +313,9 @@ fn initialize(path: &Path) -> Result<Connection> {
                 SELECT 1 FROM directory AS c WHERE c.snapshot=d.snapshot AND c.parent_id=d.id);
             PRAGMA user_version=2;")?;
         tx.commit()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
     }
     if version < 3 {
         let tx = conn.transaction()?;
@@ -164,7 +329,9 @@ fn initialize(path: &Path) -> Result<Connection> {
             PRAGMA user_version=3;",
         )?;
         tx.commit()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
     }
     if version < 4 {
         let tx = conn.transaction()?;
@@ -177,7 +344,9 @@ fn initialize(path: &Path) -> Result<Connection> {
              PRAGMA user_version=4;",
         )?;
         tx.commit()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
     }
     if version < 5 {
         let tx = conn.transaction()?;
@@ -205,25 +374,44 @@ fn initialize(path: &Path) -> Result<Connection> {
         )?;
         tx.commit()?;
     }
-    conn.execute_batch(
-        "CREATE TEMP TABLE owner_map(
-        source TEXT, label TEXT, product TEXT, title TEXT, PRIMARY KEY(source,label)) WITHOUT ROWID;
-        CREATE INDEX owner_product ON owner_map(product);
-        CREATE TEMP TABLE owner_snapshot(id INTEGER, revision INTEGER);
-        CREATE TEMP TABLE scoped_owner(snapshot INTEGER,node INTEGER,source TEXT,product TEXT,title TEXT);
-        CREATE INDEX scoped_product ON scoped_owner(product,node);
-        CREATE TEMP TABLE software_owner(node INTEGER PRIMARY KEY, product TEXT NOT NULL,title TEXT NOT NULL);
-        CREATE INDEX software_product ON software_owner(product,node);
-        CREATE TEMP VIEW owner_candidates AS
-            SELECT c.snapshot,c.node,m.source,m.product,m.title
-            FROM candidate c JOIN owner_map m ON m.source=c.software AND m.label=c.name
-            UNION ALL SELECT snapshot,node,source,product,title FROM scoped_owner;",
-    )?;
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS directory_search ON directory(snapshot,search);
+             PRAGMA user_version=7;",
+        )?;
+        tx.commit()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    }
+    if version < 8 {
+        // 名称排序一直使用 NOCASE，旧的二进制名称索引无法提供该顺序。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS evidence_candidate(
+                 snapshot INTEGER NOT NULL, evidence INTEGER NOT NULL REFERENCES explanation(id) ON DELETE CASCADE,
+                 software TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(evidence,software)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS evidence_software ON evidence_candidate(snapshot,software,name);
+             DROP INDEX IF EXISTS directory_name;
+             PRAGMA user_version=8;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 9 {
+        conn.execute_batch("BEGIN;
+            CREATE TABLE IF NOT EXISTS snapshot_file(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
+            PRAGMA user_version=9; COMMIT;")?;
+    }
+    files::reap(&conn)?;
+    prepare_owner_tables(&conn)?;
+    // 旧库一个完整导入批次约写 6,000 页。让相邻批次复用 WAL，收尾仍显式执行 TRUNCATE。
+    configure_writer(&conn)?;
     Ok(conn)
 }
 
 // 数据库线程串行处理请求。仅缓存当前快照的映射，旧快照也能使用新别名，无需重写原始证据。
 pub(crate) fn prepare_owners(conn: &Connection, info: &Snapshot) -> Result<()> {
+    files::bind(conn, info.id)?;
     if conn
         .prepare_cached("SELECT 1 FROM owner_snapshot WHERE id=?1 AND revision=?2")?
         .exists(params![info.id, info.revision])?
@@ -237,11 +425,20 @@ pub(crate) fn prepare_owners(conn: &Connection, info: &Snapshot) -> Result<()> {
         .transpose()?;
     let tx = conn;
     tx.execute_batch(
-        "DELETE FROM owner_snapshot; DELETE FROM owner_map; DELETE FROM scoped_owner; DELETE FROM software_owner;",
+        "DELETE FROM owner_snapshot; DELETE FROM owner_map; DELETE FROM scoped_owner;
+         DELETE FROM software_owner; DELETE FROM evidence_nodes;",
     )?;
+    // 只在用户查看软件归属时为这一份快照建立数字反查索引，避免每个厂商都重读目录表。
+    if supported_version(tx)? >= 8 {
+        tx.execute(
+            "INSERT INTO evidence_nodes SELECT attribution,id FROM directory
+             WHERE snapshot=?1 AND EXISTS(SELECT 1 FROM evidence_candidate WHERE snapshot=?1)",
+            [info.id],
+        )?;
+    }
     {
         let mut pairs =
-            tx.prepare("SELECT DISTINCT software,name FROM candidate WHERE snapshot=?1")?;
+            tx.prepare("SELECT DISTINCT software,name FROM linked_candidate WHERE snapshot=?1")?;
         let mut rows = pairs.query([info.id])?;
         let mut insert = tx.prepare("INSERT INTO owner_map VALUES (?1,?2,?3,?4)")?;
         while let Some(row) = rows.next()? {
@@ -249,7 +446,7 @@ pub(crate) fn prepare_owners(conn: &Connection, info: &Snapshot) -> Result<()> {
             let label: String = row.get(1)?;
             if let Some(vendor) = crate::ownership::scoped_vendor(&source, &label) {
                 let mut paths = tx.prepare(
-                    "SELECT d.id,d.search FROM candidate c JOIN directory d ON d.id=c.node
+                    "SELECT d.id,d.search FROM linked_candidate c JOIN directory d ON d.id=c.node
                     WHERE c.snapshot=?1 AND c.software=?2 AND c.name=?3",
                 )?;
                 let mut nodes = paths.query(params![info.id, source, label])?;
@@ -353,6 +550,13 @@ pub fn snapshots(conn: &Connection, scope: &str) -> Result<Vec<Snapshot>> {
         .query_map([scope], read_snapshot)?
         .collect::<rusqlite::Result<_>>()?)
 }
+pub fn mounted_snapshots(conn: &Connection, scope: &str, mounted: &str) -> Result<Vec<Snapshot>> {
+    let mut rows = snapshots(conn, scope)?;
+    // 未绑定卷的旧快照仅供历史查阅，不能用作当前卷的分析依据。
+    rows.retain(|s| s.volume_id.is_empty() || s.volume_id == mounted);
+    Ok(rows)
+}
+
 pub fn begin(
     conn: &mut Connection,
     scope: &str,
@@ -384,12 +588,16 @@ pub struct Prepared {
     bytes: Option<i64>,
     attrs: Option<u32>,
     modified: Option<i64>,
+    evidence: Arc<PreparedEvidence>,
+}
+
+struct PreparedEvidence {
     purpose: String,
     level: String,
     system_scope: String,
     junk_class: String,
     deletability: String,
-    explain: String,
+    explain: Arc<str>,
     candidates: Vec<Candidate>,
 }
 pub fn prepare(
@@ -398,6 +606,9 @@ pub fn prepare(
     rules: &Rules,
     own_folders: &[&Path],
 ) -> Result<Vec<Prepared>> {
+    // 证据包含观测时间和命中规则，必须按完整内容复用。池只存活一页，避免常驻全量索引。
+    let mut pool = HashMap::<Arc<str>, Arc<PreparedEvidence>>::new();
+    let mut encoded = Vec::new();
     rows.into_iter()
         .filter(|r| {
             in_scope(scope, &r.path)
@@ -416,6 +627,27 @@ pub fn prepare(
                 encode(parent_path)
             };
             let explain = rules.explain(&row.path, row.attributes);
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &explain)
+                .map_err(|e| Error::new("encoding", e.to_string()))?;
+            let value =
+                std::str::from_utf8(&encoded).map_err(|e| Error::new("encoding", e.to_string()))?;
+            let evidence = if let Some(found) = pool.get(value) {
+                found.clone()
+            } else {
+                let key: Arc<str> = value.into();
+                let shared = Arc::new(PreparedEvidence {
+                    purpose: enum_tag(&explain.purpose)?,
+                    level: enum_tag(&explain.owner_level)?,
+                    system_scope: enum_tag(&explain.classification.system_scope)?,
+                    junk_class: enum_tag(&explain.classification.junk_class)?,
+                    deletability: enum_tag(&explain.classification.deletability)?,
+                    explain: key.clone(),
+                    candidates: explain.candidates,
+                });
+                pool.insert(key, shared.clone());
+                shared
+            };
             Ok(Prepared {
                 native,
                 parent,
@@ -429,91 +661,21 @@ pub fn prepare(
                 bytes: row.bytes,
                 attrs: row.attributes,
                 modified: row.modified,
-                purpose: enum_tag(&explain.purpose)?,
-                level: enum_tag(&explain.owner_level)?,
-                system_scope: enum_tag(&explain.classification.system_scope)?,
-                junk_class: enum_tag(&explain.classification.junk_class)?,
-                deletability: enum_tag(&explain.classification.deletability)?,
-                explain: wire(&explain)?,
-                candidates: explain.candidates,
+                evidence,
             })
         })
         .collect()
 }
+// 新子项可能指向旧父项，先前未关联的子项也可能在本批找到新父项。
+// 直接按 parent_id 取本批新父项，避免为每个目录重复查找整个子项范围。
+const MARK_PARENTS: &str = "UPDATE directory SET has_children=1 WHERE has_children=0 AND id IN (
+    SELECT parent_id FROM directory NOT INDEXED WHERE id>=?2 AND snapshot=?1 AND parent_id<?2
+    UNION ALL
+    SELECT parent_id FROM directory WHERE snapshot=?1 AND parent_id>=?2)";
+
 pub fn insert(conn: &mut Connection, id: i64, rows: Vec<Prepared>) -> Result<u32> {
     let tx = conn.transaction()?;
-    let mut added = 0;
-    let mut missing = 0;
-    let mut first = None;
-    {
-        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified)
-            SELECT ?1,?2,CASE WHEN p.id IS NULL THEN ?3 ELSE X'' END,?4,?5,?6,?7,?8,?9,?10,
-                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,p.id,?11,?12,?13,?14
-            FROM (SELECT 1) LEFT JOIN directory AS p ON p.snapshot=?1 AND p.native=?3
-            WHERE true ON CONFLICT(snapshot,native) DO NOTHING")?;
-        let mut save_evidence = tx.prepare_cached(
-            "INSERT INTO explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING",
-        )?;
-        let mut read_evidence =
-            tx.prepare_cached("SELECT id FROM explanation WHERE snapshot=?1 AND value=?2")?;
-        let mut candidate = tx.prepare_cached(
-            "INSERT INTO candidate(snapshot,node,software,name) VALUES (?1,?2,?3,?4)",
-        )?;
-        // The same system or software evidence often covers thousands of directories.
-        let mut evidence_ids = std::collections::HashMap::new();
-        for row in rows {
-            let evidence_id = if let Some(&existing) = evidence_ids.get(&row.explain) {
-                existing
-            } else {
-                save_evidence.execute(params![id, &row.explain])?;
-                let evidence_id = read_evidence
-                    .query_row(params![id, &row.explain], |item| item.get::<_, i64>(0))?;
-                evidence_ids.insert(row.explain, evidence_id);
-                evidence_id
-            };
-            if dir.execute(params![
-                id,
-                row.native,
-                row.parent,
-                row.name,
-                row.search,
-                row.bytes,
-                row.attrs,
-                row.purpose,
-                row.level,
-                evidence_id,
-                row.system_scope,
-                row.junk_class,
-                row.deletability,
-                row.modified,
-            ])? == 0
-            {
-                continue;
-            }
-            let node = tx.last_insert_rowid();
-            missing += u32::from(row.bytes.is_none());
-            first.get_or_insert(node);
-            for item in row.candidates {
-                candidate.execute(params![id, node, item.id, item.name])?;
-            }
-            added += 1;
-        }
-    }
-    if let Some(first) = first {
-        // Keep the parent path only for orphans, which can arrive before their parent in another batch.
-        tx.execute("WITH links AS MATERIALIZED (
-            SELECT child.id AS child_id,p.id AS parent_id FROM directory AS p NOT INDEXED
-            CROSS JOIN directory AS child INDEXED BY directory_unlinked
-                ON child.snapshot=?1 AND child.parent_id IS NULL AND child.parent<>X'' AND child.parent=p.native
-            WHERE p.id>=?2 AND p.snapshot=?1
-        ) UPDATE directory AS d SET parent_id=links.parent_id,parent=X'' FROM links
-            WHERE d.id=links.child_id", params![id, first])?;
-        tx.execute("UPDATE directory SET has_children=1 WHERE has_children=0 AND id IN (
-            SELECT parent_id FROM directory NOT INDEXED WHERE id>=?2 AND snapshot=?1 AND parent_id<?2
-            UNION ALL
-            SELECT p.id FROM directory AS p NOT INDEXED WHERE p.id>=?2 AND p.snapshot=?1
-                AND EXISTS(SELECT 1 FROM directory AS c WHERE c.snapshot=?1 AND c.parent_id=p.id))", params![id, first])?;
-    }
+    let (added, missing) = append_rows(&tx, id, rows, None)?;
     let updated = tx.execute(
         "UPDATE snapshot SET count=count+?2,missing_size_count=missing_size_count+?3,revision=revision+1
          WHERE id=?1 AND state='collecting'",
@@ -524,6 +686,127 @@ pub fn insert(conn: &mut Connection, id: i64, rows: Vec<Prepared>) -> Result<u32
     }
     tx.commit()?;
     Ok(added)
+}
+
+fn append_rows(
+    tx: &Connection,
+    id: i64,
+    rows: Vec<Prepared>,
+    mut counts: Option<&mut capture::Counts>,
+) -> Result<(u32, u32)> {
+    let mut added = 0;
+    let mut missing = 0;
+    let mut first = None;
+    {
+        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified,has_children)
+            VALUES (?1,?2,CASE WHEN ?15 IS NULL THEN ?3 ELSE X'' END,?4,?5,?6,?7,?8,?9,?10,
+                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,?15,?11,?12,?13,?14,?16)
+            ON CONFLICT DO NOTHING")?;
+        let mut lookup_parent =
+            tx.prepare_cached("SELECT id FROM directory WHERE snapshot=?1 AND native=?2")?;
+        // Everything 按路径排序，大部分父项在同一批。只借用本批路径，跨批仍以同一快照的唯一索引为准。
+        let mut nodes = HashMap::<&[u8], i64>::with_capacity(rows.len());
+        // 先借用这一批的父路径。零仅表示有子项，不能当作已经解析出的父节点 ID。
+        for row in &rows {
+            if !row.parent.is_empty() {
+                nodes.insert(row.parent.as_slice(), 0);
+            }
+        }
+        let mut mark_old = tx.prepare_cached(
+            "UPDATE directory SET has_children=1 WHERE id=?1 AND snapshot=?2 AND has_children=0",
+        )?;
+        let mut save_evidence = tx.prepare_cached(
+            "INSERT INTO explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING",
+        )?;
+        let mut read_evidence =
+            tx.prepare_cached("SELECT id FROM explanation WHERE snapshot=?1 AND value=?2")?;
+        let mut candidate = tx.prepare_cached(SAVE_CANDIDATE)?;
+        // The same system or software evidence often covers thousands of directories.
+        let mut evidence_ids = HashMap::new();
+        for row in &rows {
+            let evidence = &row.evidence;
+            let key = Arc::as_ptr(evidence);
+            let evidence_id = if let Some(&existing) = evidence_ids.get(&key) {
+                existing
+            } else {
+                save_evidence.execute(params![id, evidence.explain.as_ref()])?;
+                let evidence_id = read_evidence
+                    .query_row(params![id, evidence.explain.as_ref()], |item| {
+                        item.get::<_, i64>(0)
+                    })?;
+                for item in &evidence.candidates {
+                    candidate.execute(params![id, evidence_id, item.id, item.name])?;
+                }
+                evidence_ids.insert(key, evidence_id);
+                evidence_id
+            };
+            let parent_id = if row.parent.is_empty() {
+                None
+            } else if let Some(&node) = nodes.get(row.parent.as_slice()).filter(|&&node| node != 0)
+            {
+                Some(node)
+            } else {
+                let parent = lookup_parent
+                    .query_row(params![id, row.parent], |r| r.get(0))
+                    .optional()?;
+                if let Some(node) = parent {
+                    mark_old.execute(params![node, id])?;
+                    nodes.insert(&row.parent, node);
+                }
+                parent
+            };
+            if dir.execute(params![
+                id,
+                row.native,
+                row.parent,
+                row.name,
+                row.search,
+                row.bytes,
+                row.attrs,
+                evidence.purpose,
+                evidence.level,
+                evidence_id,
+                evidence.system_scope,
+                evidence.junk_class,
+                evidence.deletability,
+                row.modified,
+                parent_id,
+                nodes.contains_key(row.native.as_slice()),
+            ])? == 0
+            {
+                continue;
+            }
+            if let Some(totals) = counts.as_deref_mut() {
+                totals.add(evidence);
+            }
+            let node = tx.last_insert_rowid();
+            nodes.insert(&row.native, node);
+            missing += u32::from(row.bytes.is_none());
+            first.get_or_insert(node);
+            added += 1;
+        }
+    }
+    if let Some(first) = first {
+        // 乱序子项可在后续页才找到父级。正常有序页只需检查很小的部分索引。
+        if tx.prepare_cached("SELECT 1 FROM directory INDEXED BY directory_unlinked WHERE snapshot=?1 AND parent_id IS NULL AND parent<>X'' LIMIT 1")?.exists([id])? {
+            link_parents(tx, id, first)?;
+        }
+    }
+    Ok((added, missing))
+}
+
+fn link_parents(tx: &Connection, id: i64, first: i64) -> Result<()> {
+    // Keep the parent path only for orphans, which can arrive before their parent in another batch.
+    tx.execute("WITH links AS MATERIALIZED (
+            SELECT child.id AS child_id,p.id AS parent_id FROM directory AS p NOT INDEXED
+            CROSS JOIN directory AS child INDEXED BY directory_unlinked
+                ON child.snapshot=?1 AND child.parent_id IS NULL AND child.parent<>X'' AND child.parent=p.native
+            WHERE p.id>=?2 AND p.snapshot=?1
+        ) UPDATE directory AS d SET parent_id=links.parent_id,parent=X'' FROM links
+            WHERE d.id=links.child_id", params![id, first])?;
+    tx.prepare_cached(MARK_PARENTS)?
+        .execute(params![id, first])?;
+    Ok(())
 }
 pub fn finish(conn: &mut Connection, id: i64, state: &'static str) -> Result<Snapshot> {
     finish_with_retention(
@@ -541,14 +824,43 @@ pub fn finish_with_retention(
     retain: u8,
 ) -> Result<Snapshot> {
     let tx = conn.transaction()?;
-    let info = snapshot(&tx, id)?;
+    let (info, removed) = finish_transaction(&tx, id, state, retain)?;
+    tx.commit()?;
+    after_publish(conn, removed);
+    let _ = files::reap(conn);
+    Ok(info)
+}
+
+fn finish_transaction(
+    tx: &Transaction<'_>,
+    id: i64,
+    state: &'static str,
+    retain: u8,
+) -> Result<(Snapshot, usize)> {
+    let info = snapshot(tx, id)?;
     let complete = state == "complete";
     if info.state != "collecting" {
         return Err(Error::new("snapshot_stale", "该快照已经结束采集"));
     }
     if complete {
-        rollup_missing_parents(&tx, id)?;
-        link_annotations(&tx, &info)?;
+        // 卷仍挂载不代表 Everything 仍在索引它。空结果不能挤掉同卷已有的有效历史。
+        if info.count == 0
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshot WHERE scope=?1 AND volume_id=?2
+                 AND state='complete' AND count>0)",
+                params![info.scope, info.volume_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::new(
+                "inventory_empty",
+                "本次未获取到目录，已保留原快照。请检查 Everything 是否仍在索引该卷。",
+            ));
+        }
+        if files::file(tx, id)?.is_none() {
+            rollup_missing_parents(tx, id)?;
+        }
+        // Everything 的路径无法证明同名目录未被替换，新快照中的历史标注需要重新确认。
         tx.execute(
             "UPDATE snapshot SET current=0 WHERE scope=?1 AND volume_id=?2 AND current=1",
             params![info.scope, info.volume_id],
@@ -568,17 +880,30 @@ pub fn finish_with_retention(
             params![info.scope, retain.clamp(2, 8), info.volume_id],
         )?;
     }
-    let info = snapshot(&tx, id)?;
-    tx.commit()?;
+    Ok((snapshot(tx, id)?, removed))
+}
+
+fn after_publish(conn: &Connection, removed: usize) {
     if removed > 0 {
         let _ = reclaim_free_pages(conn);
     }
     // The snapshot is already committed. A checkpoint can be retried without republishing it.
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-    Ok(info)
 }
 
-pub fn rollup_missing_parents(tx: &Transaction<'_>, id: i64) -> Result<()> {
+pub fn rollup_missing_parents(tx: &Connection, id: i64) -> Result<()> {
+    rollup_parents(tx, id, true)
+}
+
+fn rollup_parents(tx: &Connection, id: i64, catalog: bool) -> Result<()> {
+    let has_sized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory WHERE snapshot=?1 AND bytes IS NOT NULL)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !has_sized {
+        return Ok(());
+    }
     let parents = {
         // A linked child's native path is longer than its parent's even when rows arrived out of order.
         let mut stmt = tx.prepare(
@@ -591,18 +916,29 @@ pub fn rollup_missing_parents(tx: &Transaction<'_>, id: i64) -> Result<()> {
     let mut fill = tx.prepare_cached(
         "UPDATE directory SET bytes=?3,size_state='partial' WHERE snapshot=?1 AND id=?2 AND bytes IS NULL",
     )?;
-    let mut sum =
-        tx.prepare_cached("SELECT SUM(bytes) FROM directory WHERE snapshot=?1 AND parent_id=?2")?;
+    let mut children = tx.prepare_cached(
+        "SELECT bytes FROM directory WHERE snapshot=?1 AND parent_id=?2 AND bytes IS NOT NULL",
+    )?;
     let mut filled = 0;
     for parent in parents {
-        if let Some(bytes) =
-            sum.query_row(params![id, parent], |row| row.get::<_, Option<i64>>(0))?
+        let mut rows = children.query(params![id, parent])?;
+        let mut total: u128 = 0;
+        let mut count = 0usize;
+        while let Some(row) = rows.next()? {
+            let value: i64 = row.get(0)?;
+            if value >= 0 {
+                total = total.saturating_add(value as u128);
+            }
+            count += 1;
+        }
+        if count > 0
+            && let Ok(bytes) = i64::try_from(total)
         {
             filled += fill.execute(params![id, parent, bytes])?;
         }
     }
     // 子目录之和缺少直属文件，仍需计入待补算数量。
-    if filled > 0 {
+    if filled > 0 && catalog {
         tx.execute(
             "UPDATE snapshot SET revision=revision+1 WHERE id=?1 AND state='complete'",
             [id],
@@ -623,39 +959,171 @@ impl RollupSize {
         (self.known_files > 0 || self.unknown_files == 0).then_some(self.known_sum)
     }
 }
+
+enum RollupBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
 #[derive(Default)]
-pub struct RollupSizes(HashMap<String, Vec<(PathBuf, RollupSize)>>);
+pub struct RollupSizes {
+    nodes: Vec<RollupSize>,
+    paths: Vec<PathBuf>,
+    db_parents: Vec<Option<i64>>,
+    parent_indices: Vec<Option<usize>>,
+    index: HashMap<String, RollupBucket>,
+}
+
+pub(crate) fn write_path_key(path: &Path, out: &mut String) {
+    out.clear();
+    if let Some(raw) = path.to_str()
+        && !raw.contains('/')
+        && !raw.ends_with('\\')
+    {
+        if raw.is_ascii() {
+            out.push_str(raw);
+            out.make_ascii_lowercase();
+        } else {
+            for ch in raw.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+        return;
+    }
+    out.push_str(&path_key(path));
+}
 
 impl RollupSizes {
+    #[cfg(test)]
     pub fn insert(&mut self, path: PathBuf, node_id: i64) {
-        self.0.entry(path_key(&path)).or_default().push((
-            path,
-            RollupSize {
-                node_id,
-                ..Default::default()
-            },
-        ));
+        self.insert_with_parent(path, node_id, None);
     }
 
-    pub fn get_mut(&mut self, path: &Path) -> Option<&mut RollupSize> {
-        let entries = self.0.get_mut(&path_key(path))?;
-        // 只有唯一匹配时才允许索引返回不同的大小写。
-        if entries.len() == 1 {
-            return Some(&mut entries[0].1);
+    pub fn insert_with_parent(&mut self, path: PathBuf, node_id: i64, parent_id: Option<i64>) {
+        let mut key = String::new();
+        write_path_key(&path, &mut key);
+        let idx = self.nodes.len();
+        self.nodes.push(RollupSize {
+            node_id,
+            ..Default::default()
+        });
+        self.paths.push(path);
+        self.db_parents.push(parent_id);
+        self.parent_indices.push(None);
+        match self.index.get_mut(&key) {
+            None => {
+                self.index.insert(key, RollupBucket::One(idx));
+            }
+            Some(bucket) => match bucket {
+                RollupBucket::One(first) => {
+                    let prev = *first;
+                    *bucket = RollupBucket::Many(vec![prev, idx]);
+                }
+                RollupBucket::Many(list) => list.push(idx),
+            },
         }
-        entries
-            .iter_mut()
-            .find(|(native, _)| native == path)
-            .map(|(_, size)| size)
+    }
+
+    pub fn find_exact(&self, path: &Path, scratch: &mut String) -> Option<usize> {
+        write_path_key(path, scratch);
+        match self.index.get(scratch.as_str())? {
+            // 只有唯一匹配时才允许索引返回不同的大小写。
+            RollupBucket::One(idx) => Some(*idx),
+            RollupBucket::Many(list) => list.iter().copied().find(|&idx| self.paths[idx] == path),
+        }
+    }
+
+    pub fn find_nearest(&self, path: &Path, scratch: &mut String) -> Option<usize> {
+        for ancestor in path.ancestors() {
+            if let Some(idx) = self.find_exact(ancestor, scratch) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn node_id(&self, idx: usize) -> i64 {
+        self.nodes[idx].node_id
+    }
+
+    pub fn add_file_at(&mut self, idx: usize, bytes: Option<i64>) -> Result<()> {
+        let node = &mut self.nodes[idx];
+        if let Some(bytes) = bytes {
+            node.known_sum = node
+                .known_sum
+                .checked_add(bytes)
+                .ok_or_else(|| Error::new("size_overflow", "目录汇总大小超出 SQLite 整数范围"))?;
+            node.known_files += 1;
+        } else {
+            node.unknown_files += 1;
+        }
+        Ok(())
+    }
+
+    pub fn build_parent_links(&mut self) {
+        let mut id_to_idx = HashMap::with_capacity(self.nodes.len());
+        for (idx, node) in self.nodes.iter().enumerate() {
+            id_to_idx.insert(node.node_id, idx);
+        }
+        let mut scratch = String::new();
+        for idx in 0..self.nodes.len() {
+            if let Some(parent_id) = self.db_parents[idx]
+                && let Some(&parent_idx) = id_to_idx.get(&parent_id)
+            {
+                self.parent_indices[idx] = Some(parent_idx);
+                continue;
+            }
+            for ancestor in self.paths[idx].ancestors().skip(1) {
+                if let Some(parent_idx) = self.find_exact(ancestor, &mut scratch) {
+                    self.parent_indices[idx] = Some(parent_idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn propagate_to_ancestors(&mut self) -> Result<()> {
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            self.paths[b]
+                .as_os_str()
+                .len()
+                .cmp(&self.paths[a].as_os_str().len())
+        });
+        for idx in order {
+            let Some(parent) = self.parent_indices[idx] else {
+                continue;
+            };
+            let known_sum = self.nodes[idx].known_sum;
+            let known_files = self.nodes[idx].known_files;
+            let unknown_files = self.nodes[idx].unknown_files;
+            if known_files > 0 || unknown_files > 0 {
+                let target = &mut self.nodes[parent];
+                target.known_sum = target.known_sum.checked_add(known_sum).ok_or_else(|| {
+                    Error::new("size_overflow", "目录汇总大小超出 SQLite 整数范围")
+                })?;
+                target.known_files += known_files;
+                target.unknown_files += unknown_files;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn get_mut(&mut self, path: &Path) -> Option<&mut RollupSize> {
+        let mut scratch = String::new();
+        let idx = self.find_exact(path, &mut scratch)?;
+        Some(&mut self.nodes[idx])
     }
 }
 
 pub fn rollup_targets(conn: &Connection, id: i64) -> Result<RollupSizes> {
-    let mut stmt = conn.prepare("SELECT native,id FROM directory WHERE snapshot=?1")?;
+    files::bind(conn, id)?;
+    let mut stmt = conn.prepare("SELECT native,id,parent_id FROM directory WHERE snapshot=?1")?;
     let mut rows = stmt.query([id])?;
     let mut targets = RollupSizes::default();
     while let Some(row) = rows.next()? {
-        targets.insert(decode(&row.get::<_, Vec<u8>>(0)?), row.get(1)?);
+        targets.insert_with_parent(decode(&row.get::<_, Vec<u8>>(0)?), row.get(1)?, row.get(2)?);
     }
     Ok(targets)
 }
@@ -666,25 +1134,28 @@ pub fn publish_rollup(
     revision: u32,
     sizes: RollupSizes,
 ) -> Result<()> {
-    let mut sizes: Vec<_> = sizes
-        .0
-        .into_values()
-        .flatten()
-        .map(|(_, size)| size)
-        .collect();
+    let mut sizes = sizes.nodes;
+    // 空索引和未匹配到任何快照目录的索引都无法证明整卷目录为空。
+    if !sizes.is_empty() && sizes.iter().all(|size| size.known_files == 0) {
+        return Err(Error::new(
+            "rollup_empty",
+            "文件索引中没有可用于补算的大小，已保留原结果。请检查 Everything 的索引范围。",
+        ));
+    }
     // Row ID order keeps writes local on the directory b-tree.
     sizes.sort_unstable_by_key(|size| size.node_id);
     let tx = conn.transaction()?;
     let info = snapshot(&tx, id)?;
+    let schema = files::attach(&tx, id)?;
     if info.revision != revision || !info.can_rollup() {
         return Err(Error::new("snapshot_stale", "快照在汇总期间已变化"));
     }
     {
         let mut update = tx.prepare_cached(
-            "UPDATE directory SET bytes=?2,size_state=CASE WHEN ?4 THEN 'rolled_up' ELSE 'partial' END
+            &format!("UPDATE {schema}.directory SET bytes=?2,size_state=CASE WHEN ?4 THEN 'rolled_up' ELSE 'partial' END
              WHERE id=?1 AND snapshot=?3 AND (bytes IS NULL
                 OR (size_state='partial' AND (?4 OR bytes<?2))
-                OR (?4 AND bytes<?2))",
+                OR (?4 AND bytes<?2))"),
         )?;
         for size in sizes {
             if let Some(bytes) = size.bytes() {
@@ -694,16 +1165,19 @@ pub fn publish_rollup(
         }
     }
     tx.execute(
-        "UPDATE snapshot SET size_indexed=1,revision=revision+1,
+        &format!("UPDATE snapshot SET size_indexed=1,revision=revision+1,
             size_source=CASE WHEN size_source='none' THEN 'everything_file_rollup' ELSE size_source END,
-            missing_size_count=(SELECT COUNT(*) FROM directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial'))
-         WHERE id=?1",
+            missing_size_count=(SELECT COUNT(*) FROM {schema}.directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial'))
+         WHERE id=?1"),
         [id],
     )?;
     tx.commit()?;
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     Ok(())
 }
+
+const SAVE_CANDIDATE: &str = "INSERT INTO evidence_candidate(snapshot,evidence,software,name)
+    VALUES (?1,?2,?3,?4) ON CONFLICT(evidence,software) DO NOTHING";
 
 pub fn reclassify(
     conn: &mut Connection,
@@ -714,6 +1188,7 @@ pub fn reclassify(
 ) -> Result<()> {
     let tx = conn.transaction()?;
     let info = snapshot(&tx, id)?;
+    let schema = files::attach(&tx, id)?;
     if !info.current || info.state != "complete" {
         return Err(Error::new(
             "reclassify_snapshot",
@@ -723,20 +1198,24 @@ pub fn reclassify(
     tx.execute("DELETE FROM candidate WHERE snapshot=?1", [id])?;
     {
         let mut read = tx.prepare(
-            "SELECT id,native,attrs FROM directory WHERE snapshot=?1 AND id>?2 ORDER BY id LIMIT 2048",
+            &format!("SELECT id,native,attrs FROM {schema}.directory WHERE snapshot=?1 AND id>?2 ORDER BY id LIMIT 2048"),
         )?;
         let mut save_evidence = tx.prepare(
-            "INSERT INTO explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING",
+            &format!("INSERT INTO {schema}.explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING"),
         )?;
         let mut evidence_ids = HashMap::new();
-        let mut lookup = tx.prepare("SELECT id FROM explanation WHERE snapshot=?1 AND value=?2")?;
-        let mut update = tx.prepare(
-            "UPDATE directory SET attribution=?3,
+        let mut lookup = tx.prepare(&format!(
+            "SELECT id FROM {schema}.explanation WHERE snapshot=?1 AND value=?2"
+        ))?;
+        let mut update = tx.prepare(&format!(
+            "UPDATE {schema}.directory SET attribution=?3,
                 purpose=?4,owner_level=?5,system_scope=?6,junk_class=?7,deletability=?8
-             WHERE snapshot=?1 AND id=?2",
-        )?;
-        let mut candidate =
-            tx.prepare("INSERT INTO candidate(snapshot,node,software,name) VALUES (?1,?2,?3,?4)")?;
+             WHERE snapshot=?1 AND id=?2"
+        ))?;
+        let mut candidate = tx.prepare(&SAVE_CANDIDATE.replace(
+            "INTO evidence_candidate",
+            &format!("INTO {schema}.evidence_candidate"),
+        ))?;
         let (mut last, mut done) = (0, 0);
         loop {
             progress(done)?;
@@ -763,6 +1242,9 @@ pub fn reclassify(
                 } else {
                     save_evidence.execute(params![id, value])?;
                     let key: i64 = lookup.query_row(params![id, value], |row| row.get(0))?;
+                    for item in &out.candidates {
+                        candidate.execute(params![id, key, item.id, item.name])?;
+                    }
                     evidence_ids.insert(value, key);
                     key
                 };
@@ -776,20 +1258,23 @@ pub fn reclassify(
                     enum_tag(&out.classification.junk_class)?,
                     enum_tag(&out.classification.deletability)?,
                 ])?;
-                for item in out.candidates {
-                    candidate.execute(params![id, node, item.id, item.name])?;
-                }
                 last = node;
                 done += 1;
             }
         }
     }
     tx.execute(
-        "DELETE FROM explanation WHERE snapshot=?1 AND id NOT IN
-             (SELECT attribution FROM directory WHERE snapshot=?1)",
+        &format!(
+            "DELETE FROM {schema}.explanation WHERE snapshot=?1 AND id NOT IN
+             (SELECT attribution FROM {schema}.directory WHERE snapshot=?1)"
+        ),
         [id],
     )?;
+    if schema != "main" {
+        capture::Counts::read(&tx, &schema)?.save(&tx, &schema)?;
+    }
     tx.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [id])?;
+    search_blocks::advance(&tx, id, info.revision)?;
     publish()?;
     tx.commit()?;
     Ok(())
@@ -805,10 +1290,6 @@ pub struct View {
     pub purpose: Option<Purpose>,
     pub software: Option<String>,
     pub missing_size: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub group_unexplained: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unexplained_software: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -836,7 +1317,6 @@ pub enum Mode {
     #[default]
     Branch,
     All,
-    Unexplained,
     Development,
     Junk,
 }
@@ -857,6 +1337,7 @@ pub struct Page {
 }
 
 fn native(conn: &Connection, id: i64, node: i64) -> Result<Vec<u8>> {
+    files::bind(conn, id)?;
     conn.query_row(
         "SELECT native FROM directory WHERE id=?1 AND snapshot=?2",
         params![node, id],
@@ -892,7 +1373,7 @@ pub(crate) fn display_limit(text: String) -> String {
     }
     shortened
 }
-fn read_dir(row: &Row<'_>, detailed: bool) -> Result<Directory> {
+fn read_directory_row(row: &Row<'_>, detailed: bool) -> Result<Directory> {
     let bytes = row.get::<_, Option<i64>>(3)?.map(|n| n.to_string());
     let size_state = match (row.get::<_, String>(8)?.as_str(), &bytes) {
         ("indexed", Some(_)) => "indexed",
@@ -937,13 +1418,6 @@ fn read_dir(row: &Row<'_>, detailed: bool) -> Result<Directory> {
 }
 const FIELDS: &str = "d.id,d.name,d.native,d.bytes,d.attrs,(SELECT value FROM explanation e WHERE e.id=d.attribution AND e.snapshot=d.snapshot),d.has_children,d.parent_id,d.size_state,
     (SELECT p.bytes FROM directory p WHERE p.id=d.parent_id AND p.snapshot=d.snapshot AND p.size_state<>'partial'),d.modified";
-// Resolve the strongest owner from the saved explanation, independently of candidate IDs.
-const UNEXPLAINED_OWNER: &str = "CASE e.value->>'ownerLevel'
-    WHEN 'conflicting' THEN 'conflicting'
-    WHEN 'unknown' THEN 'unknown'
-    ELSE COALESCE((SELECT 'software:' || (item.value->>'name')
-        FROM json_each(e.value,'$.candidates') item
-        WHERE item.value->>'level'=e.value->>'ownerLevel' ORDER BY item.key LIMIT 1), 'unknown') END";
 
 type FilterParams = Vec<(&'static str, rusqlite::types::Value)>;
 fn directory_filter(
@@ -953,15 +1427,10 @@ fn directory_filter(
 ) -> Result<(String, FilterParams)> {
     if view.search.encode_utf16().count() > 256
         || view.software.as_ref().is_some_and(|s| s.len() > 1024)
-        || view
-            .unexplained_software
-            .as_ref()
-            .is_some_and(|s| s.len() > 1024)
     {
         return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
     }
     let id = info.id;
-    let search = view.search.trim().to_lowercase();
     let purpose = view.purpose.map(|p| enum_tag(&p)).transpose()?;
     let system_scope = view
         .system_scope
@@ -989,10 +1458,6 @@ fn directory_filter(
         // 索引可能没有收录父路径。未能挂接的目录也需要从树根进入。
         sql.push_str(" AND d.parent_id IS NULL");
     }
-    if !search.is_empty() {
-        sql.push_str(" AND instr(d.search,:search)>0");
-        args.push((":search", search.into()));
-    }
     if let Some(purpose) = &purpose {
         sql.push_str(" AND d.purpose=:purpose");
         args.push((":purpose", purpose.clone().into()));
@@ -1019,24 +1484,6 @@ fn directory_filter(
         prepare_owners(conn, info)?;
         sql.push_str(" AND d.id IN (SELECT node FROM software_owner WHERE product=:software)");
         args.push((":software", software.clone().into()));
-    }
-    if view.mode == Mode::Unexplained {
-        sql.push_str(
-            " AND (d.owner_level='conflicting' OR (d.purpose='unknown' AND d.junk_class='unknown'
-                AND (d.owner_level<>'unknown' OR d.system_scope='unknown')))
-              AND NOT EXISTS(SELECT 1 FROM annotation a WHERE a.scope=:scope
-                AND (a.snapshot=d.snapshot OR EXISTS(SELECT 1 FROM annotation_link l
-                    WHERE l.snapshot=d.snapshot AND l.native=d.native AND l.identity=a.identity))
-                AND a.native=d.native AND json_extract(a.value,'$.ignored')=1)",
-        );
-        args.push((":scope", annotation_scope(info).into()));
-        if let Some(group) = &view.unexplained_software {
-            sql.push_str(&format!(
-                " AND d.attribution IN (SELECT e.id FROM explanation e WHERE e.snapshot=:id
-                    AND lower({UNEXPLAINED_OWNER})=:unexplained_software)"
-            ));
-            args.push((":unexplained_software", group.clone().into()));
-        }
     }
     if view.mode == Mode::Development {
         // 先筛选快照内去重的解释，避免逐目录解析 JSON。
@@ -1070,6 +1517,7 @@ pub struct ProjectUsage {
 }
 
 pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<ProjectUsage>> {
+    files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
     if info.revision != revision || info.state != "complete" {
         return Err(Error::new("snapshot_stale", "请重新选择完整快照"));
@@ -1119,36 +1567,6 @@ pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<Pr
         .collect())
 }
 
-pub fn unexplained_software_groups(
-    conn: &Connection,
-    id: i64,
-    revision: u32,
-    mut view: View,
-) -> Result<Vec<(String, String)>> {
-    let info = snapshot(conn, id)?;
-    if info.revision != revision {
-        return Err(Error::new("snapshot_stale", "快照代次已变化，请重新读取"));
-    }
-    view.mode = Mode::Unexplained;
-    view.unexplained_software = None;
-    let (filter, args) = directory_filter(conn, &info, &view)?;
-    let mut stmt = conn.prepare(&format!(
-        "WITH matching AS (SELECT DISTINCT d.attribution FROM directory d{filter}),
-            owners AS (SELECT {UNEXPLAINED_OWNER} AS owner
-                FROM matching m JOIN explanation e ON e.id=m.attribution)
-         SELECT lower(owner), CASE WHEN lower(owner) IN ('unknown','conflicting') THEN '' ELSE substr(min(owner),10) END FROM owners GROUP BY lower(owner)
-         ORDER BY CASE lower(owner) WHEN 'unknown' THEN 0 WHEN 'conflicting' THEN 1 ELSE 2 END,
-            lower(owner)"
-    ))?;
-    let args: Vec<_> = args
-        .iter()
-        .map(|(key, value)| (*key, value as &dyn rusqlite::ToSql))
-        .collect();
-    Ok(stmt
-        .query_map(&*args, |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
 pub fn page(
     conn: &Connection,
     id: i64,
@@ -1157,6 +1575,7 @@ pub fn page(
     cursor: Option<Cursor>,
     limit: u32,
 ) -> Result<Page> {
+    let schema = files::bind(conn, id)?;
     if limit == 0 || limit > MAX_PAGE {
         return Err(Error::new("limits", "分页最多 200 条"));
     }
@@ -1178,42 +1597,54 @@ pub fn page(
             Sort::Largest => " INDEXED BY directory_parent_size",
             _ => "",
         }
+    } else if schema != "main"
+        && (view.mode != Mode::All
+            || view.purpose.is_some()
+            || view.system_scope.is_some()
+            || view.junk_class.is_some()
+            || view.deletability.is_some()
+            || view.system_only
+            || view.missing_size
+            || view.software.is_some())
+    {
+        // 罕见分类按大小逐行回表会重复读取大量页。按库内行序过滤后只排序命中的行。
+        " NOT INDEXED"
     } else {
         ""
     };
-    let group_unexplained = view.mode == Mode::Unexplained && view.group_unexplained;
     let (filter, mut args) = directory_filter(conn, &info, &view)?;
-    let mut sql = if group_unexplained {
-        format!(
-            "WITH matching AS (
-                SELECT d.id,d.bytes,rtrim(replace(d.search,'/',char(92)),char(92)) AS path,
-                    CASE d.owner_level WHEN 'unknown' THEN 0 WHEN 'conflicting' THEN 1 ELSE 2 END AS reason
-                FROM directory d{index}{filter}"
-        )
+    let search = view.search.trim().to_lowercase();
+    let largest_search = !search.is_empty()
+        && view.mode == Mode::All
+        && view.parent.is_none()
+        && view.sort == Sort::Largest
+        && view.software.is_none()
+        && info.count > SEARCH_WINDOW;
+    // The preordered blocks contain every directory. Applying another filter after
+    // taking a page would drop matches and advance the cursor by the wrong amount.
+    let hits = if largest_search
+        && info.state == "complete"
+        && view.purpose.is_none()
+        && !view.missing_size
+        && !view.system_only
+        && view.system_scope.is_none()
+        && view.junk_class.is_none()
+        && view.deletability.is_none()
+    {
+        search_blocks::lookup(conn, &info, &search, offset, limit)
     } else {
-        format!("SELECT {FIELDS} FROM directory d{index}{filter}")
+        None
     };
-    if group_unexplained {
-        // With binary path order, the subtree of P occupies [P\, P]). Use paths instead of
-        // parent_id so grouping also works when Everything did not index intermediate directories.
-        sql.push_str(&format!(
-            "), covered AS (
-                SELECT id,path,bytes,
-                    MAX(path||char(93)) OVER prior_paths AS any_end,
-                    MAX(CASE WHEN bytes IS NOT NULL THEN path||char(93) END) OVER prior_paths AS sized_end
-                FROM matching
-                WINDOW prior_paths AS (
-                    PARTITION BY reason ORDER BY path||char(92)
-                    GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                )
-            )
-            SELECT {FIELDS} FROM covered c JOIN directory d ON d.id=c.id
-            WHERE c.path||char(92) >= COALESCE(
-                CASE WHEN c.bytes IS NULL THEN c.any_end ELSE c.sized_end END,''
-            )"
-        ));
-    }
-    sql.push_str(match view.sort {
+    let matching = if let Some(ids) = &hits {
+        args.push((":hits", wire(ids)?.into()));
+        " AND d.id IN (SELECT value FROM json_each(:hits))"
+    } else if search.is_empty() {
+        ""
+    } else {
+        args.push((":search", search.into()));
+        " AND instr(d.search,:search)>0"
+    };
+    let order = match view.sort {
         Sort::Largest => " ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id",
         Sort::Smallest => " ORDER BY (d.bytes IS NULL),d.bytes ASC,d.name COLLATE NOCASE,d.id",
         Sort::Name => " ORDER BY d.name COLLATE NOCASE ASC,d.id",
@@ -1225,27 +1656,68 @@ pub fn page(
         }
         Sort::Newest => " ORDER BY (d.modified IS NULL),d.modified DESC,d.name COLLATE NOCASE,d.id",
         Sort::Oldest => " ORDER BY (d.modified IS NULL),d.modified ASC,d.name COLLATE NOCASE,d.id",
-    });
-    sql.push_str(" LIMIT :limit OFFSET :offset");
-    args.extend([(":limit", (limit + 1).into()), (":offset", offset.into())]);
+    };
+    let sql_offset = if hits.is_some() { 0 } else { offset };
+    args.extend([
+        (":limit", (limit + 1).into()),
+        (":offset", sql_offset.into()),
+    ]);
     let args: Vec<_> = args
         .iter()
         .map(|(key, value)| (*key, value as &dyn rusqlite::ToSql))
         .collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut result = stmt.query(&*args)?;
-    let mut items = Vec::new();
-    let mut bytes = 0;
-    let mut more = false;
-    while let Some(row) = result.next()? {
-        let dir = read_dir(row, false)?;
-        bytes += wire(&dir)?.len();
-        if items.len() >= limit as usize || (!items.is_empty() && bytes > PAGE_BYTES) {
-            more = true;
-            break;
+    let query = |index: &str, predicate: &str| -> Result<_> {
+        let sql = format!(
+            "SELECT {FIELDS} FROM {schema}.directory d{index}{filter}{predicate}{order} LIMIT :limit OFFSET :offset"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut result = stmt.query(&*args)?;
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = result.next()? {
+            let dir = read_directory_row(row, false)?;
+            bytes += wire(&dir)?.len();
+            if items.len() >= limit as usize || (!items.is_empty() && bytes > PAGE_BYTES) {
+                more = true;
+                break;
+            }
+            items.push(dir);
         }
-        items.push(dir);
-    }
+        Ok((items, more))
+    };
+    let (items, more) = if hits.is_some() {
+        query(" NOT INDEXED", matching)?
+    } else if largest_search {
+        // 只看大小索引头部。严格大于边界值，保证同大小的目录不会被切开。
+        // 多找到一条才能确认当前页和游标，命中不足时从完整快照重新查询。
+        let leading = if offset < SEARCH_WINDOW && info.missing_size_count < info.count {
+            Some(query(
+                " INDEXED BY directory_size",
+                &format!(
+                    " AND instr(d.search,:search)>0 AND d.bytes>coalesce((
+                    SELECT bytes FROM {schema}.directory INDEXED BY directory_size
+                    WHERE snapshot=:id ORDER BY bytes DESC LIMIT 1 OFFSET {SEARCH_WINDOW}),-1)"
+                ),
+            )?)
+        } else {
+            None
+        };
+        match leading {
+            Some((rows, true)) => (rows, true),
+            // 少见词和无命中词先在路径索引中取 ID，避免按大小随机访问每一行。
+            _ => query(
+                " NOT INDEXED",
+                &format!(
+                    " AND d.id IN (SELECT id FROM {schema}.directory {}
+                WHERE snapshot=:id AND instr(search,:search)>0)",
+                    if schema == "main" { "" } else { "NOT INDEXED" }
+                ),
+            )?,
+        }
+    } else {
+        query(index, matching)?
+    };
     let next = more.then(|| Cursor {
         snapshot_id: id,
         revision,
@@ -1259,7 +1731,7 @@ pub fn page(
     })
 }
 
-// 旧版标注只有盘符。新卷仅在目录身份匹配后继承，避免同盘符的其他磁盘共享备注。
+// 按卷隔离标注，避免同盘符的其他磁盘共享备注。
 fn annotation_scope(info: &Snapshot) -> String {
     if info.volume_id.is_empty() || info.volume_id == "fixture" {
         info.scope.clone()
@@ -1268,47 +1740,14 @@ fn annotation_scope(info: &Snapshot) -> String {
     }
 }
 
-fn link_annotations(tx: &Transaction<'_>, info: &Snapshot) -> Result<()> {
-    let scope = annotation_scope(info);
-    // 仅核验有标注且在本次索引中出现的路径，不遍历文件系统。
-    let mut stmt = tx.prepare(
-        "SELECT a.scope,a.native,a.identity FROM annotation a
-         WHERE a.scope IN (?1,?2) AND a.identity IS NOT NULL
-         AND EXISTS(SELECT 1 FROM directory d WHERE d.snapshot=?3 AND d.native=a.native)",
-    )?;
-    let entries = stmt
-        .query_map(params![scope, info.scope, info.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (origin, native, identity) in entries {
-        if file_identity(&decode(&native)).1.as_ref() != Some(&identity) {
-            continue;
-        }
-        if origin != scope {
-            tx.execute("INSERT OR IGNORE INTO annotation(scope,native,snapshot,revision,observed,value,identity)
-                SELECT ?1,native,snapshot,revision,observed,value,identity FROM annotation WHERE scope=?2 AND native=?3",
-                params![scope,origin,native])?;
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO annotation_link(snapshot,native,identity) VALUES (?1,?2,?3)",
-            params![info.id, native, identity],
-        )?;
-    }
-    Ok(())
-}
-
 pub struct Node {
     pub info: Snapshot,
     pub directory: Directory,
     pub native: Vec<u8>,
-    pub saved: Option<(SavedAnnotation, Option<Vec<u8>>)>,
+    pub saved: Option<SavedAnnotation>,
 }
 pub fn find_directory(conn: &Connection, id: i64, path: &str) -> Result<Directory> {
+    files::bind(conn, id)?;
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.encode_utf16().count() > 32767 {
         return Err(Error::new("scope", "请输入有效的目录路径。"));
@@ -1350,7 +1789,7 @@ pub fn find_directory(conn: &Connection, id: i64, path: &str) -> Result<Director
 pub fn node(conn: &Connection, id: i64, node: i64) -> Result<Node> {
     let info = snapshot(conn, id)?;
     let native = native(conn, id, node)?;
-    let directory = read_dir(
+    let directory = read_directory_row(
         conn.prepare(&format!(
             "SELECT {FIELDS} FROM directory d WHERE d.id=?1 AND d.snapshot=?2"
         ))?
@@ -1359,25 +1798,21 @@ pub fn node(conn: &Connection, id: i64, node: i64) -> Result<Node> {
         .ok_or_else(|| Error::new("node_missing", "目录不属于这个快照"))?,
         true,
     )?;
+    // 兼容旧版已核验的关联。新标注只在保存时所属的快照生效。
     let saved = conn.query_row("SELECT (a.snapshot=?3 OR EXISTS(SELECT 1 FROM annotation_link l
-        WHERE l.snapshot=?3 AND l.native=a.native AND l.identity=a.identity)),revision,observed,value,identity
+        WHERE l.snapshot=?3 AND l.native=a.native AND l.identity=a.identity)),revision,observed,value
         FROM annotation a WHERE scope=?1 AND native=?2", params![annotation_scope(&info),native,id], |row| {
-        Ok((row.get::<_,i64>(0)?, row.get::<_,u32>(1)?, row.get::<_,u64>(2)?, row.get::<_,String>(3)?, row.get::<_,Option<Vec<u8>>>(4)?))
+        Ok((row.get::<_,bool>(0)?, row.get::<_,u32>(1)?, row.get::<_,u64>(2)?, row.get::<_,String>(3)?))
     }).optional()?;
     let saved = saved
-        .map(
-            |(confirmed, revision, observed, text, identity)| -> Result<_> {
-                Ok((
-                    SavedAnnotation {
-                        annotation: parse(text)?,
-                        revision,
-                        observed,
-                        needs_confirmation: confirmed == 0,
-                    },
-                    identity,
-                ))
-            },
-        )
+        .map(|(confirmed, revision, observed, text)| -> Result<_> {
+            Ok(SavedAnnotation {
+                annotation: parse(text)?,
+                revision,
+                observed,
+                needs_confirmation: !confirmed,
+            })
+        })
         .transpose()?;
     Ok(Node {
         info,
@@ -1386,53 +1821,6 @@ pub fn node(conn: &Connection, id: i64, node: i64) -> Result<Node> {
         saved,
     })
 }
-// 导出按主键流式翻页。一次关联读取整批标注，避免为每个目录重复查询快照和原始路径。
-// Report the saved observation without opening every indexed directory during a bulk export.
-pub fn report_batch(
-    conn: &Connection,
-    id: i64,
-    revision: u32,
-    last: i64,
-    selected: Option<&[i64]>,
-) -> Result<Vec<(Directory, Option<SavedAnnotation>)>> {
-    let info = snapshot(conn, id)?;
-    if info.revision != revision {
-        return Err(Error::new("snapshot_stale", "导出时快照或标注发生变化"));
-    }
-    let filter = if selected.is_some() {
-        "AND d.id IN (SELECT value FROM json_each(?4))"
-    } else {
-        ""
-    };
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {FIELDS},a.value,a.revision,a.observed FROM directory d
-         LEFT JOIN annotation a ON a.scope=?3 AND a.native=d.native
-         WHERE d.snapshot=?1 AND d.id>?2 {filter} ORDER BY d.id LIMIT 64"
-    ))?;
-    let scope = annotation_scope(&info);
-    let mut rows = if let Some(ids) = selected {
-        stmt.query(params![id, last, scope, serde_json::to_string(ids)?])?
-    } else {
-        stmt.query(params![id, last, scope])?
-    };
-    let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        let annotation = match row.get::<_, Option<String>>(11)? {
-            Some(text) => Some(SavedAnnotation {
-                annotation: parse(text)?,
-                revision: row.get(12)?,
-                observed: row.get(13)?,
-                needs_confirmation: true,
-            }),
-            None => None,
-        };
-        result.push((read_dir(row, true)?, annotation));
-    }
-    if selected.is_some_and(|ids| ids.len() != result.len()) {
-        return Err(Error::new("node_missing", "目录不属于这个快照"));
-    }
-    Ok(result)
-}
 
 pub fn save_annotation(
     conn: &mut Connection,
@@ -1440,13 +1828,12 @@ pub fn save_annotation(
     node_id: i64,
     expected: u32,
     annotation: Annotation,
-    identity: Option<Vec<u8>>,
 ) -> Result<SavedAnnotation> {
-    // 在写入事务中再次确认，避免读取目录身份后恰好有新快照发布。
+    // 在写入事务中再次确认，避免保存时恰好有新快照发布。
     let tx = conn.transaction()?;
     let node = node(&tx, id, node_id)?;
     node.info.require_current()?;
-    let revision = node.saved.as_ref().map_or(0, |(a, _)| a.revision);
+    let revision = node.saved.as_ref().map_or(0, |a| a.revision);
     if revision != expected {
         return Err(Error::new(
             "annotation_conflict",
@@ -1457,22 +1844,28 @@ pub fn save_annotation(
     let revision = revision
         .checked_add(1)
         .ok_or_else(|| Error::new("limits", "备注版本已达上限"))?;
-    tx.execute("INSERT INTO annotation(scope,native,snapshot,revision,observed,value,identity) VALUES (?1,?2,?3,?4,?5,?6,?7)
-        ON CONFLICT(scope,native) DO UPDATE SET snapshot=excluded.snapshot,revision=excluded.revision,observed=excluded.observed,value=excluded.value,identity=excluded.identity",
-        params![annotation_scope(&node.info),node.native,id,revision,observed,wire(&annotation)?,identity])?;
-    if let Some(identity) = identity {
-        tx.execute(
-            "INSERT OR REPLACE INTO annotation_link(snapshot,native,identity) VALUES (?1,?2,?3)",
-            params![id, node.native, identity],
-        )?;
-    }
+    tx.execute("INSERT INTO annotation(scope,native,snapshot,revision,observed,value) VALUES (?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(scope,native) DO UPDATE SET snapshot=excluded.snapshot,revision=excluded.revision,observed=excluded.observed,value=excluded.value,identity=NULL",
+        params![annotation_scope(&node.info),node.native,id,revision,observed,wire(&annotation)?])?;
     // 同一卷的其他快照也会读取这份标注，需要同步失效旧的筛选、详情和导出。
-    tx.execute(
-        "UPDATE snapshot SET revision=revision+1
-        WHERE scope=?1 AND volume_id=?2 AND EXISTS(
-            SELECT 1 FROM directory d WHERE d.snapshot=snapshot.id AND d.native=?3)",
-        params![node.info.scope, node.info.volume_id, node.native],
-    )?;
+    {
+        let matches = files::matching(&tx, &node.info.scope, &node.info.volume_id, &node.native)?;
+        let mut changed = tx.prepare(
+            "UPDATE snapshot SET revision=revision+1
+            WHERE scope=?1 AND volume_id=?2 AND (id IN (SELECT value FROM json_each(?4)) OR EXISTS(
+                SELECT 1 FROM main.directory d WHERE d.snapshot=snapshot.id AND d.native=?3))
+            RETURNING id,revision-1",
+        )?;
+        let mut rows = changed.query(params![
+            node.info.scope,
+            node.info.volume_id,
+            node.native,
+            wire(&matches)?
+        ])?;
+        while let Some(row) = rows.next()? {
+            search_blocks::advance(&tx, row.get(0)?, row.get(1)?)?;
+        }
+    }
     tx.commit()?;
     Ok(SavedAnnotation {
         annotation,
@@ -1484,16 +1877,7 @@ pub fn save_annotation(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProgramEvidence {
-    pub version: Option<String>,
-    pub signer: Option<String>,
-    pub shortcut: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Summary {
-    pub local_programs: HashMap<String, Vec<ProgramEvidence>>,
     pub snapshot: Snapshot,
     pub groups: Vec<(String, String, u32)>,
     pub group_bytes: Vec<GroupBytes>,
@@ -1505,6 +1889,10 @@ pub struct Summary {
     pub coverage: &'static str,
 }
 pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
+    if software {
+        phase("owners_start");
+    }
+    let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
     let mut group_bytes = Vec::new();
     let mut software_purposes = HashMap::new();
@@ -1518,16 +1906,25 @@ pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
         counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
         counts
     } else {
-        let mut stmt = conn.prepare("SELECT purpose,purpose,COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY purpose ORDER BY COUNT(*) DESC,purpose")?;
+        let sql = if schema == "main" {
+            "SELECT purpose,purpose,COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY purpose ORDER BY COUNT(*) DESC,purpose".to_owned()
+        } else {
+            format!(
+                "SELECT tag,tag,n FROM {schema}.totals WHERE kind='purpose' AND ?1>0 ORDER BY n DESC,tag"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
         stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    if software {
+        phase("owners_end");
+    }
     Ok(Summary {
         snapshot: info,
         groups,
         group_bytes,
         software_purposes,
-        local_programs: HashMap::new(),
         registered: HashMap::new(),
         catalog_incomplete: false,
         snapshot_registered: if software {
@@ -1704,6 +2101,54 @@ mod size_tests {
     }
 
     #[test]
+    fn insight_tiers_keep_diagnostics_out_of_low_risk_and_ignore_unknown_outputs() {
+        let (_home, mut conn, id) = populate(
+            "insight-tier",
+            &[(r"C:\PerfLogs", Some(1000)), (r"C:\photos\dist", Some(8))],
+        );
+        let (_, candidates) = insight_candidates_meta(&conn, id).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, r"C:\PerfLogs");
+        assert!(!candidates[0].low_risk_cache);
+        let mut catalog = crate::software::Catalog::default();
+        catalog
+            .roots
+            .insert("LocalAppData".into(), PathBuf::from(r"C:\Local"));
+        let cache = NativeRow {
+            path: PathBuf::from(r"C:\Local\Google\Chrome\User Data\Default\Code Cache"),
+            bytes: Some(25),
+            attributes: None,
+            modified: None,
+        };
+        let rows = prepare(r"C:\", vec![cache], &Rules::load(&catalog).unwrap(), &[]).unwrap();
+        insert(&mut conn, id, rows).unwrap();
+        // 模拟与已登记软件合并，替换原始 rule:chrome-code 软件候选。
+        let merged = conn.execute(
+            "UPDATE explanation SET value=json_set(value,'$.candidates[0].id','registered:chrome')
+             WHERE value LIKE '%/Code Cache%'",
+            [],
+        ).unwrap();
+        assert_eq!(merged, 1);
+        let inputs = crate::insights::load_snapshot_insight_inputs(&conn, id, &catalog).unwrap();
+        let report = crate::insights::build_storage_insights(
+            inputs,
+            &Default::default(),
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(report.regret_tiers[0].item_count, 1);
+        assert_eq!(report.regret_tiers[0].items[0].name, "Code Cache");
+        assert_eq!(report.regret_tiers[1].item_count, 1);
+        let log = &report.regret_tiers[1].items[0];
+        assert_eq!(log.risk_level, RiskLevel::Medium);
+        assert!(log.precondition.is_some());
+        assert!(log.commands.iter().all(|cmd| cmd.readonly));
+    }
+
+    #[test]
     fn development_filters_by_saved_purpose_and_path() {
         let (_home, mut conn, id) = populate(
             "development",
@@ -1810,12 +2255,10 @@ mod size_tests {
     }
 
     #[test]
-    fn ignore_follows_verified_directory_but_not_replacement_or_swapped_volume() {
+    fn annotation_requires_confirmation_in_new_snapshots_and_stays_on_its_volume() {
         use crate::growth::{SnapshotRef, compare};
-        let home = TestDir::new("annotation-link");
-        let path = home.0.join("item");
-        fs::create_dir(&path).unwrap();
-        let scope = &path.to_str().unwrap()[..3];
+        let path = PathBuf::from(r"C:\indexed-only\item");
+        let scope = r"C:\";
         let mut conn = initialize(Path::new(":memory:")).unwrap();
         let catalog = Default::default();
         let rules = Rules::load(&catalog).unwrap();
@@ -1832,12 +2275,7 @@ mod size_tests {
                 attributes: None,
                 modified: None,
             }];
-            insert(
-                conn,
-                id,
-                prepare(scope, rows, &rules, &[home.0.join("excluded").as_path()]).unwrap(),
-            )
-            .unwrap();
+            insert(conn, id, prepare(scope, rows, &rules, &[]).unwrap()).unwrap();
             conn.execute("UPDATE directory SET purpose='unknown',junk_class='unknown',owner_level='unknown',system_scope='unknown' WHERE snapshot=?1",[id]).unwrap();
             finish(conn, id, "complete").unwrap();
             let node = conn
@@ -1847,62 +2285,79 @@ mod size_tests {
                 .unwrap();
             (id, node)
         };
-        let visible = |conn: &Connection, id| {
-            let rev = snapshot(conn, id).unwrap().revision;
-            !page(
-                conn,
-                id,
-                rev,
-                View {
-                    mode: Mode::Unexplained,
-                    ..Default::default()
-                },
-                None,
-                5,
-            )
-            .unwrap()
-            .rows
-            .is_empty()
-        };
         let (a, n) = capture(&mut conn, "first");
-        let identity = file_identity(&path).1.unwrap();
+        search_blocks::build(&mut conn, a).unwrap();
         let note = Annotation {
             note: "test".into(),
             owner: String::new(),
             purpose: None,
             ignored: true,
         };
-        save_annotation(&mut conn, a, n, 0, note.clone(), Some(identity.clone())).unwrap();
+        save_annotation(&mut conn, a, n, 0, note.clone()).unwrap();
+        assert!(
+            !detail(node(&conn, a, n).unwrap())
+                .annotation
+                .unwrap()
+                .needs_confirmation
+        );
         let (b, m) = capture(&mut conn, "first");
-        assert!(!visible(&conn, b));
-        save_annotation(&mut conn, b, m, 1, note.clone(), Some(identity)).unwrap();
-        assert!(!visible(&conn, a));
+        search_blocks::build(&mut conn, b).unwrap();
+        let pending = detail(node(&conn, b, m).unwrap());
+        assert!(pending.annotation.unwrap().needs_confirmation);
+        assert!(
+            !pending
+                .directory
+                .attribution
+                .evidence
+                .iter()
+                .any(|e| e.kind == "user")
+        );
+        save_annotation(&mut conn, b, m, 1, note.clone()).unwrap();
+        for (id, expected) in [(a, n), (b, m)] {
+            let info = snapshot(&conn, id).unwrap();
+            assert_eq!(
+                search_blocks::lookup(&conn, &info, "item", 0, 1),
+                Some(vec![expected])
+            );
+        }
+        assert!(
+            !detail(node(&conn, b, m).unwrap())
+                .annotation
+                .unwrap()
+                .needs_confirmation
+        );
         let (other, k) = capture(&mut conn, "second");
-        assert!(visible(&conn, other) && node(&conn, other, k).unwrap().saved.is_none());
+        assert!(node(&conn, other, k).unwrap().saved.is_none());
         assert!(snapshot(&conn, b).unwrap().current);
         let reference = |id| SnapshotRef {
             id,
             revision: snapshot(&conn, id).unwrap().revision,
         };
         assert!(compare(&conn, reference(b), reference(other)).is_err());
-        fs::rename(&path, home.0.join("previous")).unwrap();
-        fs::create_dir(&path).unwrap();
         let (c, j) = capture(&mut conn, "first");
-        assert!(visible(&conn, c));
-        assert!(
-            node(&conn, c, j)
-                .unwrap()
-                .saved
-                .unwrap()
-                .0
-                .needs_confirmation
-        );
+        assert!(node(&conn, c, j).unwrap().saved.unwrap().needs_confirmation);
         assert!(snapshot(&conn, other).unwrap().current);
-        let replacement = file_identity(&path).1;
-        let error = save_annotation(&mut conn, b, m, 2, note, replacement).unwrap_err();
+        let error = save_annotation(&mut conn, b, m, 2, note).unwrap_err();
         assert_eq!(error.code, "snapshot_stale");
-        let (next, _) = capture(&mut conn, "first");
-        assert!(visible(&conn, next));
+        let (_, _) = capture(&mut conn, "first");
+    }
+
+    #[test]
+    fn empty_index_cannot_replace_nonempty_history() {
+        let (_home, mut conn, first) = populate("empty-index", &[(r"C:\App", Some(100))]);
+        let saved = finish(&mut conn, first, "complete").unwrap();
+        for _ in 0..3 {
+            let id = begin(&mut conn, &saved.scope, "test", true, false, None).unwrap();
+            let err = finish_with_retention(&mut conn, id, "complete", 2).unwrap_err();
+            assert_eq!(err.code, "inventory_empty");
+            // 与采集任务的发布失败处理一致。
+            finish(&mut conn, id, "failed").unwrap();
+        }
+        assert!(snapshot(&conn, first).unwrap().current);
+        let other = begin(&mut conn, &saved.scope, "test", true, false, None).unwrap();
+        conn.execute("UPDATE snapshot SET volume_id='other' WHERE id=?1", [other])
+            .unwrap();
+        assert!(finish(&mut conn, other, "complete").unwrap().current);
     }
 
     #[test]
@@ -2265,10 +2720,22 @@ mod size_tests {
         assert_eq!(read(&conn, "Intermediate"), (Some(17), "partial".into()));
         assert_eq!(read(&conn, "Indexed"), (Some(23), "indexed".into()));
         assert_eq!(read(&conn, "Empty"), (None, "not_indexed".into()));
+        search_blocks::build(&mut conn, id).unwrap();
+        let old_order = search_blocks::lookup(&conn, &complete, "parent", 0, 10).unwrap();
+        let empty = rollup_targets(&conn, id).unwrap();
+        assert_eq!(
+            publish_rollup(&mut conn, id, complete.revision, empty)
+                .unwrap_err()
+                .code,
+            "rollup_empty"
+        );
+        assert_eq!(read(&conn, "Parent"), (Some(40), "partial".into()));
+        assert_eq!(snapshot(&conn, id).unwrap().revision, complete.revision);
         let mut sizes = rollup_targets(&conn, id).unwrap();
         for (path, sum, known, unknown) in [
             (r"C:\Parent", 82, 2, 1),
             (r"C:\Parent\Indexed", 11, 1, 0),
+            (r"C:\Parent\Intermediate", 20, 1, 0),
             (r"C:\Parent\Intermediate\Known", 20, 1, 0),
             (r"C:\Parent\Unindexed", 9, 1, 1),
             (r"C:\Empty", 0, 0, 1),
@@ -2279,6 +2746,12 @@ mod size_tests {
         }
         publish_rollup(&mut conn, id, complete.revision, sizes).unwrap();
         let after = snapshot(&conn, id).unwrap();
+        assert!(search_blocks::lookup(&conn, &after, "parent", 0, 10).is_none());
+        search_blocks::build(&mut conn, id).unwrap();
+        assert_ne!(
+            search_blocks::lookup(&conn, &after, "parent", 0, 10).unwrap(),
+            old_order
+        );
         assert_eq!(after.missing_size_count, 4);
         assert_eq!(after.revision, complete.revision + 1);
         assert_eq!(after.size_source, "everything_folder_index");
@@ -2314,199 +2787,114 @@ mod size_tests {
         let parent = sizes.get_mut(Path::new(r"C:\Parent")).unwrap();
         parent.known_sum = 982;
         parent.known_files = 3;
+        for (path, sum) in [(r"C:\Empty", 3), (r"C:\Parent\Unindexed", 9)] {
+            let size = sizes.get_mut(Path::new(path)).unwrap();
+            size.known_sum = sum;
+            size.known_files = 1;
+        }
         publish_rollup(&mut conn, id, partial.revision, sizes).unwrap();
         assert_eq!(read(&conn, "Parent"), (Some(982), "rolled_up".into()));
         assert!(!snapshot(&conn, id).unwrap().can_rollup());
     }
 
     #[test]
-    fn unexplained_groups_matching_paths_before_paging_and_preserves_distinct_findings() {
-        let (_home, mut conn, id) = populate(
-            "unexplained-groups",
-            &[
-                (r"C:\Bulk", Some(900)),
-                (r"C:\bulk\MissingIntermediate\Nested", Some(800)),
-                (r"C:\Bulk\Conflict", Some(700)),
-                (r"C:\Bulk\Conflict\Nested", Some(600)),
-                (r"C:\Bulk\KnownOwner", Some(500)),
-                (r"C:\Bulk\KnownOwner\Nested", Some(400)),
-                (r"C:\Bulk-Other", Some(300)),
-                (r"C:\NoSize", None),
-                (r"C:\NoSize\MissingIntermediate\Measured", Some(200)),
-                (r"C:\Ignored", Some(1000)),
-                (r"C:\Ignored\Visible", Some(100)),
-                (r"C:\Explained", Some(2000)),
-            ],
-        );
-        finish(&mut conn, id, "complete").unwrap();
-        conn.execute_batch(
-            r#"UPDATE directory SET owner_level='conflicting' WHERE search LIKE 'c:\bulk\conflict%';
-              UPDATE directory SET owner_level='supported',system_scope='third_party' WHERE search LIKE 'c:\bulk\knownowner%';
-              UPDATE directory SET owner_level='supported',purpose='user_data' WHERE name='Explained';
-              INSERT INTO annotation(scope,native,snapshot,revision,observed,value)
-                SELECT 'C:\',native,snapshot,1,0,'{"ignored":true}' FROM directory WHERE name='Ignored';"#,
-        )
-        .unwrap();
-        let info = snapshot(&conn, id).unwrap();
+    fn largest_search_matches_full_order_across_ties_missing_sizes_and_pages() {
+        // 让相同大小的一组跨过索引前缀边界，少见词还需覆盖边界外与大小未知的行。
+        let data = (0..1350)
+            .map(|i| {
+                let bytes = match i {
+                    0..900 => Some(2000 - i),
+                    900..1200 => Some(100),
+                    1200..1300 => Some(0),
+                    _ => None,
+                };
+                let suffix = if i % 101 == 0 { "少见" } else { "" };
+                (format!(r"C:\Windows\item-{:04}{suffix}", 1350 - i), bytes)
+            })
+            .collect::<Vec<_>>();
+        let rows = data
+            .iter()
+            .map(|(path, size)| (path.as_str(), *size))
+            .collect::<Vec<_>>();
+        let (home, mut conn, id) = populate("search-order", &rows);
+        let info = finish(&mut conn, id, "complete").unwrap();
         let view = View {
-            mode: Mode::Unexplained,
+            mode: Mode::All,
             sort: Sort::Largest,
-            group_unexplained: true,
-            ..Default::default()
+            search: " wInDoWs ".into(),
+            ..View::default()
         };
-        let paths = |page: &Page| page.rows.iter().map(|d| d.path.clone()).collect::<Vec<_>>();
-        let read = |view, cursor| page(&conn, id, info.revision, view, cursor, 4).unwrap();
-        let first = read(view.clone(), None);
-        assert_eq!(
-            paths(&first),
-            [
-                r"C:\Bulk",
-                r"C:\Bulk\Conflict",
-                r"C:\Bulk\KnownOwner",
-                r"C:\Bulk-Other",
-            ]
-        );
-        let cursor = first.next.unwrap();
-        let second = read(view.clone(), Some(cursor.clone()));
-        assert_eq!(
-            paths(&second),
-            [
-                r"C:\NoSize\MissingIntermediate\Measured",
-                r"C:\Ignored\Visible",
-                r"C:\NoSize",
-            ]
-        );
-        assert!(second.next.is_none());
-
-        let flat = View {
-            group_unexplained: false,
+        let first = |view| wire(&page(&conn, id, info.revision, view, None, 17).unwrap()).unwrap();
+        let missing = View {
+            missing_size: true,
             ..view.clone()
         };
-        assert!(page(&conn, id, info.revision, flat.clone(), Some(cursor), 4).is_err());
-        assert_eq!(
-            paths(&read(flat, None))[1],
-            r"C:\bulk\MissingIntermediate\Nested"
-        );
-
-        let search = View {
-            search: "nested".into(),
-            ..view
-        };
-        assert_eq!(
-            paths(&read(search, None)),
-            [
-                r"C:\bulk\MissingIntermediate\Nested",
-                r"C:\Bulk\Conflict\Nested",
-                r"C:\Bulk\KnownOwner\Nested",
-            ]
-        );
-    }
-
-    #[test]
-    fn unexplained_software_groups_use_saved_owners_and_filter_before_folding() {
-        let (_home, mut conn, id) = populate(
-            "unexplained-software",
-            &[
-                (r"C:\Apps", Some(1000)),
-                (r"C:\Apps\Specific", Some(900)),
-                (r"C:\Apps\Specific\Nested", Some(800)),
-                (r"C:\Another", Some(700)),
-                (r"C:\Conflict", Some(600)),
-                (r"C:\Uncertain", Some(500)),
-                (r"C:\Ignore", Some(400)),
-                (r"C:\Explained", Some(300)),
-            ],
-        );
-        finish(&mut conn, id, "complete").unwrap();
-        for (name, label, level, purpose) in [
-            ("Apps", "Container", Level::Supported, Purpose::Unknown),
-            ("Specific", "Acme", Level::Supported, Purpose::Unknown),
-            ("Nested", "ACME", Level::StrongEvidence, Purpose::Unknown),
-            ("Another", "ACME", Level::Supported, Purpose::Unknown),
-            ("Conflict", "Acme", Level::Conflicting, Purpose::Unknown),
-            ("Ignore", "Ignored app", Level::Supported, Purpose::Unknown),
-            (
-                "Explained",
-                "Explained app",
-                Level::Supported,
-                Purpose::Program,
-            ),
-        ] {
-            let out = Attribution {
-                owner_level: level,
-                purpose,
-                candidates: vec![
-                    Candidate {
-                        id: "weak".into(),
-                        name: "A weaker hint".into(),
-                        level: Level::Heuristic,
-                    },
-                    Candidate {
-                        id: name.into(),
-                        name: label.into(),
-                        level: Level::Supported,
-                    },
-                    Candidate {
-                        id: format!("reg:{name}"),
-                        name: label.into(),
-                        level: Level::StrongEvidence,
-                    },
-                ],
-                ..Default::default()
+        let original = first(view.clone());
+        let filtered = first(missing.clone());
+        search_blocks::refresh(&home.0.join("db.sqlite3")).unwrap();
+        assert_eq!(first(view.clone()), original);
+        assert_eq!(first(missing), filtered);
+        for term in [" wInDoWs ", "少见", "not-present", "item-03"] {
+            let view = View {
+                mode: Mode::All,
+                sort: Sort::Largest,
+                search: term.into(),
+                ..View::default()
             };
-            conn.execute(
-                "INSERT INTO explanation(snapshot,value) VALUES (?1,?2)",
-                params![id, wire(&out).unwrap()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE directory SET attribution=?1,owner_level=?2,purpose=?3 WHERE snapshot=?4 AND name=?5",
-                params![conn.last_insert_rowid(), enum_tag(&level).unwrap(), enum_tag(&purpose).unwrap(), id, name],
-            ).unwrap();
+            let expected = conn
+                .prepare(
+                    "SELECT id FROM directory WHERE snapshot=?1 AND instr(search,?2)>0
+                ORDER BY bytes DESC,name COLLATE NOCASE,id",
+                )
+                .unwrap()
+                .query_map(params![id, term.trim().to_lowercase()], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut actual = Vec::new();
+            let mut cursor = None;
+            loop {
+                let offset = actual.len();
+                let ids = search_blocks::lookup(
+                    &conn,
+                    &info,
+                    &term.trim().to_lowercase(),
+                    offset as u32,
+                    100,
+                )
+                .unwrap();
+                assert_eq!(ids, expected[offset..expected.len().min(offset + 101)]);
+                let result = page(&conn, id, info.revision, view.clone(), cursor, 100).unwrap();
+                actual.extend(result.rows.iter().map(|row| row.id));
+                assert!(actual.len() <= expected.len());
+                cursor = result.next;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(!result.rows.is_empty());
+            }
+            assert_eq!(actual, expected, "{term}");
         }
-        conn.execute_batch(
-            r#"INSERT INTO annotation(scope,native,snapshot,revision,observed,value)
-                SELECT 'C:\',native,snapshot,1,0,'{"ignored":true}' FROM directory WHERE name='Ignore';"#,
-        ).unwrap();
-        let revision = snapshot(&conn, id).unwrap().revision;
-        let view = View {
-            mode: Mode::Unexplained,
-            sort: Sort::Largest,
-            group_unexplained: true,
-            ..Default::default()
-        };
-        let groups = |view| unexplained_software_groups(&conn, id, revision, view).unwrap();
+        // A missing first block must fall back to SQL, never skip to later matches.
         assert_eq!(
-            groups(view.clone())
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>(),
-            [
-                "unknown",
-                "conflicting",
-                "software:acme",
-                "software:container"
-            ]
+            conn.execute(
+                "DELETE FROM directory_search_block WHERE snapshot=?1 AND part=0",
+                [id]
+            )
+            .unwrap(),
+            1
         );
-        let selected = View {
-            unexplained_software: Some("software:acme".into()),
-            ..view
-        };
-        let first = page(&conn, id, revision, selected.clone(), None, 1).unwrap();
-        assert_eq!(first.rows[0].path, r"C:\Apps\Specific");
-        let last = page(&conn, id, revision, selected.clone(), first.next, 1).unwrap();
-        assert_eq!(last.rows[0].path, r"C:\Another");
-        assert!(last.next.is_none());
-        let search = View {
-            search: "nested".into(),
-            ..selected
-        };
+        assert!(search_blocks::lookup(&conn, &info, "windows", 0, 17).is_none());
+        assert_eq!(first(view), original);
+        clear(&mut conn).unwrap();
         assert_eq!(
-            groups(search.clone()),
-            [("software:acme".into(), "ACME".into())]
+            conn.query_row("SELECT count(*) FROM directory_search_block", [], |row| row
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
         );
-        let nested = page(&conn, id, revision, search, None, 1).unwrap();
-        assert_eq!(nested.rows[0].path, r"C:\Apps\Specific\Nested");
     }
 
     #[test]
@@ -2841,10 +3229,15 @@ fn classification_counts<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: i64,
     column: &str,
+    schema: &str,
 ) -> Result<Vec<(T, u32)>> {
-    let sql = format!(
-        "SELECT {column},COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY {column} ORDER BY {column}"
-    );
+    let sql = if schema == "main" {
+        format!(
+            "SELECT {column},COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY {column} ORDER BY {column}"
+        )
+    } else {
+        format!("SELECT tag,n FROM {schema}.totals WHERE kind='{column}' AND ?1>0 ORDER BY tag")
+    };
     let mut stmt = conn.prepare(&sql)?;
     let groups = stmt.query_map([id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
@@ -2860,62 +3253,293 @@ fn classification_counts<T: serde::de::DeserializeOwned>(
         .collect()
 }
 
-pub fn classification_summary(conn: &Connection, id: i64) -> Result<ClassificationSummary> {
+pub fn software_group_ids(conn: &Connection, id: i64) -> Result<(Snapshot, HashSet<String>)> {
     let info = snapshot(conn, id)?;
+    info.require_current()?;
+    prepare_owners(conn, &info)?;
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT product FROM software_owner WHERE product<>'shared:review'")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok((info, ids))
+}
+
+pub fn classification_summary(conn: &Connection, id: i64) -> Result<ClassificationSummary> {
+    phase("classification_start");
+    let schema = files::bind(conn, id)?;
+    struct Frame {
+        path: Vec<u8>,
+        bytes: Option<u64>,
+        excluded: bool,
+        child_count: u32,
+        child_sum: u128,
+        child_missing: u32,
+    }
+    let info = snapshot(conn, id)?;
+    // 按附加结尾分隔符的 UTF-16LE 路径排序，在 O(树深度) 栈内存中流式排除含受保护子目录的候选。
     let mut stmt = conn.prepare(
-        "SELECT native,CASE WHEN size_state<>'partial' THEN bytes END FROM directory
-         WHERE snapshot=?1 AND system_scope<>'system_core'
-         AND junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-         AND deletability IN ('deletable','conditional_delete','official_tool_only')",
+        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                deletability='do_not_delete' AS is_prot,
+                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes
+         FROM directory WHERE snapshot=?1 AND (deletability='do_not_delete' OR (system_scope<>'system_core'
+           AND junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')))
+         ORDER BY p ASC, is_prot DESC",
     )?;
-    let rows = stmt
-        .query_map([id], |row| {
-            let native: Vec<u8> = row.get(0)?;
-            Ok((decode(&native), row.get::<_, Option<u64>>(1)?))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    // Native ancestors still identify overlap when an intermediate directory is missing from the index.
-    let mut excluded = HashSet::new();
-    if !rows.is_empty() {
-        let mut protected = conn.prepare(
-            "SELECT native FROM directory WHERE snapshot=?1 AND deletability='do_not_delete'",
-        )?;
-        for native in protected.query_map([id], |row| row.get::<_, Vec<u8>>(0))? {
-            for path in decode(&native?).ancestors().skip(1) {
-                if rows.contains_key(path) {
-                    excluded.insert(path.to_owned());
-                }
-            }
-        }
-    }
+    let mut stack = Vec::<Frame>::new();
     let mut sum = 0_u128;
-    let (mut count, mut missing) = (0, 0);
-    for (path, bytes) in &rows {
-        if excluded.contains(path)
-            || path
-                .ancestors()
-                .skip(1)
-                .any(|parent| rows.contains_key(parent) && !excluded.contains(parent))
-        {
-            continue;
-        }
-        count += 1;
-        if let Some(bytes) = bytes {
-            sum += u128::from(*bytes);
+    let (mut count, mut missing) = (0_u32, 0_u32);
+    let pop_frame = |frame: Frame,
+                     stack: &mut Vec<Frame>,
+                     count: &mut u32,
+                     sum: &mut u128,
+                     missing: &mut u32| {
+        let (c, s, m) = if !frame.excluded {
+            (
+                1,
+                frame.bytes.map_or(0, u128::from),
+                u32::from(frame.bytes.is_none()),
+            )
         } else {
-            missing += 1;
+            (frame.child_count, frame.child_sum, frame.child_missing)
+        };
+        if let Some(parent) = stack.last_mut() {
+            parent.child_count += c;
+            parent.child_sum += s;
+            parent.child_missing += m;
+        } else {
+            *count += c;
+            *sum += s;
+            *missing += m;
+        }
+    };
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path: Vec<u8> = row.get(0)?;
+        let is_prot: i64 = row.get(1)?;
+        while stack
+            .last()
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+        {
+            let frame = stack.pop().unwrap();
+            pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
+        }
+        if is_prot != 0 {
+            for frame in stack.iter_mut().rev() {
+                if frame.excluded {
+                    break;
+                }
+                frame.excluded = true;
+            }
+        } else {
+            stack.push(Frame {
+                path,
+                bytes: row.get(2)?,
+                excluded: false,
+                child_count: 0,
+                child_sum: 0,
+                child_missing: 0,
+            });
         }
     }
-    Ok(ClassificationSummary {
+    while let Some(frame) = stack.pop() {
+        pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
+    }
+    let result = ClassificationSummary {
         snapshot: info,
-        system_scope: classification_counts(conn, id, "system_scope")?,
-        junk_class: classification_counts(conn, id, "junk_class")?,
-        deletability: classification_counts(conn, id, "deletability")?,
+        system_scope: classification_counts(conn, id, "system_scope", &schema)?,
+        junk_class: classification_counts(conn, id, "junk_class", &schema)?,
+        deletability: classification_counts(conn, id, "deletability", &schema)?,
         top_candidate_bytes: (count == 0 || missing < count).then(|| sum.to_string()),
         top_candidate_count: count,
         top_candidates_missing_size: missing,
-    })
+    };
+    phase("classification_end");
+    Ok(result)
 }
+#[derive(Clone, Debug)]
+pub struct InsightCandidateMeta {
+    pub id: i64,
+    pub path: String,
+    pub bytes: Option<u64>,
+    pub low_risk_cache: bool,
+}
+
+/// Streams non-overlapping candidate directories (excluding ancestors of do_not_delete items)
+/// for regret-tiered Storage Insights without double-counting nested subdirectories.
+pub fn insight_candidates_meta(
+    conn: &Connection,
+    id: i64,
+) -> Result<(Snapshot, Vec<InsightCandidateMeta>)> {
+    files::bind(conn, id)?;
+    struct Frame {
+        id: i64,
+        path: Vec<u8>,
+        text_path: String,
+        bytes: Option<u64>,
+        low_risk_cache: bool,
+        excluded: bool,
+        children: Vec<InsightCandidateMeta>,
+    }
+    let info = snapshot(conn, id)?;
+    // 同名软件合并可替换候选 ID，快照里的内置规则作用域仍会保留。
+    // 只有明确命中的本地代码与 GPU 缓存进入低风险层。按去重后的解释记录核验，避免逐目录解析 JSON。
+    let mut stmt = conn.prepare(
+        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                1 AS is_prot, id, native, NULL AS bytes, 0 AS low_risk_cache
+         FROM directory WHERE snapshot=?1 AND deletability='do_not_delete'
+         UNION ALL
+         SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                0 AS is_prot, id, native,
+                CASE WHEN size_state<>'partial' THEN bytes END AS bytes,
+                (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable'
+                 AND attribution IN (
+                    SELECT e.id FROM explanation e
+                    WHERE e.snapshot=?1 AND e.value->>'riskLevel'='low'
+                    AND json_array_length(e.value,'$.conflicts')=0
+                    AND e.value->>'purposeLevel'='supported'
+                    AND length(trim(e.value->>'precondition'))>0
+                    AND NOT EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                        WHERE j.value->>'kind'='custom_rule')
+                    AND EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                        WHERE j.value->>'kind'='rule' AND j.value->>'scope' IN (
+                            'LocalAppData/Google/Chrome/User Data/*/Code Cache',
+                            'LocalAppData/Google/Chrome/User Data/*/GPUCache',
+                            'LocalAppData/Microsoft/Edge/User Data/*/Code Cache',
+                            'LocalAppData/Microsoft/Edge/User Data/*/GPUCache',
+                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/Code Cache',
+                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/GPUCache',
+                            'LocalAppData/Opera Software/Opera Stable/GPUCache'))
+                 )) AS low_risk_cache
+         FROM directory WHERE snapshot=?1 AND system_scope<>'system_core'
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')
+           AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                OR purpose IN ('dependency_store','build_output'))
+         ORDER BY p ASC, is_prot DESC",
+    )?;
+    let mut stack = Vec::<Frame>::new();
+    let mut out = Vec::<InsightCandidateMeta>::new();
+    let pop_frame = |frame: Frame, stack: &mut Vec<Frame>, out: &mut Vec<InsightCandidateMeta>| {
+        let emitted = if !frame.excluded {
+            vec![InsightCandidateMeta {
+                id: frame.id,
+                path: frame.text_path,
+                bytes: frame.bytes,
+                low_risk_cache: frame.low_risk_cache,
+            }]
+        } else {
+            frame.children
+        };
+        if let Some(parent) = stack.last_mut() {
+            parent.children.extend(emitted);
+        } else {
+            out.extend(emitted);
+        }
+    };
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path: Vec<u8> = row.get(0)?;
+        let is_prot: i64 = row.get(1)?;
+        while stack
+            .last()
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+        {
+            let frame = stack.pop().unwrap();
+            pop_frame(frame, &mut stack, &mut out);
+        }
+        if is_prot != 0 {
+            for frame in stack.iter_mut().rev() {
+                if frame.excluded {
+                    break;
+                }
+                frame.excluded = true;
+            }
+        } else {
+            let native: Vec<u8> = row.get(3)?;
+            let text_path = decode(&native).to_string_lossy().into_owned();
+            let bytes = row
+                .get::<_, Option<i64>>(4)?
+                .and_then(|v| u64::try_from(v).ok());
+            stack.push(Frame {
+                id: row.get(2)?,
+                path,
+                text_path,
+                bytes,
+                low_risk_cache: row.get(5)?,
+                excluded: false,
+                children: Vec::new(),
+            });
+        }
+    }
+    while let Some(frame) = stack.pop() {
+        pop_frame(frame, &mut stack, &mut out);
+    }
+    Ok((info, out))
+}
+
+pub fn directories_by_ids(
+    conn: &Connection,
+    snapshot_id: i64,
+    ids: &[i64],
+) -> Result<Vec<Directory>> {
+    files::bind(conn, snapshot_id)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FIELDS} FROM directory d WHERE d.snapshot=?1 AND d.id=?2"
+    ))?;
+    let mut out = Vec::with_capacity(ids.len());
+    for &node_id in ids {
+        if let Some(row) = stmt.query(params![snapshot_id, node_id])?.next()? {
+            out.push(read_directory_row(row, true)?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn find_directories_by_searches(
+    conn: &Connection,
+    snapshot_id: i64,
+    searches: &[String],
+) -> Result<Vec<Directory>> {
+    let schema = files::bind(conn, snapshot_id)?;
+    if searches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if schema != "main" {
+        // 无路径二级索引时将全部热点合成一次查询，避免每个未命中项读一遍快照。
+        let found = conn
+            .prepare(&format!(
+                "SELECT search,min(id) FROM {schema}.directory NOT INDEXED
+             WHERE snapshot=?1 AND search IN (SELECT value FROM json_each(?2)) GROUP BY search"
+            ))?
+            .query_map(params![snapshot_id, wire(&searches)?], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let ids = searches
+            .iter()
+            .filter_map(|term| found.get(term).copied())
+            .collect::<Vec<_>>();
+        return directories_by_ids(conn, snapshot_id, &ids);
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FIELDS} FROM directory d WHERE d.snapshot=?1 AND d.search=?2 LIMIT 1"
+    ))?;
+    let mut out = Vec::new();
+    for term in searches {
+        if let Some(row) = stmt.query(params![snapshot_id, term])?.next()? {
+            out.push(read_directory_row(row, true)?);
+        }
+    }
+    Ok(out)
+}
+
 pub fn remove_snapshot(conn: &mut Connection, id: i64, revision: u32) -> Result<()> {
     // 允许在无法写入下一份快照时释放空间，不依赖采集成功后的自动淘汰。
     // 标注独立于快照保存，只级联移除本次采集的分析数据。
@@ -2929,6 +3553,7 @@ pub fn remove_snapshot(conn: &mut Connection, id: i64, revision: u32) -> Result<
             "记录已变化或属于当前快照，请刷新后再选择历史记录",
         ));
     }
+    let _ = files::reap(conn);
     // 删除已提交，压缩失败时空闲页仍可用于后续采集。
     let _ = reclaim_free_pages(conn);
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -2944,91 +3569,38 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
         return Err(Error::new("job_busy", "采集中无法清除缓存"));
     }
     conn.execute("DELETE FROM snapshot", [])?;
+    files::reap(conn)?;
     reclaim_free_pages(conn)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     Ok(())
 }
 
 pub fn detail(mut node: Node) -> Detail {
-    let (access, identity) = if node.info.current
-        && node.info.volume_id != "fixture"
-        && crate::service::verify_volume(&node.info).is_ok()
+    if let Some(saved) = &node.saved
+        && !saved.needs_confirmation
     {
-        file_identity(&decode(&node.native))
-    } else {
-        ("unavailable", None)
-    };
-    let annotation = node.saved.take().map(|(mut saved, previous)| {
-        if node.info.current
-            && let Some(previous) = previous
+        let value = &saved.annotation;
+        if !value.owner.is_empty()
+            || value.purpose.is_some()
+            || !value.note.is_empty()
+            || value.ignored
         {
-            saved.needs_confirmation |= identity.as_ref() != Some(&previous);
+            node.directory.attribution.evidence.push(Evidence {
+                kind: "user".into(),
+                source: "本机标注".into(),
+                version: Some(saved.revision.to_string()),
+                observed: saved.observed,
+                explanation: value.note.clone(),
+                scope: node.directory.path.clone(),
+            });
         }
-        if !saved.needs_confirmation {
-            let value = &saved.annotation;
-            if !value.owner.is_empty()
-                || value.purpose.is_some()
-                || !value.note.is_empty()
-                || value.ignored
-            {
-                node.directory.attribution.evidence.push(Evidence {
-                    kind: "user".into(),
-                    source: "本机标注".into(),
-                    version: Some(saved.revision.to_string()),
-                    observed: saved.observed,
-                    explanation: value.note.clone(),
-                    scope: node.directory.path.clone(),
-                });
-            }
-        }
-        saved
-    });
+    }
     Detail {
         directory: node.directory,
-        annotation,
+        annotation: node.saved,
         observed: node.info.finished.unwrap_or(node.info.started),
-        access,
     }
 }
-pub fn file_identity(path: &Path) -> (&'static str, Option<Vec<u8>>) {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .open(path);
-    let file = match file {
-        Ok(file) => file,
-        Err(err) => {
-            return (
-                match err.kind() {
-                    std::io::ErrorKind::PermissionDenied => "denied",
-                    std::io::ErrorKind::NotFound => "not_found",
-                    _ => "unavailable",
-                },
-                None,
-            );
-        }
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let result = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) };
-    if result.is_err() || info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
-        return ("identity_unknown", None);
-    }
-    let identity = [
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        info.ftCreationTime.dwHighDateTime,
-        info.ftCreationTime.dwLowDateTime,
-    ];
-    (
-        "accessible",
-        Some(identity.into_iter().flat_map(u32::to_le_bytes).collect()),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3076,6 +3648,7 @@ mod tests {
         conn.execute_batch("DROP INDEX directory_system_scope;
             DROP INDEX directory_junk_class;
             DROP INDEX directory_deletability;
+            DROP INDEX directory_search;
             ALTER TABLE directory DROP COLUMN system_scope;
             ALTER TABLE directory DROP COLUMN junk_class;
             ALTER TABLE directory DROP COLUMN deletability;
@@ -3092,7 +3665,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            6
+            9
         );
         assert_eq!(snapshot(&conn, id).unwrap().missing_size_count, 1);
         let migrated = classification_summary(&conn, id).unwrap();
@@ -3198,13 +3771,38 @@ mod tests {
             purpose: Some(Purpose::Temporary),
             ignored: true,
         };
-        save_annotation(&mut conn, fresh, node_id, 0, annotation, None).unwrap();
+        save_annotation(&mut conn, fresh, node_id, 0, annotation).unwrap();
         let saved = node(&conn, fresh, node_id).unwrap();
         assert_eq!(
             saved.directory.attribution.classification.deletability,
             Deletability::DoNotDelete
         );
         assert_eq!(saved.directory.attribution.strategy, Strategy::Protected);
+    }
+
+    #[test]
+    fn mark_parents_uses_bounded_work_for_many_siblings() {
+        let mut conn = initialize(Path::new(":memory:")).unwrap();
+        let id = begin(&mut conn, "C:\\", SOURCE, false, false, None).unwrap();
+        let rules = Rules::load(&Catalog::default()).unwrap();
+        let rows = (0..1024)
+            .flat_map(|i| {
+                [format!(r"C:\p{i}"), format!(r"C:\p{i}\leaf")].map(|path| NativeRow {
+                    path: path.into(),
+                    bytes: None,
+                    attributes: None,
+                    modified: None,
+                })
+            })
+            .collect();
+        insert(&mut conn, id, prepare("C:\\", rows, &rules, &[]).unwrap()).unwrap();
+        conn.execute("UPDATE directory SET has_children=0", [])
+            .unwrap();
+        let mut mark = conn.prepare(MARK_PARENTS).unwrap();
+        assert_eq!(mark.execute(params![id, 1]).unwrap(), 1024);
+        // 不依赖机器速度，给执行计划留出余量，同时挡住逐父项重复范围查找的退化。
+        let steps = mark.get_status(rusqlite::StatementStatus::VmStep);
+        assert!((1..1_000_000).contains(&steps), "{steps} VM steps");
     }
 
     #[test]
@@ -3232,7 +3830,7 @@ mod tests {
         };
         insert_batch(&[("C:\\root\\Zebra", Some(10)), ("C:\\missing\\orphan", None)]);
         insert_batch(&[("C:\\root", Some(20)), ("C:\\root\\alpha", Some(10))]);
-        insert_batch(&[("C:\\root\\Beta", None)]);
+        insert_batch(&[("C:\\root\\Beta", None), (r"C:\root\Zebra\child", Some(1))]);
         let info = finish(&mut conn, id, "complete").unwrap();
         let root = page(&conn, id, info.revision, View::default(), None, 10).unwrap();
         assert_eq!(root.rows.len(), 2);
@@ -3252,6 +3850,7 @@ mod tests {
             for name in names {
                 let result = page(&conn, id, info.revision, view.clone(), cursor, 1).unwrap();
                 assert_eq!(result.rows[0].name, name);
+                assert_eq!(result.rows[0].has_children, name == "Zebra");
                 assert_eq!(result.rows[0].parent_id, Some(parent_id));
                 assert_eq!(result.rows[0].parent_bytes.as_deref(), Some("20"));
                 cursor = result.next;
@@ -3318,9 +3917,9 @@ mod tests {
             purpose: None,
             ignored: false,
         };
-        save_annotation(&mut conn, a, node_id, 0, no_annotation.clone(), None).unwrap();
+        save_annotation(&mut conn, a, node_id, 0, no_annotation.clone()).unwrap();
         assert_eq!(
-            save_annotation(&mut conn, a, node_id, 0, no_annotation, None)
+            save_annotation(&mut conn, a, node_id, 0, no_annotation)
                 .err()
                 .unwrap()
                 .code,
@@ -3332,6 +3931,7 @@ mod tests {
              DROP INDEX directory_system_scope;
              DROP INDEX directory_junk_class;
              DROP INDEX directory_deletability;
+             DROP INDEX directory_search;
              ALTER TABLE directory DROP COLUMN system_scope;
              ALTER TABLE directory DROP COLUMN junk_class;
              ALTER TABLE directory DROP COLUMN deletability;
@@ -3391,5 +3991,296 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn staged_snapshot_stays_isolated_and_reopens_with_shared_evidence() -> Result<()> {
+        let home = TestDir::new("staged-publish");
+        let file = home.0.join("inventory.sqlite3");
+        let mut conn = initialize(&file)?;
+        let scope = r"C:\";
+        let rules = Rules::load(&Default::default())?;
+        let batch = |paths: &[&str]| {
+            prepare(
+                scope,
+                paths
+                    .iter()
+                    .map(|path| NativeRow {
+                        path: PathBuf::from(path),
+                        bytes: Some(11),
+                        attributes: None,
+                        modified: Some(7),
+                    })
+                    .collect(),
+                &rules,
+                &[],
+            )
+        };
+        let old = begin(&mut conn, scope, SOURCE, true, false, None)?;
+        insert(&mut conn, old, batch(&[r"C:\keep"])?)?;
+        finish(&mut conn, old, "complete")?;
+        let start = |conn: &mut Connection, expected: i64| -> Result<_> {
+            let id = begin(conn, scope, SOURCE, true, false, None)?;
+            insert(conn, id, batch(&[r"C:\late\child"])?)?;
+            let mut stage = Capture::open(&home.0, id, 1)?;
+            let mut rows = batch(&[
+                r"C:\late\child",
+                r"C:\late",
+                r"C:\keep",
+                r"C:\keep\a",
+                r"C:\keep\b",
+            ])?;
+            assert!(Arc::ptr_eq(&rows[3].evidence, &rows[4].evidence));
+            let mut value: Attribution = serde_json::from_str(&rows[3].evidence.explain)?;
+            value.candidates = vec![Candidate {
+                id: "rule:demo".into(),
+                name: "Demo".into(),
+                level: Level::Supported,
+            }];
+            let shared = Arc::new(PreparedEvidence {
+                explain: wire(&value)?.into(),
+                candidates: value.candidates,
+                purpose: "unknown".into(),
+                level: "supported".into(),
+                system_scope: "unknown".into(),
+                junk_class: "unknown".into(),
+                deletability: "unknown".into(),
+            });
+            rows[3].evidence = shared.clone();
+            rows[4].evidence = shared;
+            assert_eq!(stage.append(rows)?, 4);
+            assert_eq!(stage.append(batch(&[r"C:\keep", r"C:\late"])?)?, 0);
+            assert_eq!(snapshot(conn, id)?.count, 1);
+            assert!(snapshot(conn, expected)?.current);
+            Ok((id, stage))
+        };
+        let (cancelled, stage) = start(&mut conn, old)?;
+        let result = stage.publish("complete", 2, |_| Err(Error::new("cancelled", "test")));
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(snapshot(&conn, cancelled)?.count, 1);
+        assert!(snapshot(&conn, old)?.current);
+        finish(&mut conn, cancelled, "cancelled")?;
+        let (id, stage) = start(&mut conn, old)?;
+        // 暂存期间允许用户继续标注旧快照。发布不能用一份过期的整库副本覆盖它。
+        let key = find_directory(&conn, old, r"C:\keep")?.id;
+        save_annotation(
+            &mut conn,
+            old,
+            key,
+            0,
+            Annotation {
+                note: "保留".into(),
+                owner: String::new(),
+                purpose: None,
+                ignored: false,
+            },
+        )?;
+        let current = stage.publish("complete", 2, |_| Ok(()))?;
+        assert!(current.current && current.count == 5);
+        drop(conn);
+        let reader = open_readonly(&home.0)?;
+        assert!(!snapshot(&reader, old)?.current);
+        let late = find_directory(&reader, id, r"C:\late")?;
+        assert!(late.has_children);
+        assert_eq!(
+            find_directory(&reader, id, r"C:\late\child")?.parent_id,
+            Some(late.id)
+        );
+        let keep = find_directory(&reader, id, r"C:\keep")?;
+        let saved = node(&reader, id, keep.id)?.saved.unwrap();
+        assert!(saved.needs_confirmation && saved.annotation.note == "保留");
+        assert_eq!(
+            reader.query_row(
+                "SELECT count(*) FROM evidence_candidate WHERE software='rule:demo'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        assert!(
+            summary(&reader, id, true)?
+                .groups
+                .iter()
+                .any(|(k, label, n)| k == "name:demo" && label == "Demo" && *n == 2)
+        );
+        assert!(!reader.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        assert_eq!(
+            summary(&reader, id, false)?
+                .groups
+                .iter()
+                .map(|row| row.2)
+                .sum::<u32>(),
+            5
+        );
+        assert_eq!(
+            classification_summary(&reader, id)?
+                .system_scope
+                .iter()
+                .map(|row| row.1)
+                .sum::<u32>(),
+            5
+        );
+        let reference = |s: Snapshot| crate::growth::SnapshotRef {
+            id: s.id,
+            revision: s.revision,
+        };
+        crate::growth::compare(
+            &reader,
+            reference(snapshot(&reader, old)?),
+            reference(current),
+        )?;
+        drop(reader);
+
+        // 文件间比较必须保留两个快照的节点，重新识别和标注仍从管理库校验代次。
+        let mut conn = initialize(&file)?;
+        let (second, stage) = start(&mut conn, id)?;
+        stage.publish("complete", 2, |_| Ok(()))?;
+        assert!(snapshot(&conn, old).is_err());
+        reclassify(&mut conn, second, &rules, |_| Ok(()), || Ok(()))?;
+        let row = find_directory(&conn, second, r"C:\keep")?;
+        save_annotation(
+            &mut conn,
+            second,
+            row.id,
+            1,
+            Annotation {
+                note: "新代次".into(),
+                owner: String::new(),
+                purpose: None,
+                ignored: false,
+            },
+        )?;
+        let earlier = snapshot(&conn, id)?;
+        let latest = snapshot(&conn, second)?;
+        assert!(node(&conn, id, keep.id)?.saved.unwrap().needs_confirmation);
+        crate::growth::compare(&conn, reference(earlier), reference(latest))?;
+        files::release(&conn)?;
+        let abandoned = begin(&mut conn, scope, SOURCE, true, false, None)?;
+        insert(&mut conn, abandoned, batch(&[r"C:\test"])?)?;
+        drop(Capture::open(&home.0, abandoned, 1)?);
+        let other = home
+            .0
+            .join("snapshot-11111111111111111111111111111111.sqlite3");
+        fs::write(&other, b"unregistered")?;
+        drop(conn);
+        let mut conn = initialize(&file)?;
+        assert_eq!(snapshot(&conn, abandoned)?.state, "interrupted");
+        assert_eq!(files::registered(&file, false)?.len(), 2);
+        clear(&mut conn)?;
+        assert!(files::registered(&file, false)?.is_empty());
+        assert_eq!(fs::read(other)?, b"unregistered");
+        Ok(())
+    }
+
+    #[test]
+    fn old_page_budget_and_legacy_owners_survive_upgrade() -> Result<()> {
+        let home = TestDir::new("legacy-page-budget");
+        let file = home.0.join("inventory.sqlite3");
+        Connection::open(&file)?
+            .execute_batch("PRAGMA page_size=4096; CREATE TABLE legacy_marker(x);")?;
+        let mut conn = initialize(&file)?;
+        let id = begin(&mut conn, r"C:\", SOURCE, true, false, None)?;
+        let row = NativeRow {
+            path: r"C:\Demo".into(),
+            bytes: Some(12),
+            attributes: None,
+            modified: None,
+        };
+        insert(
+            &mut conn,
+            id,
+            prepare(r"C:\", vec![row], &Rules::load(&Default::default())?, &[])?,
+        )?;
+        finish(&mut conn, id, "complete")?;
+        conn.execute_batch(
+            "INSERT INTO candidate SELECT snapshot,id,'rule:legacy','Legacy' FROM directory;
+            DROP TABLE evidence_candidate; PRAGMA user_version=7;",
+        )?;
+        drop(conn);
+        let legacy = open_readonly(&home.0)?;
+        let expected = summary(&legacy, id, true)?.group_bytes;
+        assert_eq!(expected.len(), 1);
+        drop(legacy);
+        let conn = initialize(&file)?;
+        assert_eq!(summary(&conn, id, true)?.group_bytes, expected);
+        for (pragma, expected) in [
+            ("page_size", 4096),
+            ("max_page_count", 2_097_152),
+            ("wal_autocheckpoint", 8192),
+        ] {
+            assert_eq!(
+                conn.pragma_query_value(None, pragma, |r| r.get::<_, u32>(0))?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v6_upgrades_with_search_index_and_byte_budget() {
+        let temp = TestDir::new("v6-upgrade");
+        let path = temp.0.join("upgrade.sqlite3");
+        let conn = initialize(&path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX directory_search;
+             PRAGMA user_version=6;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = initialize(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            9
+        );
+        let has_search_index: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='directory_search')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_search_index);
+        let max_pages: u32 = conn
+            .pragma_query_value(None, "max_page_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            u64::from(max_pages) * u64::from(NEW_PAGE_BYTES),
+            MAX_DB_BYTES
+        );
+    }
+
+    #[test]
+    fn newer_database_version_is_rejected_without_creating_v7_index() {
+        let temp = TestDir::new("future-db");
+        let path = temp.0.join("inventory.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (id INTEGER PRIMARY KEY, state TEXT, finished INTEGER, revision INTEGER);
+             INSERT INTO snapshot VALUES (1, 'collecting', NULL, 14);
+             PRAGMA user_version=10;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = fs::read(&path).unwrap();
+        let err = match initialize(&path) {
+            Ok(_) => panic!("expected future database version to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "database_version");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(open_readonly(&temp.0).unwrap_err().code, "database_version");
+
+        let check = Connection::open(&path).unwrap();
+        let has_search_index: bool = check
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='directory_search')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_search_index);
     }
 }

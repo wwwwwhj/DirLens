@@ -54,7 +54,8 @@ export function GrowthView({snapshots, unit, busy, pending, issue, refresh, open
   // 目录增长、减少两个榜单可能同时出现父子路径，净值由后端在截取榜单之前去重。
   const comparable = [...(increases ?? []), ...(decreases ?? [])];
   const netDelta = group === 'directory' ? compare?.directoryNetBytes ?? null :
-    String(comparable.reduce((sum, row) => sum + BigInt(row.deltaBytes ?? 0), 0n));
+    !compare || before?.sizeSource !== after?.sizeSource ? null :
+      String(comparable.reduce((sum, row) => sum + BigInt(row.deltaBytes ?? 0), 0n));
   const snapshotLabel = (entry: Snapshot) => `${date(entry.finished ?? entry.started)}${entry.current ? ' · 当前' : ''}`;
   const options = (entries: Snapshot[]) => entries.map((entry) => ({value: entry.id, label: snapshotLabel(entry)}));
   const volumeDelta = before?.volumeUsedBytes != null && after?.volumeUsedBytes != null ?
@@ -105,7 +106,7 @@ export function GrowthView({snapshots, unit, busy, pending, issue, refresh, open
         <strong>需要同一盘的两份完整快照</strong>
         <p className="secondary">{snapshots.some((entry) => entry.volumeId === '') && '旧版记录缺少卷身份，无法参与对比。'}
             请在当前卷上采集两份完整快照。</p>
-      </div> : <div className="growth-results" key={`${before.id}:${after.id}:${group}:${direction}`}>
+      </div> : <div className="growth-results">
         <details>
           <summary>卷已用空间趋势 · {history.length} 份快照</summary>
           <p className="secondary">按采集顺序排列，横条表示占卷容量的比例。点击较早的记录设为基准。</p>
@@ -142,12 +143,14 @@ export function GrowthView({snapshots, unit, busy, pending, issue, refresh, open
           <Button size="small" onClick={refreshComparison}>重试对比</Button></div> :
           !compare ? (busy ? <p className="secondary" role="status">当前任务完成后开始对比。</p> :
             <Skeleton active title={false} paragraph={{rows: 5}} />) : <>
-            {map && !visibility && matches.length > 0 ?
-              <AreaMap items={matches.map((row, i) => ({id: row.key, name: row.name,
-                size: Math.abs(Number(row.deltaBytes)), label: signedBytes(row.deltaBytes, unit),
-                color: (direction === 'growth' ? 345 : 150) + i * 11 % 35}))}
+            {map && !visibility && matches.some((row) => Math.abs(Number(row.deltaBytes)) > 0) ?
+              <AreaMap key={`${before.id}:${after.id}:${group}:${direction}:${term}`}
+                items={matches.filter((row) => Math.abs(Number(row.deltaBytes)) > 0)
+                  .map((row, i) => ({id: row.key, name: row.name,
+                    size: Math.abs(Number(row.deltaBytes)), label: signedBytes(row.deltaBytes, unit),
+                    color: (direction === 'growth' ? 345 : 150) + i * 11 % 35}))}
                 select={id => group === 'directory' ? openDirectory?.(after.id, Number(id)) : openSoftware?.(after.id, id)} /> :
-            <GrowthRankings key={term} rows={matches} group={group} direction={direction} unit={unit}
+            <GrowthRankings key={`${before.id}:${after.id}:${group}:${direction}:${term}`} rows={matches} group={group} direction={direction} unit={unit}
               beforeId={before.id} afterId={after.id} openDirectory={openDirectory} openSoftware={openSoftware}
               empty={term ? '当前方向没有匹配的变化' : before.sizeSource !== after.sizeSource && !visibility ?
                 '快照的大小口径不同，请选择同口径的快照' :

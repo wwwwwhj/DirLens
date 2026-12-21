@@ -17,7 +17,18 @@
 
 来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置与自定义规则仅用于解释和提供维护建议，应用不会对被分析的文件执行清理。
 
-规则版 `2026.12.13.1` 共 362 条规则（在 `2026.12.10.4` 基础上收紧了 `Windows/Panther`、盘符根 `NVIDIA`/`AMD` 及微信、剪映、Steam、Chrome/Edge 缓存的分类与保护级别）。在已有的 AI 工具、模型与运行环境说明之外，新增两条目录子树说明：
+规则版 `2026.12.21.1` 将会改变状态的命令从维护前提中移出，仅在选中目录、核对规则和运行状态后展示。旧快照保留原解释，可通过重新识别应用新规则。
+
+规则版 `2026.12.17.2` 共 **564 条**内置规则（在 `2026.12.17.1` 基础上对齐 Mole Windows 权威路径与防呆边界，净增 94 条高精确度子目录规则，总计较 `2026.12.13.1` 的 362 条新增 202 条）：
+
+- **Mole Windows 权威对齐与冲突收紧**：修正 `LocalAppData/SquirrelTemp` 路径（移除多余 `Temp` 层级）；将 `.mix/archives`、`.stack/snapshots`、`ProgramFilesX86/Steam/appcache`、`JianyingPro/User Data/Cache`、`CapCut/User Data/Cache`、`Teams EBWebView` 根、`cursor-agent` 根、`MSBuild` 根与 `pypoetry/Cache/virtualenvs` 收紧为受保护规则（`do_not_delete`），防止误清全局工具、登录态或素材库。
+- **精细化可清缓存叶子补全**：拆分并补充 `Teams EBWebView/*/Cache`、`cursor-agent/versions`、`pypoetry/Cache/{artifacts,cache}`、`.cargo/registry/cache`、`.rustup/downloads`、`go/pkg/mod/cache`、`JetBrains/*/index`、`WER/{ReportArchive,ReportQueue}`、`VulkanCache`、`NVIDIA/DisplayDriver`、`NVIDIA app OTA`、剪映/CapCut `CEF` 缓存、`飞书/Lark/QQ NT`、游戏平台（`Epic/EA/GOG/Ubisoft/Battle.net`）及 `Kiro/CodeBuddy/Notion/Obsidian` 等 94 条精细缓存/日志叶子规则，同时将 `LocalAppData/Steam/htmlcache` 对齐为可按条件清理的浏览器缓存。
+- **AI CLI 与新兴 AI 编辑器**：保留并完善 Claude Code（`.claude` 配置/会话保护、`.local/share/claude/versions` 多版本二进制、`.local/bin` 通用用户启动器、`.local/state/claude` 安装锁状态）、Codex 独立包（`.codex/packages/standalone`）、Cursor Agent（仅 `versions`）、GitHub Copilot CLI（`copilot/pkg/win32-x64` / `win32-arm64`）、Trae、Qoder、T3 Code（含 `Partitions/*/Cache`）与 Zed 缓存规则。
+- **现代开发工具链与编辑器**：涵盖 VS Code / VS Code Insiders、`vscode-cpptools`、TypeScript 语言服务器 ATA 缓存、`node-gyp`、`electron`、`pyenv`、`pytest_cache`、NuGet 插件缓存、MSBuild、Visual Studio `ImageCache`、`mise`、Podman 容器存储（`.local/share/containers`）、Terraform 插件缓存、`gcloud` 日志、GitHub CLI（保护 `hosts.yml` 等凭据）、Hex/Mix/Stack/Opam 及 Sublime Text 缓存。
+- **浏览器通道、办公、云盘与安装器暂存**：涵盖 Chrome Beta/Canary、Edge Beta/Dev、Vivaldi、Firefox `startupCache`/`shader-cache`、Office Web Add-ins（`Wef`）、Outlook 脱机通讯簿、OneDrive 安装日志、Google `DriveFS` 保护及日志、Autodesk 缓存、`LocalAppData/SquirrelTemp`、DirectX 管线着色器缓存、Discord PTB/Canary 与 Vesktop。
+- **反向防呆经验强化**：明确标注 Gradle 锁文件禁止构建期间手删、Maven `.m2/repository` 默认保留、GPU 着色器清理后的首次编译卡顿影响、包管理器优先使用官方 CLI 命令（如 `pnpm store prune`、`uv cache clean`、`go clean -cache`）以及 `Downloads` 目录中的 `.exe` 可能是便携版程序而不可视作普通安装包。
+
+规则版 `2026.12.13.1` 原有 362 条规则（在 `2026.12.10.4` 基础上收紧了 `Windows/Panther`、盘符根 `NVIDIA`/`AMD` 及微信、剪映、Steam、Chrome/Edge 缓存的分类与保护级别）。在已有的 AI 工具、模型与运行环境说明之外，包含两条目录子树说明：
 
 - Yarn Classic：`%LOCALAPPDATA%\Yarn\Cache\v6` 是 v6 格式的依赖缓存，按 [官方缓存文档](https://classic.yarnpkg.com/en/docs/cli/cache) 使用 `yarn cache dir` 核对。路径基于 [Windows 缓存根](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/util/user-dirs.js) 和 [缓存版本定义](https://github.com/yarnpkg/yarn/blob/v1.22.22/src/constants.js)。不匹配 `Yarn\Data\global`，也不增加清理候选。
 - JetBrains：`%APPDATA%\JetBrains\<产品><版本>\plugins` 是 [默认用户插件目录](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html#plugins-directory)。插件子树按程序文件保护，在 [Settings → Plugins → Installed](https://www.jetbrains.com/help/idea/managing-plugins.html#uninstall-plugin) 管理。自定义 `idea.plugins.path` 需按实际配置核对。

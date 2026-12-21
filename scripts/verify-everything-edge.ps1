@@ -58,7 +58,7 @@ if ([EverythingEdgeDesktop]::Owner() -ne 0) {
     throw 'BLOCKED_ENV: 当前桌面已有 Everything 默认实例。请在独立的 Windows 测试桌面使用此脚本。'
 }
 $source = (Resolve-Path -LiteralPath $PortableExecutable).Path
-$root = [IO.Path]::GetFullPath($Output)
+$root = [IO.Path]::GetFullPath($Output, (Get-Location).Path)
 if ((Test-Path -LiteralPath $root) -or $root -match '[,"\r\n]') {
     throw '请使用新的输出目录，路径不要包含逗号、引号或换行。'
 }
@@ -94,6 +94,8 @@ $native = $build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
 } | Select-Object -Last 1 -ExpandProperty executable
 if (!$native) { throw '找不到 Windows SDK 测试程序。' }
 
+$prevSizedRoot = $env:DIR_LENS_SDK_SIZED_ROOT
+$prevExpectState = $env:DIR_LENS_EXPECT_SDK_STATE
 $env:DIR_LENS_SDK_SIZED_ROOT = $index
 $results = [ordered]@{
     clientSha256 = (Get-FileHash -LiteralPath $source).Hash
@@ -131,6 +133,8 @@ try {
     try { Invoke-NativeProbe 'unavailable' 'unresponsive' }
     finally { [EverythingEdgeDesktop]::ResumeOwnIpcThread($ipcThread) }
 } finally {
+    if ($null -eq $prevSizedRoot) { Remove-Item Env:\DIR_LENS_SDK_SIZED_ROOT -ErrorAction SilentlyContinue } else { $env:DIR_LENS_SDK_SIZED_ROOT = $prevSizedRoot }
+    if ($null -eq $prevExpectState) { Remove-Item Env:\DIR_LENS_EXPECT_SDK_STATE -ErrorAction SilentlyContinue } else { $env:DIR_LENS_EXPECT_SDK_STATE = $prevExpectState }
     if (!$process.HasExited) { Stop-Process -InputObject $process }
     $results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'sdk-edge.json') -Encoding utf8
 }

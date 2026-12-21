@@ -1,5 +1,5 @@
 import {Button, Checkbox, Input, Modal, Select, Segmented, Switch, Table} from 'antd';
-import {useEffect, useMemo, useState, type ReactNode} from 'react';
+import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, type Attribution, type BuiltinRuleView, type CustomRule, type SoftwareCategory} from './ipc';
 import {Icon, Pill, type GridItem} from './Inventory';
@@ -20,14 +20,13 @@ const ruleFields = ({softwareCategory, purpose, systemScope, junkClass, deletabi
   summary, impact, precondition}: Attribution | BuiltinRuleView) =>
   ({softwareCategory, purpose, systemScope, junkClass, deletability, riskLevel, summary, impact, precondition});
 
-export function ruleDraft(item: GridItem, fromUnexplained = false): CustomRule {
+export function ruleDraft(item: GridItem): CustomRule {
   const attribution = item.entry.attribution;
   return {
     ...emptyRule, ...ruleFields(attribution),
-    softwareName: fromUnexplained && attribution.ownerLevel === 'conflicting' ? '' :
-      attribution.candidates[0]?.name ?? '',
+    softwareName: attribution.candidates[0]?.name ?? '',
     matchType: 'path_prefix', root: null, pattern: item.entry.path,
-    applyToChildren: item.kind === 'directory' && !fromUnexplained,
+    applyToChildren: item.kind === 'directory',
   };
 }
 
@@ -47,12 +46,17 @@ export function RulesManager({embedded, initial, active, canReclassify, reclassi
   const [search, setSearch] = useState('');
   const [source, setSource] = useState<'all' | 'custom' | 'builtin'>('all');
   const [category, setCategory] = useState<SoftwareCategory>();
-  const [editor, setEditor] = useState<{rule: CustomRule; hint?: string} | undefined>(
-    initial ? {rule: initial} : undefined,
+  const editorSeq = useRef(0);
+  const [editor, setEditor] = useState<{key: number; rule: CustomRule; hint?: string} | undefined>(
+    initial ? {key: ++editorSeq.current, rule: initial} : undefined,
   );
   useEffect(() => {
-    if (initial) setEditor({rule: initial});
+    if (initial) setEditor({key: ++editorSeq.current, rule: initial});
   }, [initial]);
+  const downloadUrl = useRef<string | null>(null);
+  useEffect(() => () => {
+    if (downloadUrl.current) URL.revokeObjectURL(downloadUrl.current);
+  }, []);
   const [deleting, setDeleting] = useState<CustomRule>();
   const [working, setWorking] = useState(false);
   const [transfer, setTransfer] = useState<'import' | 'export'>();
@@ -78,6 +82,7 @@ export function RulesManager({embedded, initial, active, canReclassify, reclassi
   function copy(rule: BuiltinRuleView) {
     const wildcard = rule.parts.includes('*');
     setEditor({
+      key: ++editorSeq.current,
       rule: {...emptyRule, ...ruleFields(rule), softwareName: rule.owner ?? '', root: rule.root,
         pattern: wildcard ? '' : rule.parts.join('/'),
         applyToChildren: rule.mode === 'prefix' || rule.mode === 'explain_subtree'},
@@ -100,12 +105,15 @@ export function RulesManager({embedded, initial, active, canReclassify, reclassi
     finally {setExporting(false);}
   });
   const download = () => {
+    if (downloadUrl.current) URL.revokeObjectURL(downloadUrl.current);
     const url = URL.createObjectURL(new Blob([json], {type: 'application/json;charset=utf-8'}));
+    downloadUrl.current = url;
     const link = document.createElement('a');
     link.href = url;
     link.download = 'user-rules.json';
+    document.body.appendChild(link);
     link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    link.remove();
   };
   const content = <>
     <div className="rules-toolbar">
@@ -119,7 +127,7 @@ export function RulesManager({embedded, initial, active, canReclassify, reclassi
           value={category} onChange={setCategory} options={options(zh.softwareCategory)} />
       </div>
       <div className="panel-actions rules-operations">
-        <Button type="primary" icon={<Icon name="rules" />} onClick={() => setEditor({rule: {...emptyRule}})}>新增规则</Button>
+        <Button type="primary" icon={<Icon name="rules" />} onClick={() => setEditor({key: ++editorSeq.current, rule: {...emptyRule}})}>新增规则</Button>
         <Button onClick={openImport}>导入 JSON</Button>
         <Button icon={<Icon name="export" />} loading={exporting} onClick={openExport}>导出 JSON</Button>
         <Button className="reclassify-button" disabled={active || !canReclassify}
@@ -160,15 +168,16 @@ export function RulesManager({embedded, initial, active, canReclassify, reclassi
           {custom(rule) ? <>
             <Switch size="small" aria-label={`启用 ${rule.softwareName}`} checked={rule.enabled}
               disabled={working} onChange={(enabled) => updateEnabled(rule, enabled)} />
-            <Button size="small" type="text" onClick={() => setEditor({rule})}>编辑</Button>
+            <Button size="small" type="text" onClick={() => setEditor({key: ++editorSeq.current, rule})}>编辑</Button>
             <Button size="small" type="text" aria-label={`复制 ${rule.softwareName}`} onClick={() => setEditor({
+              key: ++editorSeq.current,
               rule: {...rule, id: '', updatedAt: 0},
             })}>复制</Button>
             <Button size="small" type="text" danger onClick={() => {setProblem(''); setDeleting(rule);}}>删除</Button>
           </> : <Button size="small" onClick={() => copy(rule)}>复制为自定义</Button>}
         </div>},
       ]} />
-    {editor && <RuleEditor draft={editor.rule} hint={editor.hint} close={() => setEditor(undefined)}
+    {editor && <RuleEditor key={editor.key} draft={editor.rule} hint={editor.hint} close={() => setEditor(undefined)}
       saved={() => {setEditor(undefined); void reload(); success('软件解释已保存');}} />}
     {preview && <Modal title={preview.name} open onCancel={() => setPreview(undefined)} footer={null}>
       <dl className="rule-detail">

@@ -40,24 +40,6 @@ pub enum PercentBasis {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SnapshotSchedule {
-    pub volume_id: String,
-    pub scope: String,
-    pub hours: u16,
-    pub enabled_at: u64,
-}
-
-impl SnapshotSchedule {
-    fn valid(&self) -> bool {
-        matches!(self.hours, 6 | 12 | 24 | 168)
-            && self.enabled_at > 0
-            && !self.volume_id.is_empty()
-            && checked_scope(&self.scope).is_ok()
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AppSettings {
     pub theme: Theme,
@@ -66,8 +48,6 @@ pub struct AppSettings {
     pub default_sort: Sort,
     pub show_files: bool,
     pub inspector_open: bool,
-    pub auto_rollup_sizes: bool,
-    pub schedule: Option<SnapshotSchedule>,
     pub snapshots_per_drive: u8,
     pub path_software_inference: bool,
 }
@@ -81,8 +61,6 @@ impl Default for AppSettings {
             default_sort: Sort::Largest,
             show_files: true,
             inspector_open: true,
-            auto_rollup_sizes: true,
-            schedule: None,
             snapshots_per_drive: 3,
             path_software_inference: true,
         }
@@ -241,23 +219,28 @@ impl Store {
     pub fn settings(&self) -> Result<AppSettings> {
         let mut recovery = self.write.lock().expect("settings lock");
         let path = self.home.join("settings.json");
-        let mut settings: AppSettings = match read_json(&path) {
+        // 旧版已启用的定期采集和自动补算不再生效，其他偏好仍按原有格式严格校验。
+        let stored = read_json::<serde_json::Value>(&path).and_then(|value| {
+            value
+                .map(|mut value| {
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("schedule");
+                        fields.remove("autoRollupSizes");
+                    }
+                    serde_json::from_value::<AppSettings>(value).map_err(Error::from)
+                })
+                .transpose()
+        });
+        let mut settings: AppSettings = match stored {
             Ok(value) => value.unwrap_or_default(),
             Err(e) if matches!(e.code, "encoding" | "limits") => {
-                // 先独占创建备份并落盘。读写或权限错误不能触发覆盖。
+                // 先重命名损坏文件再落盘，避免对超大无效文件做全量拷贝。
                 let backup = self.home.join(format!(
                     "settings.invalid-{}-{}.json",
                     now(),
                     SEQUENCE.fetch_add(1, Ordering::Relaxed)
                 ));
-                let mut input = fs::File::open(&path)?;
-                let mut output = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&backup)?;
-                std::io::copy(&mut input, &mut output)?;
-                output.sync_all()?;
-                drop(input);
+                fs::rename(&path, &backup)?;
                 let defaults = AppSettings::default();
                 write_json(&path, &defaults)?;
                 self.version.fetch_add(1, Ordering::Release);
@@ -269,9 +252,6 @@ impl Store {
         if !(2..=8).contains(&settings.snapshots_per_drive) {
             settings.snapshots_per_drive = AppSettings::default().snapshots_per_drive;
         }
-        if settings.schedule.as_ref().is_some_and(|plan| !plan.valid()) {
-            settings.schedule = None;
-        }
         Ok(settings)
     }
 
@@ -280,9 +260,6 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings> {
-        if settings.schedule.as_ref().is_some_and(|plan| !plan.valid()) {
-            return Err(Error::new("settings", "定期快照的卷或间隔无效"));
-        }
         if !(2..=8).contains(&settings.snapshots_per_drive) {
             return Err(Error::new("settings", "每个驱动器需保留 2 到 8 份完整快照"));
         }
@@ -435,7 +412,22 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .open(&temp)?;
     let result = file.write_all(&data).and_then(|()| file.sync_all());
     drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, path));
+    let result = result.and_then(|()| {
+        for attempt in 0..8 {
+            match fs::rename(&temp, path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 7
+                        && (err.kind() == ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("rename retry loop returns on final attempt")
+    });
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }

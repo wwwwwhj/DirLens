@@ -1,0 +1,8 @@
+# 目录发现和大小统计必须使用 Everything 索引或已有快照，索引缺失时不能回退到本地遍历。
+disallowed-methods = [
+    { path = "windows::Win32::Storage::FileSystem::FindFirstFileW", reason = "目录发现必须使用 Everything" },
+    { path = "windows::Win32::Storage::FileSystem::FindFirstFileExW", reason = "目录发现必须使用 Everything" },
+    { path = "windows::Win32::Storage::FileSystem::FindNextFileW", reason = "目录发现必须使用 Everything" },
+    { path = "std::fs::read_dir", reason = "请查询 Everything 索引或快照，禁止枚举本地目录" },
+    { path = "std::path::Path::read_dir", reason = "请查询 Everything 索引或快照，禁止枚举本地目录" },
+]

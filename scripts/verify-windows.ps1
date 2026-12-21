@@ -25,7 +25,7 @@ if ($RunNativeSdkTest) {
     try {
         [IO.Directory]::CreateDirectory($fixture) | Out-Null
         $env:DIR_LENS_TEST_PATH = $fixture
-        cargo test --manifest-path src-tauri/Cargo.toml --locked real_sdk_queries_scopes_and_replaces_pending_reply -- --ignored --nocapture
+        cargo test --manifest-path src-tauri/Cargo.toml --locked --lib real_sdk_ -- --ignored --skip real_sdk_reports_controlled_state --test-threads=1 --nocapture
     } finally {
         $env:DIR_LENS_TEST_PATH = $previousPath
         if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }

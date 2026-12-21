@@ -1,36 +1,25 @@
 import {Button, Modal, Segmented, Select, Switch} from 'antd';
-import {useEffect, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {api, type AppSettings, type CustomRule, type DataDirProposal, type DriveInfo, type Provider, type Snapshot} from './ipc';
-import {Icon} from './Inventory';
-import {RulesManager} from './RulesManager';
+import {api, type AppSettings, type DataDirProposal, type Provider, type Snapshot} from './ipc';
+import {Icon, type GridItem} from './Inventory';
+import {RulesManager, ruleDraft} from './RulesManager';
 import {count, date, errorText, formatBytes, label, options, zh} from './zh';
 
-export const defaultSettings: AppSettings = {
-  schedule: null, theme: 'system', unit: 'auto', percentBasis: 'parent', defaultSort: 'largest',
-  showFiles: true, inspectorOpen: true, snapshotsPerDrive: 3, autoRollupSizes: true, pathSoftwareInference: true,
-};
-
-export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq, run, success,
-  drive, latest, attempt, paused, draftCount, review, settings, change, loaded, saving, issue, retry, provider, providerIssue, diagnosing,
+export function SettingsPage({section, onSectionChange, draftItem, ruleDraftSeq, run, success,
+  totalDraftCount, reviewAll, settings, change, loaded, saving, issue, retry, provider, providerIssue, diagnosing,
   diagnose, connectionRequest, active, fixture, canReclassify, refreshSoftware, reclassify, history, remove, clear}: {
   section: 'general' | 'rules'; onSectionChange: (section: 'general' | 'rules') => void;
-  ruleDraft?: CustomRule; ruleDraftSeq: number;
+  draftItem?: GridItem; ruleDraftSeq: number;
   run: (work: () => Promise<unknown>) => Promise<void>; success: (text: string) => void;
-  attempt?: {enabledAt: number; time: number}; paused?: string; draftCount: number; review: () => void;
-  drive?: DriveInfo; latest?: Snapshot; settings: AppSettings; change: (patch: Partial<AppSettings>) => void; loaded: boolean;
+  totalDraftCount: number; reviewAll: () => void;
+  settings: AppSettings; change: (patch: Partial<AppSettings>) => void; loaded: boolean;
   saving: boolean; issue?: string; retry: () => void; provider?: Provider; providerIssue?: string; diagnosing: boolean;
   diagnose: () => void; connectionRequest: number; active: boolean; fixture?: boolean; canReclassify: boolean;
   history: Snapshot[]; remove: (entry: Snapshot) => Promise<void>;
   refreshSoftware: () => void; reclassify: () => void; clear: () => Promise<void>;
 }) {
   const client = useQueryClient();
-  const plan = settings.schedule;
-  const target = drive?.driveType === 'fixed' && drive.volumeId ? drive : undefined;
-  const matches = plan && plan.volumeId === target?.volumeId && plan.scope === target.scope;
-  const attempted = plan && plan.enabledAt === attempt?.enabledAt ? attempt.time : 0;
-  const due = matches ? Math.max(plan.enabledAt, latest?.finished ?? 0, attempted) + plan.hours * 3600000 : null;
-  const reason = !matches ? '请选中绑定的固定卷' : draftCount ? '标注草稿尚未处理' : paused;
   const data = useQuery({queryKey: ['app-data'], queryFn: api.data});
   const rules = useQuery({queryKey: ['explanation-rules'], queryFn: api.explanationRules});
   const connection = useRef<HTMLElement>(null);
@@ -40,6 +29,8 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
   const snapshotLabel = (entry: Snapshot) =>
     [entry.scope, date(entry.finished ?? entry.started), count(entry.count) + ' 个目录',
       entry.volumeId ? label(zh.state, entry.state) : '旧版'].join(' · ');
+  // 编辑器按 initial 的引用识别新草稿，设置页重绘不能覆盖正在编辑的内容。
+  const initialRule = useMemo(() => draftItem && ruleDraft(draftItem), [draftItem]);
   const [clearing, setClearing] = useState(false);
   const [clearIssue, setClearIssue] = useState('');
   const [proposal, setProposal] = useState<DataDirProposal>();
@@ -47,7 +38,7 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
   const [migrating, setMigrating] = useState(false);
   const [dirIssue, setDirIssue] = useState('');
   const pickDataDir = async () => {
-    if (draftCount > 0) {review(); return;}
+    if (totalDraftCount > 0) {reviewAll(); return;}
     setDirIssue('');
     setPickingDir(true);
     try {
@@ -57,7 +48,7 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
     finally {setPickingDir(false);}
   };
   const restoreDefaultDir = () => {
-    if (draftCount > 0) {review(); return;}
+    if (totalDraftCount > 0) {reviewAll(); return;}
     if (!data.data) return;
     setDirIssue('');
     setProposal({
@@ -70,6 +61,7 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
   };
   const commitMigration = async (restartNow: boolean) => {
     if (!proposal) return;
+    if (restartNow && totalDraftCount > 0) {setProposal(undefined); reviewAll(); return;}
     setMigrating(true);
     setDirIssue('');
     try {
@@ -92,7 +84,7 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
         <Segmented<'general' | 'rules'> aria-label="设置分区" value={section} onChange={onSectionChange}
           options={[{label: '常规设置', value: 'general'}, {label: '软件解释', value: 'rules'}]} />
       </div>
-      {section === 'rules' ? <RulesManager key={ruleDraftSeq} embedded initial={ruleDraft} active={active}
+      {section === 'rules' ? <RulesManager key={ruleDraftSeq} embedded initial={initialRule} active={active}
         canReclassify={canReclassify} reclassify={reclassify} run={run} success={success} /> : <>
       {data.data?.settingsBackup && <p role="status" className="notice path">
         原设置无法读取，已恢复默认设置。备份保存在 {data.data.settingsBackup}
@@ -122,33 +114,17 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
         </div>
       </section>
       <section className="settings-section" aria-labelledby="scan-settings">
-        <h2 id="scan-settings">扫描与分析行为</h2>
+        <h2 id="scan-settings">采集与分析行为</h2>
         <div className="settings-group">
           <SettingRow label="每个驱动器保留的完整快照" description="下次成功采集该盘后，自动移除超过上限的旧快照。">
             <Select<number> aria-label="每个驱动器保留的完整快照" disabled={!loaded || active}
               value={settings.snapshotsPerDrive} onChange={(snapshotsPerDrive) => change({snapshotsPerDrive})}
               options={[2, 3, 4, 5, 6, 7, 8].map((value) => ({value, label: value + ' 份'}))} />
           </SettingRow>
-          <SettingRow label="定期快照" description={
-            (plan ? `已绑定 ${plan.scope}，间隔 ${plan.hours} 小时。` : '默认关闭。') +
-            (plan && reason ? `已暂停，${reason}。` : due ? `预计 ${date(due)} 后采集。` : '') +
-            '仅在应用内选中绑定的固定卷时执行。查看历史、空间分析、快照对比、任务进行中或有标注草稿时暂停。沿用上方保留上限。'}>
-            <Select<number> aria-label="定期快照" disabled={!loaded || active || saving}
-              value={matches ? plan.hours : plan ? -1 : 0}
-              onChange={hours => change({schedule: hours && target ?
-                {scope: target.scope, volumeId: target.volumeId, hours, enabledAt: Date.now()} : null})}
-              options={[{value: 0, label: '关闭'},
-                ...(!matches && plan ? [{value: -1, label: plan.scope + ' 已启用', disabled: true}] : []),
-                ...(target ? [6, 12, 24, 168].map(value => ({value,
-                  label: target.scope + (value === 168 ? ' 每周' : ' 每 ' + value + ' 小时')})) : [])]} />
-          </SettingRow>
-          {draftCount > 0 && <SettingRow label="未保存的标注" description="请先保存或放弃当前卷的草稿，再采集新的快照。">
-            <Button onClick={review}>查看 {draftCount} 条草稿</Button>
+          {totalDraftCount > 0 && <SettingRow label="未保存的标注" description="查看所有驱动器的草稿。原卷未连接时可以单独放弃草稿。">
+            <Button onClick={reviewAll}>查看 {totalDraftCount} 条草稿</Button>
           </SettingRow>}
-          <SettingRow label="采集完成后自动补算缺失目录大小" description="需要 Everything 文件大小索引。">
-            <Switch aria-label="采集完成后自动补算缺失目录大小" disabled={!loaded} checked={settings.autoRollupSizes}
-              onChange={(autoRollupSizes) => change({autoRollupSizes})} /></SettingRow>
-          <SettingRow label="启用基于路径的软件名称推断" description="结合目录、桌面和开始菜单快捷方式、EXE 版本及本机签名推断归属。更改后可重新识别当前快照。">
+          <SettingRow label="启用基于路径的软件名称推断" description="根据索引中的路径推断软件归属，不读取快捷方式或程序文件。更改后可重新识别当前快照。">
             <Switch aria-label="启用基于路径的软件名称推断" disabled={!loaded} checked={settings.pathSoftwareInference}
               onChange={(pathSoftwareInference) => change({pathSoftwareInference})} /></SettingRow>
         </div>
@@ -179,35 +155,37 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
         {data.data?.migrationNotice && <p role="status" className="notice">{data.data.migrationNotice}</p>}
         {data.data?.migrationError && <p role="alert" className="notice">{data.data.migrationError}</p>}
         <dl className="settings-group capability-matrix local-data">
-          <div><dt>分析缓存</dt><dd className="numbers">{formatBytes(data.data?.cacheBytes ?? null, settings.unit)}</dd></div>
-          <div><dt>WebView 缓存</dt><dd className="numbers">{formatBytes(data.data?.webviewBytes ?? null, settings.unit)}</dd></div>
+          <div><dt>快照数据库及缓存</dt><dd className="numbers">{formatBytes(data.data?.cacheBytes ?? null, settings.unit)}</dd></div>
           <div><dt>应用日志</dt><dd className="numbers">{formatBytes(data.data?.logBytes ?? null, settings.unit)}</dd></div>
-          <div><dt>数据目录占用</dt><dd className="numbers">{formatBytes(data.data?.managedBytes ?? null, settings.unit)}</dd></div>
-          <div className="local-data-path"><dt>数据目录（{data.data?.isDefaultDataDir === false ? '自定义' : '默认'}）</dt>
+          <div className="local-data-path"><dt>数据与配置目录（{data.data?.isFallback ? '临时' : data.data?.isDefaultDataDir === false ? '自定义' : '默认'}）</dt>
             <dd className="path">{data.data?.path ?? '--'}</dd></div>
-          <div className="local-data-path"><dt>配置目录（用户目录 .dir-lens）</dt>
+          <div className="local-data-path"><dt>启动指引目录（用户目录 .dir-lens）</dt>
             <dd className="path">{data.data?.configPath ?? '--'}</dd></div>
           <div className="local-data-path"><dt>自定义规则</dt><dd className="path">{rules.data?.userRulesPath ??
-            (data.data ? `${data.data.configPath}\\user-rules.json` : '--')}</dd></div>
+            (data.data ? `${data.data.path}\\user-rules.json` : '--')}</dd></div>
         </dl>
         {data.data?.pendingDataDir && <div className="notice" role="status">
-          <p>已计划在下次启动时将数据目录迁移至 <span className="path">{data.data.pendingDataDir}</span></p>
+          <p>下次启动时将尝试把原数据迁移至 <span className="path">{data.data.pendingDataDir}</span></p>
           <div className="panel-actions settings-maintenance">
-            <Button type="primary" disabled={active || migrating} onClick={() => void api.restartApp()}>立即重启并迁移</Button>
-            <Button disabled={active || migrating} onClick={async () => {
+            <Button type="primary" disabled={active || migrating || saving} onClick={() => {
+              if (totalDraftCount > 0) {reviewAll(); return;}
+              void run(() => api.restartApp());
+            }}>{data.data.migrationError ? '重启并重试迁移' : '立即重启并迁移'}</Button>
+            <Button disabled={active || migrating || saving} onClick={async () => {
+              setMigrating(true);
               setDirIssue('');
               try {
                 const updated = await api.cancelDataDirMigration();
                 client.setQueryData(['app-data'], updated);
               } catch (error) {setDirIssue(errorText(error));}
+              finally {setMigrating(false);}
             }}>取消待迁移</Button>
           </div>
         </div>}
         {dirIssue && !proposal && <p className="notice" role="alert">{dirIssue}</p>}
-        {data.data?.complete === false && <p className="notice" role="status">部分本机数据无法统计。</p>}
         {data.error && <p className="notice" role="alert">{errorText(data.error)}</p>}
         <div className="panel-actions settings-maintenance">
-          <Button icon={<Icon name="folderOpen" />} disabled={active || saving || fixture || pickingDir || !data.data}
+          <Button icon={<Icon name="folderOpen" />} disabled={active || saving || fixture || pickingDir || !data.data || data.data.isFallback}
             loading={pickingDir} onClick={() => void pickDataDir()}>更改数据目录…</Button>
           {data.data?.isDefaultDataDir === false && <Button disabled={active || saving || fixture || migrating}
             onClick={restoreDefaultDir}>恢复默认目录</Button>}
@@ -249,9 +227,9 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
       onCancel={() => {if (!migrating) setProposal(undefined);}}
       footer={[
         <Button key="cancel" disabled={migrating} onClick={() => setProposal(undefined)}>取消</Button>,
-        <Button key="later" disabled={migrating || active} loading={migrating}
+        <Button key="later" disabled={migrating || active || saving} loading={migrating}
           onClick={() => void commitMigration(false)}>仅保存，稍后手动重启</Button>,
-        <Button key="restart" type="primary" disabled={migrating || active} loading={migrating}
+        <Button key="restart" type="primary" disabled={migrating || active || saving} loading={migrating}
           onClick={() => void commitMigration(true)}>立即重启并迁移</Button>,
       ]}>
       {proposal && <>
@@ -259,7 +237,7 @@ export function SettingsPage({section, onSectionChange, ruleDraft, ruleDraftSeq,
         <p><strong>目标目录：</strong><span className="path">{proposal.targetPath}</span></p>
         <p>预计需要迁移 {formatBytes(proposal.requiredBytes, settings.unit)}
           {proposal.freeBytes && `，目标驱动器可用 ${formatBytes(proposal.freeBytes, settings.unit)}`}。</p>
-        <p>重启应用时将自动迁移快照与标注数据库，并重建 WebView 缓存至新目录，随后释放原目录占用；配置文件与自定义规则保留在配置目录。</p>
+        <p>重启后将迁移数据库、应用设置、自定义规则和日志，并在新位置重建 WebView 缓存。迁移成功且核实原目录身份后，应用才会清理旧数据。</p>
       </>}
       {dirIssue && <p className="notice" role="alert">{dirIssue}</p>}
     </Modal>

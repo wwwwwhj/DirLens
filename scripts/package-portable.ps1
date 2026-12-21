@@ -4,9 +4,10 @@
     [string]$SupplementalRules
 )
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
-$outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output)).FullName
+$outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output, (Get-Location).Path)).FullName
 $version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw -Encoding utf8 | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的发布版本。' }
 $name = "dir-lens-$version-windows-x64"
@@ -18,10 +19,19 @@ try {
     $resources = Join-Path $stage 'vendor/everything'
     [IO.Directory]::CreateDirectory($resources) | Out-Null
     Copy-Item -LiteralPath (Join-Path $release 'dir-lens.exe') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $release 'dir-lens-cli.exe') -Destination $stage
+    if ((& (Join-Path $stage 'dir-lens-cli.exe') --version) -cne "dir-lens-cli $version") {
+        throw 'CLI 版本与发布版本不符。'
+    }
     foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
         Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
     }
     Copy-Item -LiteralPath README.md -Destination $stage
+    Copy-Item -LiteralPath llms.txt -Destination $stage
+    $skill = Join-Path $stage 'skills/dir-lens'
+    [IO.Directory]::CreateDirectory((Join-Path $skill 'references')) | Out-Null
+    Copy-Item -LiteralPath 'skills/dir-lens/SKILL.md' -Destination $skill
+    Copy-Item -LiteralPath 'skills/dir-lens/references/windows.md' -Destination (Join-Path $skill 'references')
     if ($SupplementalRules) {
         Copy-Item -LiteralPath $SupplementalRules -Destination (Join-Path $stage 'supplemental-rules.json')
     }

@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {getCurrentWindow} from '@tauri-apps/api/window';
 import {isTauri} from '@tauri-apps/api/core';
 
@@ -17,13 +17,39 @@ export function WindowControls({close, run}: {
   run: (work: () => Promise<unknown>) => Promise<void>;
 }) {
   const [maximized, setMaximized] = useState(false);
+  const mounted = useRef(true);
+  const seq = useRef(0);
+  const syncMaximized = useCallback(async () => {
+    if (!isTauri()) return;
+    const current = ++seq.current;
+    try {
+      const next = await getCurrentWindow().isMaximized();
+      if (mounted.current && current === seq.current) setMaximized(next);
+    } catch {
+      // 忽略窗口调整或销毁期间的瞬时错误。
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauri()) return;
-    const update = () => void run(async () => setMaximized(await getCurrentWindow().isMaximized()));
-    update();
-    window.addEventListener('resize', update);
-    return () => window.removeEventListener('resize', update);
-  }, [run]);
+    mounted.current = true;
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        void syncMaximized();
+      });
+    };
+    void syncMaximized();
+    window.addEventListener('resize', schedule);
+    return () => {
+      mounted.current = false;
+      seq.current += 1;
+      if (raf) window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [syncMaximized]);
 
   if (!isTauri()) return null;
   const sizeLabel = maximized ? '还原窗口' : '最大化窗口';
@@ -32,7 +58,10 @@ export function WindowControls({close, run}: {
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8h11" /></svg>
     </button>
     <button className="window-max" title={sizeLabel} aria-label={sizeLabel}
-      onClick={() => void run(() => getCurrentWindow().toggleMaximize())}>
+      onClick={() => void run(async () => {
+        await getCurrentWindow().toggleMaximize();
+        await syncMaximized();
+      })}>
       <svg viewBox="0 0 16 16" aria-hidden="true">
         {maximized ? <><path d="M5 4V2.5h8.5V11H12" /><rect x="2.5" y="5.5" width="8" height="8" rx="1.2" /></> :
           <rect x="3" y="3" width="10" height="10" rx="1.6" />}

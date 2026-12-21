@@ -1,33 +1,43 @@
 import {
-  Button, Checkbox, ConfigProvider, Input, Modal, Segmented, Select, Switch, message, theme,
+  Button, ConfigProvider, Input, Modal, Popconfirm, Segmented, Select, Switch, message, theme,
 } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
-import {Component, useMemo, useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
-import {createPortal} from 'react-dom';
+import {Component, lazy, Suspense, useMemo, useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
 import {createRoot} from 'react-dom/client';
+import {isTauri} from '@tauri-apps/api/core';
+import {listen} from '@tauri-apps/api/event';
 import {getCurrentWindow} from '@tauri-apps/api/window';
 import {SidebarToggle, WindowControls} from './WindowControls';
 import {version} from '../package.json';
 import {QueryClient, QueryClientProvider, useQuery, useQueryClient} from '@tanstack/react-query';
 import {
-  api, branchView, type Annotation, type AppSettings, type ClassificationSummary, type CustomRule,
-  type Directory, type DriveInfo, type GroupBytes, type ProgramEvidence, type Purpose, type PurposeUsage, type Job, type Snapshot, type Sort, type View,
+  api, branchView, latestJob, type Annotation, type AppSettings, type ClassificationSummary,
+  type Directory, type DriveInfo, type GroupBytes, type Purpose, type PurposeUsage, type Job, type Snapshot, type Sort, type View,
 } from './ipc';
 import {Icon, Pill, TreeGrid, WidthHandle, UsageMeter, directoryKey, type Expansion, type GridItem} from './Inventory';
 import {Inspector, type AnnotationDrafts} from './Inspector';
-import {Explore} from './Explore';
-import {GrowthView} from './GrowthView';
-import {ruleDraft} from './RulesManager';
-import {SettingsPage, defaultSettings} from './SettingsPage';
 import {
   count, date, errorText, formatBytes, formatPercent, label, options, percentHint, percentWidth, zh,
   type PercentBasis, type Unit,
 } from './zh';
 import './style.css';
 
+// 首屏只用目录视图，其余页面和表格组件等到用户打开时再加载。
+const Explore = lazy(() => import('./Explore').then(({Explore}) => ({default: Explore})));
+const GrowthView = lazy(() => import('./GrowthView').then(({GrowthView}) => ({default: GrowthView})));
+const SettingsPage = lazy(() => import('./SettingsPage').then(({SettingsPage}) => ({default: SettingsPage})));
+
+const defaultSettings: AppSettings = {
+  theme: 'system', unit: 'auto', percentBasis: 'parent', defaultSort: 'largest',
+  showFiles: true, inspectorOpen: true, snapshotsPerDrive: 3, pathSoftwareInference: true,
+};
+
 const queryClient = new QueryClient({defaultOptions: {queries: {
   retry: false, gcTime: 45_000, staleTime: 8_000, refetchOnWindowFocus: false,
 }}});
+queryClient.setQueryDefaults(['job'], {
+  structuralSharing: (oldJob, next) => latestJob(oldJob as Job | undefined, next as Job),
+});
 const navigation = [
   {id: 'directory', text: '目录树', icon: 'tree'},
   {id: 'junk', text: '垃圾与缓存', icon: 'layers'},
@@ -51,6 +61,12 @@ type Filter = typeof filters[number]['id'];
 const defaultScope = 'C:\\';
 const units = options(zh.unit);
 const panelDuration = 260;
+const readStorage = (key: string) => {
+  try {return localStorage.getItem(key);} catch {return null;}
+};
+const writeStorage = (key: string, value: string) => {
+  try {localStorage.setItem(key, value);} catch {/* 忽略受限或满额的本地存储 */}
+};
 const isCurrent = (snapshot?: Snapshot) =>
   snapshot?.current === true && snapshot.state === 'complete' && Boolean(snapshot.volumeId);
 const canRollup = (snapshot?: Snapshot) =>
@@ -66,7 +82,7 @@ function App() {
   const [closeWarning, setCloseWarning] = useState(false);
   const [browseTab, setBrowseTab] = useState<BrowseTab>('directory');
   const [settingsSection, setSettingsSection] = useState<'general' | 'rules'>('general');
-  const [draft, setDraft] = useState<CustomRule>();
+  const [draft, setDraft] = useState<GridItem>();
   const [draftSeq, setDraftSeq] = useState(0);
   const [jumpRequest, setJumpRequest] = useState<JumpRequest>();
   const jumpSeq = useRef(0);
@@ -76,41 +92,67 @@ function App() {
   const [starting, setStarting] = useState(false);
   const [snapshotChoice, setSnapshotChoice] = useState<number | null>(null);
   const annotationDrafts = useRef<AnnotationDrafts>(new Map());
-  const [reviewDrafts, setReviewDrafts] = useState(false);
+  const [draftVersion, setDraftVersion] = useState(0);
+  const onDraftChange = useCallback(() => setDraftVersion((n) => n + 1), []);
+  const [reviewDrafts, setReviewDrafts] = useState<false | 'current' | 'all'>(false);
   const startingJob = useRef(false);
   const completedJob = useRef<number>(undefined);
-  const consideredInventory = useRef<number>(undefined);
-  const autoRollups = useRef(new Set<string>());
   const [desiredSettings, setDesiredSettings] = useState<AppSettings>();
   const queuedSettings = useRef<AppSettings>(undefined);
   const settingsQueue = useRef(Promise.resolve());
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
-  const [reportTarget, setReportTarget] = useState<HTMLSpanElement | null>(null);
   const panelToggle = useRef<HTMLButtonElement>(null);
   const [issue, notify] = message.useMessage({maxCount: 2});
   const client = useQueryClient();
   const preferences = useQuery({queryKey: ['settings'], queryFn: api.settings, staleTime: Infinity});
+  const storage = useQuery({queryKey: ['app-data'], queryFn: api.data, staleTime: Infinity});
   const settings = desiredSettings ?? preferences.data ?? defaultSettings;
-  const {inspectorOpen, unit, percentBasis: basis} = settings;
+  const {inspectorOpen, unit} = settings;
   const dark = settings.theme === 'dark' || settings.theme === 'system' && systemDark;
   const provider = useQuery({queryKey: ['provider'], queryFn: api.provider});
-  const drives = useQuery({queryKey: ['drives'], queryFn: api.drives, refetchOnWindowFocus: 'always'});
+  const drives = useQuery({queryKey: ['drives'], queryFn: api.drives});
   const validDriveChoice = driveChoice && (!drives.data?.length || drives.data.some((drive) => drive.scope === driveChoice))
     ? driveChoice : undefined;
   const scope = validDriveChoice ?? (drives.data?.some((drive) => drive.scope === defaultScope) ?
     defaultScope : drives.data?.[0]?.scope ?? defaultScope);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const previewedSnapshots = useRef(new Set<number>());
+  const [eventsFailed, setEventsFailed] = useState(false);
   const job = useQuery({
     queryKey: ['job', jobId], queryFn: () => api.job(jobId!), enabled: jobId !== null,
-    refetchInterval: (query) => query.state.status === 'error' || query.state.data?.finished ? false : 300,
+    // 正常进度由事件驱动。订阅异常、取消或长时间无事件时再向后端确认。
+    refetchInterval: ({state}) => state.data?.finished != null ? false :
+      eventsFailed || state.data?.state === 'cancelling' ? 500 : 5000,
   });
+  useEffect(() => {
+    if (!isTauri()) return;
+    let activeListener = true;
+    let unlisten: (() => void) | undefined;
+    void listen<Job>('job-updated', ({payload}) => {
+      client.setQueryData(['job', payload.id], payload);
+      if (
+        payload.kind === 'inventory' &&
+        payload.snapshotId !== null &&
+        payload.downloaded > 0 &&
+        !previewedSnapshots.current.has(payload.snapshotId)
+      ) {
+        previewedSnapshots.current.add(payload.snapshotId);
+        void client.invalidateQueries({queryKey: ['snapshots', payload.scope ?? scopeRef.current]});
+      }
+    }).then((fn) => {
+      if (activeListener) unlisten = fn;
+      else fn();
+    }).catch(() => {if (activeListener) setEventsFailed(true);});
+    return () => {
+      activeListener = false;
+      unlisten?.();
+    };
+  }, [client]);
   const active = starting || (jobId !== null && !job.data?.finished && !job.error);
-  const snapshots = useQuery({queryKey: ['snapshots', scope], queryFn: () => api.snapshots(scope), refetchOnWindowFocus: 'always',
-    refetchInterval: ({state}) => {
-      if (!active) return false;
-      const current = job.data;
-      return current?.kind === 'inventory' && current.scope === scope &&
-        !state.data?.find((item) => item.id === current.snapshotId)?.count ? 100 : 600;
-    }});
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const snapshots = useQuery({queryKey: ['snapshots', scope], queryFn: () => api.snapshots(scope)});
   const activePreview = active && job.data?.kind === 'inventory' && job.data.scope === scope ? job.data.snapshotId : null;
   const snapshot = snapshots.data?.find((item) => item.id === (snapshotChoice ?? activePreview)) ??
     snapshots.data?.find((item) => item.current) ?? snapshots.data?.[0];
@@ -179,59 +221,21 @@ function App() {
       }
     }
   }, [client, issue, job.data, scope]);
-  useEffect(() => {
-    const done = job.data;
-    if (active || !done?.finished || done.kind !== 'inventory' || done.state !== 'complete' ||
-      !done.scope || done.snapshotId === null || !preferences.data || provider.isPending ||
-      consideredInventory.current === done.id) return;
-    if (!settings.autoRollupSizes || provider.data?.fileSize !== true) {
-      consideredInventory.current = done.id;
-      return;
-    }
-    const jobScope = done.scope;
-    let obsolete = false;
-    void run(async () => {
-      const refreshed = await client.fetchQuery({
-        queryKey: ['snapshots', jobScope], queryFn: () => api.snapshots(jobScope), staleTime: 0,
-      });
-      const collected = refreshed.find(({id}) => id === done.snapshotId);
-      if (obsolete) return;
-      consideredInventory.current = done.id;
-      if (!collected || !canRollup(collected)) return;
-      const generation = `${collected.id}:${collected.revision}`;
-      if (autoRollups.current.has(generation)) return;
-      autoRollups.current.add(generation);
-      startJob(() => api.rollupSizes(collected.id));
-    });
-    return () => {obsolete = true;};
-  }, [active, client, job.data, preferences.data, provider.data?.fileSize, provider.isPending, run,
-    settings.autoRollupSizes, startJob]);
   const currentDrive = drives.data?.find((drive) => drive.scope === scope);
   const latest = snapshots.data?.find(s => s.current && s.state === 'complete');
   // 节点 ID 只对所属快照有效。其他卷的草稿不应阻止当前卷采集。
-  const pendingDrafts = () => [...annotationDrafts.current].filter(([, value]) => value.snapshotId === latest?.id);
-  const lastAttempt = useRef<{enabledAt: number; time: number}>(undefined);
+  const draftCount = draftVersion >= 0 ? annotationDrafts.current.size : 0;
+  const pendingDrafts = useMemo(() => {
+    void draftVersion;
+    return [...annotationDrafts.current].filter(([, value]) => value.snapshotId === latest?.id);
+  }, [draftVersion, latest?.id]);
   useEffect(() => {
-    const plan = preferences.data?.schedule;
-    if (!plan || desiredSettings || active || !ready || snapshots.isPending || snapshots.isError ||
-        plan.scope !== scope || currentDrive?.driveType !== 'fixed' || currentDrive.volumeId !== plan.volumeId ||
-        (snapshot && !isCurrent(snapshot)) || tab === 'growth' || tab === 'explore') return;
-    const tick = () => {
-      if ([...annotationDrafts.current.values()].some(d => d.snapshotId === latest?.id) || startingJob.current) return;
-      const now = Date.now();
-      // 取消或失败后等到下个周期，避免每次轮询重复发起采集。
-      const attempt = lastAttempt.current;
-      const since = Math.max(plan.enabledAt, latest?.finished ?? 0,
-        attempt?.enabledAt === plan.enabledAt ? attempt.time : 0);
-      if (now - since < plan.hours * 3600000) return;
-      lastAttempt.current = {enabledAt: plan.enabledAt, time: now};
-      startJob(() => api.start(scope, plan.volumeId));
-    };
-    const initial = window.setTimeout(tick, 5000);
-    const timer = window.setInterval(tick, 30000);
-    return () => {window.clearTimeout(initial); window.clearInterval(timer);};
-  }, [preferences.data, desiredSettings, active, ready, snapshots.isPending, snapshots.isError, scope,
-    currentDrive, snapshot, latest, tab, startJob]);
+    if (reviewDrafts) void client.invalidateQueries({queryKey: ['drives']});
+  }, [client, reviewDrafts]);
+  const listedDrafts = useMemo(() => {
+    void draftVersion;
+    return reviewDrafts === 'all' ? [...annotationDrafts.current] : pendingDrafts;
+  }, [draftVersion, reviewDrafts, pendingDrafts]);
   const volumeUsed = snapshot ? snapshot.volumeUsedBytes : currentDrive?.usedBytes ?? null;
   const snapshotState = snapshot ? `${count(snapshot.count)} 个目录 · ` +
     label(zh.state, snapshot.state) : snapshots.isPending ? '正在读取采集记录…' :
@@ -250,21 +254,27 @@ function App() {
   };
   const refreshSoftware = () => startJob(api.refreshSoftware);
   const collect = () => {
-    if (pendingDrafts().length) {
-      setReviewDrafts(true);
+    if (pendingDrafts.length) {
+      setReviewDrafts('current');
       return;
     }
     setSnapshotChoice(null);
     startJob(() => api.start(scope));
   };
-  const reviewAnnotation = (nodeId: number) => {
-    if (!latest) return;
+  const reviewAnnotation = (nodeId: number, item: AnnotationDrafts extends Map<number, infer V> ? V : never) => void run(async () => {
+    const available = await api.drives();
+    client.setQueryData(['drives'], available);
+    if (!available.some(drive => drive.scope === item.scope && drive.volumeId === item.volumeId)) {
+      void issue.warning('原卷未连接，可重新连接后再保存，或单独放弃这条草稿。');
+      return;
+    }
     setReviewDrafts(false);
-    setSnapshotChoice(latest.id);
+    if (item.scope !== scope) setDriveChoice(item.scope);
+    setSnapshotChoice(item.snapshotId);
     navigate('directory');
     if (!inspectorOpen) changeSettings({inspectorOpen: true});
-    setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: latest.id, nodeId});
-  };
+    setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: item.snapshotId, nodeId});
+  });
   const diagnose = () => {void provider.refetch(); void drives.refetch();};
   const openConnection = () => {
     setSettingsSection('general');
@@ -283,8 +293,8 @@ function App() {
       colorPrimaryText: dark ? '#78BAFF' : '#005BBF',
       colorPrimaryBg: dark ? 'rgba(10, 132, 255, 0.20)' : 'rgba(0, 122, 255, 0.11)',
       colorTextLightSolid: '#FFFFFF',
-      colorBgContainer: dark ? '#161618' : '#FFFFFF',
-      colorBgElevated: dark ? '#2B2B2F' : '#FFFFFF',
+      colorBgContainer: dark ? '#1e1e20' : '#FFFFFF',
+      colorBgElevated: dark ? '#303033' : '#FFFFFF',
       colorBorder: dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.12)',
       colorBorderSecondary: dark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(0, 0, 0, 0.065)',
       colorText: dark ? '#F5F5F7' : '#1D1D1F',
@@ -306,13 +316,31 @@ function App() {
       Pagination: {itemActiveColor: 'var(--accent-ink)', itemActiveColorHover: 'var(--accent-ink)'},
     },
   }), [dark]);
-  const closeWindow = () => void run(() => getCurrentWindow().close());
+  const closeWindow = () => void run(() => getCurrentWindow().destroy());
+  useEffect(() => {
+    if (!isTauri()) return;
+    let activeListener = true;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow().onCloseRequested((event) => {
+      if (activeRef.current || annotationDrafts.current.size > 0) {
+        event.preventDefault();
+        setCloseWarning(true);
+      }
+    }).then((fn) => {
+      if (activeListener) unlisten = fn;
+      else fn();
+    }).catch(() => {});
+    return () => {
+      activeListener = false;
+      unlisten?.();
+    };
+  }, []);
   const sidebarToggle = <SidebarToggle collapsed={collapsed} toggle={() => setCollapsed(value => !value)} />;
   return <ConfigProvider locale={zhCN} theme={appTheme}>
     {notify}
     <Modal title="确认关闭 DirLens 目录镜？" open={closeWarning} okText="关闭窗口" cancelText="留在应用"
       onCancel={() => setCloseWarning(false)} onOk={closeWindow}>
-      {annotationDrafts.current.size > 0 && <p>关闭将丢失 {annotationDrafts.current.size} 条未保存的标注草稿。</p>}
+      {draftCount > 0 && <p>关闭将丢失 {draftCount} 条未保存的标注草稿。</p>}
       {active && <p>后台任务尚未完成，关闭会中断任务。</p>}
     </Modal>
     <div className="app" data-collapsed={collapsed}>
@@ -373,10 +401,27 @@ function App() {
         </div>
       </aside>
       <div className="workbench">
-        <Modal title="请先处理未保存的标注" open={reviewDrafts} onCancel={() => setReviewDrafts(false)} footer={null}>
-          <p>重新采集会将当前快照转为只读。请选择目录，在详情中保存或放弃草稿后再采集。</p>
-          {pendingDrafts().map(([id, draft]) =>
-            <button className="draft-path" key={id} onClick={() => reviewAnnotation(id)}>{draft.path}</button>)}
+        <Modal title="请先处理未保存的标注" open={Boolean(reviewDrafts)} onCancel={() => setReviewDrafts(false)} footer={null}>
+          <p>{reviewDrafts === 'all' ? '重启或迁移数据目录会丢失未保存的草稿。' : '重新采集会将当前快照转为只读。'}请选择目录，在详情中保存或放弃草稿后再继续。</p>
+          {listedDrafts.map(([id, draft]) => {
+            const connected = drives.data?.some(drive => drive.scope === draft.scope && drive.volumeId === draft.volumeId);
+            return <div key={id} className="draft-row">
+              <button className="draft-path" disabled={!connected} onClick={() => reviewAnnotation(id, draft)}>
+                {draft.path}{!connected && '（原卷未连接）'}
+              </button>
+              {!connected && <Popconfirm title="放弃这条未保存的标注？" description="仅移除此草稿，已保存的标注不受影响。"
+                okText="放弃" cancelText="返回" okButtonProps={{danger: true}} onConfirm={() => {
+                  annotationDrafts.current.delete(id);
+                  onDraftChange();
+                  const remaining = (reviewDrafts === 'all'
+                    ? [...annotationDrafts.current]
+                    : [...annotationDrafts.current].filter(([, value]) => value.snapshotId === latest?.id));
+                  if (!remaining.length) setReviewDrafts(false);
+                }}>
+                <Button danger size="small">放弃草稿</Button>
+              </Popconfirm>}
+            </div>;
+          })}
         </Modal>
         <header className="work-header" data-tauri-drag-region="deep">
           {collapsed && sidebarToggle}
@@ -395,7 +440,6 @@ function App() {
               onClick={() => startJob(() => api.rollupSizes(snapshot.id))}>
               补算目录大小{snapshot.missingSizeCount > 0 && ` (${count(snapshot.missingSizeCount)})`}
             </Button>}
-            {browsing && snapshot && <span className="report-slot" ref={setReportTarget} />}
             <Button type={snapshot || comparing ? 'primary' : 'default'} data-action="inventory" disabled={active || !ready || snapshots.isPending || snapshots.isError}
               title={!ready ? connectionLabel : undefined} onClick={collect}>
               采集目录
@@ -405,8 +449,12 @@ function App() {
               disabled={!preferences.data}
               onClick={() => changeSettings({inspectorOpen: !inspectorOpen})}><Icon name="panel" /></button>}
           </div>}
-          <WindowControls run={run} close={() => annotationDrafts.current.size || active ? setCloseWarning(true) : closeWindow()} />
+          <WindowControls run={run} close={() => draftCount || active ? setCloseWarning(true) : closeWindow()} />
         </header>
+        {storage.data?.isFallback && tab !== 'settings' && <div className="notice" role="alert">
+          原数据目录不可用，当前使用临时目录。此处保存的数据不会自动合并。
+          <Button size="small" onClick={() => navigate('settings')}>查看数据目录</Button>
+        </div>}
         {(active || job.data?.error || job.error) && <JobProgress
           dismiss={() => setJobId(null)} job={starting ? undefined : job.data} active={active}
           error={job.error ? errorText(job.error) : undefined} cancel={() => void run(async () => {
@@ -438,70 +486,71 @@ function App() {
           </div>
         </main>}
         {snapshot && <Workspace key={`${scope}:${snapshot.id}`} snapshot={snapshot} scope={scope}
-          annotationDrafts={annotationDrafts.current} tab={browseTab} visible={browsing} ready={ready} active={active} settings={settings}
+          annotationDrafts={annotationDrafts.current} onDraftChange={onDraftChange} tab={browseTab} visible={browsing} ready={ready} active={active} settings={settings}
           settingsLoaded={Boolean(preferences.data)} changeSettings={changeSettings} volumeUsed={volumeUsed}
           run={run} refresh={refreshSoftware} directoryTab={() => navigate('directory')}
           jumpRequest={jumpRequest} clearJump={clearJump}
-          reportTarget={reportTarget} restorePanelFocus={() => panelToggle.current?.focus({preventScroll: true})}
+          restorePanelFocus={() => panelToggle.current?.focus({preventScroll: true})}
           success={success} maintain={(item) => {
-            setDraft(ruleDraft(item));
+            setDraft(item);
             setDraftSeq((n) => n + 1);
             setSettingsSection('rules');
             setTab('settings');
           }} />}
-        {tab === 'explore' && (snapshot?.state === 'complete' ?
-          <Explore key={snapshot.id} snapshot={snapshot} snapshots={snapshots.data ?? []}
-            unit={unit} active={active} refresh={refreshSoftware}
-            directory={(nodeId) => {
+        <Suspense fallback={<main className="maintenance" role="status">正在加载页面…</main>}>
+          {tab === 'explore' && (snapshot?.state === 'complete' ?
+            <Explore key={snapshot.id} snapshot={snapshot} snapshots={snapshots.data ?? []}
+              unit={unit} active={active} refresh={refreshSoftware}
+              directory={(nodeId) => {
+                navigate('directory');
+                setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: snapshot.id, nodeId});
+              }}
+              software={(softwareId) => {
+                navigate('software');
+                setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId: snapshot.id, softwareId});
+              }} /> : <main className="maintenance">请选择完整快照或采集目录。</main>)}
+          {comparing && <GrowthView key={scope} snapshots={snapshots.data ?? []} unit={unit} busy={active}
+            pending={snapshots.isPending} issue={snapshots.error ? errorText(snapshots.error) : undefined}
+            refresh={() => void snapshots.refetch()}
+            openDirectory={(snapshotId, nodeId) => {
+              setSnapshotChoice(snapshotId);
               navigate('directory');
-              setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId: snapshot.id, nodeId});
+              setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId, nodeId});
             }}
-            software={(softwareId) => {
+            openSoftware={(snapshotId, softwareId) => {
+              setSnapshotChoice(snapshotId);
               navigate('software');
-              setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId: snapshot.id, softwareId});
-            }} /> : <main className="maintenance">请选择完整快照或采集目录。</main>)}
-        {comparing && <GrowthView key={scope} snapshots={snapshots.data ?? []} unit={unit} busy={active}
-          pending={snapshots.isPending} issue={snapshots.error ? errorText(snapshots.error) : undefined}
-          refresh={() => void snapshots.refetch()}
-          openDirectory={(snapshotId, nodeId) => {
-            setSnapshotChoice(snapshotId);
-            navigate('directory');
-            setJumpRequest({id: ++jumpSeq.current, kind: 'directory', snapshotId, nodeId});
-          }}
-          openSoftware={(snapshotId, softwareId) => {
-            setSnapshotChoice(snapshotId);
-            navigate('software');
-            setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId, softwareId});
-          }} />}
-        {tab === 'settings' && <SettingsPage section={settingsSection}
-          onSectionChange={(next) => {setSettingsSection(next); if (next === 'general') setDraft(undefined);}}
-          ruleDraft={draft} ruleDraftSeq={draftSeq} run={run} success={success}
-          drive={currentDrive} latest={latest} attempt={lastAttempt.current}
-          paused={!ready ? '等待 Everything 就绪' : active ? '正在执行其他任务' :
-            snapshot && !isCurrent(snapshot) ? '当前为只读快照' : undefined}
-          draftCount={pendingDrafts().length} review={() => setReviewDrafts(true)} settings={settings} change={changeSettings}
-          loaded={Boolean(preferences.data)} saving={Boolean(desiredSettings)}
-          issue={preferences.error ? errorText(preferences.error) : undefined} retry={() => void preferences.refetch()}
-          provider={provider.data} diagnosing={provider.isFetching}
-          providerIssue={provider.error ? errorText(provider.error) : undefined}
-          diagnose={diagnose}
-          connectionRequest={connectionRequest} active={active} fixture={fixture} canReclassify={isCurrent(snapshot)}
-          history={(snapshots.data ?? []).filter((entry) => !entry.current && entry.state !== 'collecting')}
-          remove={async (entry) => {
-            await api.removeSnapshot(entry);
-            setSnapshotChoice((id) => id === entry.id ? null : id);
-            await client.invalidateQueries({queryKey: ['snapshots', entry.scope]});
-            await client.invalidateQueries({queryKey: ['app-data']});
-            success('已移除所选快照，磁盘上的文件和已保存的标注均保留');
-          }}
-          refreshSoftware={refreshSoftware} reclassify={reclassify} clear={async () => {
-            await api.clear();
-            annotationDrafts.current.clear();
-            setSnapshotChoice(null);
-            await client.invalidateQueries({queryKey: ['snapshots']});
-            await client.invalidateQueries({queryKey: ['app-data']});
-            success('分析缓存已清除');
-          }} />}
+              setJumpRequest({id: ++jumpSeq.current, kind: 'software', snapshotId, softwareId});
+            }} />}
+          {tab === 'settings' && <SettingsPage section={settingsSection}
+            onSectionChange={(next) => {setSettingsSection(next); if (next === 'general') setDraft(undefined);}}
+            draftItem={draft} ruleDraftSeq={draftSeq} run={run} success={success}
+            totalDraftCount={draftCount} reviewAll={() => setReviewDrafts('all')}
+            settings={settings} change={changeSettings}
+            loaded={Boolean(preferences.data)} saving={Boolean(desiredSettings)}
+            issue={preferences.error ? errorText(preferences.error) : undefined} retry={() => void preferences.refetch()}
+            provider={provider.data} diagnosing={provider.isFetching}
+            providerIssue={provider.error ? errorText(provider.error) : undefined}
+            diagnose={diagnose}
+            connectionRequest={connectionRequest} active={active} fixture={fixture} canReclassify={isCurrent(snapshot)}
+            history={(snapshots.data ?? []).filter((entry) => !entry.current && entry.state !== 'collecting')}
+            remove={async (entry) => {
+              await api.removeSnapshot(entry);
+              setSnapshotChoice((id) => id === entry.id ? null : id);
+              await client.invalidateQueries({queryKey: ['snapshots', entry.scope]});
+              await client.invalidateQueries({queryKey: ['app-data']});
+              success('已移除所选快照，磁盘上的文件和已保存的标注均保留');
+            }}
+            refreshSoftware={refreshSoftware} reclassify={reclassify} clear={async () => {
+              await api.clear();
+              annotationDrafts.current.clear();
+              onDraftChange();
+              setSnapshotChoice(null);
+              await client.invalidateQueries({queryKey: ['snapshots']});
+              await client.invalidateQueries({queryKey: ['app-data']});
+              success('分析缓存已清除');
+            }} />}
+        </Suspense>
         {browsing && <footer><span>{zh.coverage}</span>{snapshot &&
           <span>{zh.sizeSource[snapshot.sizeSource]}</span>}</footer>}
       </div>
@@ -562,17 +611,17 @@ function JobProgress({job, active, cancel, error, dismiss}: {
 }
 
 type WorkspaceProps = {
-  annotationDrafts: AnnotationDrafts; snapshot: Snapshot; scope: string; tab: BrowseTab; visible: boolean; ready: boolean; active: boolean;
+  annotationDrafts: AnnotationDrafts; onDraftChange: () => void; snapshot: Snapshot; scope: string; tab: BrowseTab; visible: boolean; ready: boolean; active: boolean;
   settings: AppSettings; settingsLoaded: boolean; changeSettings: (patch: Partial<AppSettings>) => void;
   volumeUsed: string | null;
   run: (work: () => Promise<unknown>) => Promise<void>; refresh: () => void;
   directoryTab: () => void; success: (message: string) => void;
   jumpRequest?: JumpRequest; clearJump: () => void;
-  reportTarget: HTMLElement | null; restorePanelFocus: () => void;
+  restorePanelFocus: () => void;
   maintain: (item: GridItem) => void;
 };
-function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, active, settings, settingsLoaded,
-  changeSettings, volumeUsed, run, refresh, directoryTab, jumpRequest, clearJump, reportTarget, restorePanelFocus,
+function Workspace({annotationDrafts, onDraftChange, snapshot, scope, tab, visible, ready, active, settings, settingsLoaded,
+  changeSettings, volumeUsed, run, refresh, directoryTab, jumpRequest, clearJump, restorePanelFocus,
   success, maintain}: WorkspaceProps) {
   const client = useQueryClient();
   const {unit, percentBasis: basis} = settings;
@@ -602,10 +651,24 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     return () => window.clearTimeout(timer);
   }, [showInspector]);
   const [rowHeight, setRowHeight] = useState(() => {
-    const saved = Number(localStorage.getItem('treeRowHeight'));
+    const saved = Number(readStorage('treeRowHeight'));
     return [28, 36, 48].includes(saved) ? saved : 36;
   });
   const [expanded, setExpanded] = useState<Expansion>(new Map());
+  useEffect(() => {
+    if (showFiles) return;
+    setExpanded((current) => {
+      let changed = false;
+      const next = new Map(current);
+      for (const [id, entry] of next) {
+        if (!entry.hasChildren) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [showFiles]);
   // 折叠分支不再参与查询，重新打开时再恢复其内部展开的目录。
   const folded = useRef(new Map<number, Directory[]>());
   const resetTree = () => {
@@ -615,6 +678,7 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   const [focus, setFocus] = useState<Directory>();
   const [search, setSearch] = useState('');
   const [term, setTerm] = useState('');
+  const [composing, setComposing] = useState(false);
   const [quick, setQuick] = useState<{tab: BrowseTab; value: Filter}>();
   const sortBy = (value: Sort) => setSortChoice((prior) => ({...prior, [tab]: value}));
   const bySoftware = useQuery({
@@ -638,21 +702,27 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
     setPurpose(null);
     setSelected(undefined);
   }, []);
-  const [report, setReport] = useState<{item?: GridItem; all: boolean}>();
-  if (report?.item?.kind === 'file' && !showFiles) setReport(undefined);
-  const [exporting, setExporting] = useState(false);
   const clearSelection = useCallback(() => {
     setSelected(undefined);
-    setReport((current) => current?.all ? {all: true} : undefined);
   }, []);
   const locationRequest = useRef(0);
   const mainPane = useRef<HTMLElement>(null);
+  const changeSearch = (value: string, committed = false) => {
+    setSearch(value);
+    const next = value.trim();
+    // 粘贴整段路径、输入法上屏或清空时，无需再等下一次按键。
+    if (next !== term && (committed || (!composing && (!next || Math.abs(value.length - search.length) > 1)))) {
+      setTerm(next);
+      setSelected(undefined);
+    }
+  };
   useEffect(() => {
     const next = search.trim();
-    if (next === term) return;
-    const timer = setTimeout(() => {setTerm(next); setSelected(undefined);}, 170);
+    if (composing || next === term) return;
+    // 跳过输入法的组词过程。短前缀多为连续输入，稍多等一会合并按键。
+    const timer = setTimeout(() => {setTerm(next); setSelected(undefined);}, !next ? 0 : next.length < 3 ? 100 : 55);
     return () => clearTimeout(timer);
-  }, [search, term]);
+  }, [search, term, composing]);
   const filter = quick?.tab === tab ? quick.value : undefined;
   const chooseFilter = (value: Filter) => {
     setSelected(undefined);
@@ -741,17 +811,15 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
       }
       throw error;
     }
-    if (annotationDrafts.get(detailId)?.annotation === annotation) annotationDrafts.delete(detailId);
+    if (annotationDrafts.get(detailId)?.annotation === annotation) {
+      annotationDrafts.delete(detailId);
+      onDraftChange();
+    }
     await client.invalidateQueries({queryKey: ['snapshots', scope]});
     await client.invalidateQueries({queryKey: ['detail', snapshot.id, detailId]});
     success('已保存本机标注');
   });
   const scopeSnapshot = tab === 'software' && software === null ? undefined : snapshot;
-  const canExport = search.trim() === term && snapshot.state !== 'collecting' &&
-    (detailId !== null || snapshot.state === 'complete');
-  const reportItem = report?.item;
-  const wholeReport = report?.all === true;
-  const reportingFile = !wholeReport && reportItem?.kind === 'file';
   const clearFilter = () => {
     setSelected(undefined);
     setPurpose(null); setDevPurpose(null); setQuick(undefined); setSearch(''); setTerm('');
@@ -873,8 +941,19 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
       if (request === locationRequest.current) jump(entry);
     });
   };
-  const goBack = hierarchical && focusedDirectory ?
-    () => goToPath(parentPath(focusedDirectory.path, scope)) : undefined;
+  const goBack = hierarchical && focusedDirectory ? () => {
+    if (focusedDirectory.parentId !== null) {
+      const request = ++locationRequest.current;
+      void run(async () => {
+        const parent = (await api.detail(snapshot.id, focusedDirectory.parentId!)).directory;
+        if (request === locationRequest.current) jump(parent);
+      });
+    } else {
+      jump();
+    }
+  } : undefined;
+  const visibleExpandedCount = hierarchical ?
+    [...expanded.values()].filter((entry) => entry.hasChildren || showFiles).length : 0;
   const collapseAll = () => {
     if (selected) {
       const ancestor = [...expanded.values()].find((entry) => withinDirectory(selected.entry.path, entry.path));
@@ -884,16 +963,14 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
   };
   return <div className="workspace" data-software={tab === 'software'} hidden={!visible} data-inspector={showInspector}
     style={{'--panel-duration': `${panelDuration}ms`} as CSSProperties}>
-    {visible && reportTarget && createPortal(
-      <Button className="report-button" aria-label="导出报告" title="导出报告" icon={<Icon name="export" />} disabled={!canExport}
-        onClick={() => setReport({item: selected, all: !selected})}>导出报告</Button>, reportTarget,
-    )}
     <div className="control-deck" data-tools={toolsOpen}>
       <div className="view-tools">
         <div className="view-tools-primary">
           <Input className="search" aria-label="搜索目录" prefix={<Icon name="search" />} allowClear
             placeholder="搜索目录名或路径" value={search} maxLength={256}
-            onChange={(event) => setSearch(event.target.value)} />
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={(event) => {setComposing(false); changeSearch(event.currentTarget.value, true);}}
+            onChange={(event) => changeSearch(event.target.value)} />
           <Select<Sort> aria-label="排序" value={sort} onChange={sortBy} options={options(zh.sort)} />
           {tab === 'development' && <Select<Purpose | 'all'> aria-label="开发目录用途" value={devPurpose ?? 'all'}
             options={[{value: 'all', label: '全部开发用途'}, ...options(zh.purpose)]}
@@ -902,14 +979,14 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
           {tab === 'directory' && <div className="tree-actions">
             <Select<number> aria-label="目录行高" className="row-density" value={rowHeight} disabled={!hierarchical}
               options={[{value: 28, label: '紧凑'}, {value: 36, label: '标准'}, {value: 48, label: '舒适'}]}
-              onChange={(height) => {setRowHeight(height); localStorage.setItem('treeRowHeight', String(height));}} />
+              onChange={(height) => {setRowHeight(height); writeStorage('treeRowHeight', String(height));}} />
             {isCurrent(snapshot) ? <label className="file-switch" title={hierarchical ? undefined : '清除筛选后可在目录树中显示文件'}>
               <Switch size="small" aria-label="显示文件" disabled={!settingsLoaded || !hierarchical}
                 checked={showFiles} onChange={(showFiles) => changeSettings({showFiles})} /><span>显示文件</span>
             </label> : <span className="secondary" title="实时文件不属于历史快照">仅显示目录</span>}
             <Button className="collapse-all" icon={<Icon name="collapse" />}
-              disabled={!expanded.size || !hierarchical} onClick={collapseAll}>
-              收起全部 ({count(hierarchical ? expanded.size : 0)})
+              disabled={!visibleExpandedCount || !hierarchical} onClick={collapseAll}>
+              收起全部 ({count(visibleExpandedCount)})
             </Button>
           </div>}
         </div>
@@ -926,17 +1003,22 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
         开发工具、依赖仓库与构建产物可能包含共享数据。
       </div>}
       <Modal title="项目占用排行" open={visible && tab === 'development' && projectsOpen}
-        onCancel={() => showProjects(false)} footer={null} width={680}>
+        onCancel={() => {locationRequest.current += 1; showProjects(false);}} footer={null} width={680}>
         <p>按依赖和构建目录的直接父路径分组，展示整个快照前 100 项。已排除嵌套子目录，未排除硬链接。≥ 表示大小不完整。点击定位首个关联目录。</p>
         {projects.error ? <p role="alert">{errorText(projects.error)} <Button onClick={() => void projects.refetch()}>重试</Button></p> :
           projects.isPending ? '正在汇总…' : !projects.data.length ? '快照中没有识别到依赖或构建目录。' :
           <div className="project-ranking">{projects.data.map(project =>
-            <button key={project.node} className="draft-path" onClick={() => void run(async () => {
-              const target = (await api.detail(snapshot.id, project.node)).directory;
-              const parent = target.parentId === null ? undefined : (await api.detail(snapshot.id, target.parentId)).directory;
-              showProjects(false);
-              jump(parent, target);
-            })}>
+            <button key={project.node} className="draft-path" onClick={() => {
+              const request = ++locationRequest.current;
+              void run(async () => {
+                const target = (await api.detail(snapshot.id, project.node)).directory;
+                if (request !== locationRequest.current) return;
+                const parent = target.parentId === null ? undefined : (await api.detail(snapshot.id, target.parentId)).directory;
+                if (request !== locationRequest.current) return;
+                showProjects(false);
+                jump(parent, target);
+              });
+            }}>
               <span>{project.path}</span><span>{project.count} 项</span>
               <strong>{project.incomplete && project.bytes !== null && '≥ '}{formatBytes(project.bytes, unit)}</strong>
             </button>)}</div>}
@@ -964,7 +1046,6 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
         unit={unit} basis={basis} used={volumeUsed} />}
     <main ref={mainPane} className="main-pane" aria-label="目录工作区">
       {tab === 'software' && currentProduct && <SoftwareBreakdown group={currentProduct}
-        programs={bySoftware.data?.localPrograms?.[currentProduct[0]] ?? []}
         versions={registration?.[currentProduct[0]]} review={reviewIds.has(currentProduct[0])}
         incomplete={Boolean(bySoftware.data?.catalogIncomplete)}
         items={bySoftware.data?.softwarePurposes?.[currentProduct[0]] ?? []} selected={selectedPurpose}
@@ -993,38 +1074,11 @@ function Workspace({annotationDrafts, snapshot, scope, tab, visible, ready, acti
             changeSettings({inspectorOpen: false});
           }
         }}
-        drafts={annotationDrafts} save={save} openDirectory={openDirectory} maintain={maintain}
+        drafts={annotationDrafts} onDraftChange={onDraftChange} save={save} openDirectory={openDirectory} maintain={maintain}
         focus={() => {
           if (selected?.kind === 'directory') jump(detail.data?.directory ?? selected.entry);
         }} /> : <div id="details" hidden />}
     </div>
-    <Modal className="export-modal" title={reportingFile ? '导出文件报告' : '导出目录报告'}
-      open={visible && Boolean(report)} onCancel={() => {if (!exporting) setReport(undefined);}} footer={null}>
-      <p>{reportingFile ? '仅导出这个文件的路径、索引大小和分类信息，不含文件内容。' :
-        wholeReport ? '包含此快照中所有目录的路径、分类、证据和已保存的标注，不受当前筛选限制。' :
-          '仅导出这个目录的路径、分类、证据和已保存的标注。'}</p>
-      <div className="export-scope">
-        <p><strong>{wholeReport ? '整个快照' : reportingFile ? '所选文件' : '所选目录'}</strong>
-          <span className="numbers">{wholeReport ? scope + ' · ' + count(snapshot.count) + ' 个目录' : reportItem?.entry.path}</span></p>
-        {reportItem && snapshot.state === 'complete' && <Checkbox disabled={exporting} checked={wholeReport}
-          onChange={(event) => setReport({item: reportItem, all: event.target.checked})}>导出整个快照</Checkbox>}
-      </div>
-      <div className="modal-actions">{(['json', 'csv'] as const).map((format) =>
-        <Button key={format} type={format === 'json' ? 'primary' : 'default'} icon={<Icon name="export" />}
-          loading={exporting} onClick={() => void run(async () => {
-          if (!report || exporting) return;
-          // 只有明确选择整份快照时才发送空数组，选中项失效时不能放大导出范围。
-          const selection = wholeReport ? [] : !reportItem ? undefined : reportItem.kind === 'file' ? {
-            parentId: reportItem.parentId, path: reportItem.entry.path, sort: reportItem.sort, offset: reportItem.offset,
-          } : [reportItem.entry.id];
-          if (!selection) return;
-          setExporting(true);
-          try {
-            const result = await api.export(snapshot, selection, format);
-            if (result) {setReport(undefined); success(`已导出 ${count(result.count)} 项`);}
-          } finally {setExporting(false);}
-        })}>{format.toUpperCase()}</Button>)}</div>
-    </Modal>
   </div>;
 }
 
@@ -1048,7 +1102,7 @@ function Breadcrumb({scope, path, go, back, previous, next, active}: {
     const shortcut = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable=true]')) return;
       if (event.defaultPrevented || document.querySelector('.ant-modal-wrap:not([style*="display: none"])')) return;
-      if (event.ctrlKey && event.key.toLowerCase() === 'l') setEditing(true);
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'l') setEditing(true);
       else if (event.altKey && event.key === 'ArrowLeft' && previous) previous();
       else if (event.altKey && event.key === 'ArrowRight' && next) next();
       else if (event.altKey && event.key === 'ArrowUp' && back) back();
@@ -1121,8 +1175,7 @@ function Classifications({info, unit, filter, choose}: {
   </section>;
 }
 
-function SoftwareBreakdown({group, items, selected, choose, unit, inferred, versions, review, incomplete, programs}: {
-  programs: ProgramEvidence[];
+function SoftwareBreakdown({group, items, selected, choose, unit, inferred, versions, review, incomplete}: {
   versions?: string[]; review: boolean; incomplete: boolean;
   group: GroupBytes; items: PurposeUsage[]; selected: Purpose | null; choose: (value: Purpose | null) => void;
   unit: Unit; inferred: boolean;
@@ -1142,12 +1195,6 @@ function SoftwareBreakdown({group, items, selected, choose, unit, inferred, vers
         review ? '登记待核对 · 快照曾匹配软件登记，当前清单未匹配。请核对改名、迁移或卸载情况，勿据此删除。' :
         '未匹配本机登记 · 便携软件和独立组件也可能没有登记。'}
     </div>
-    {programs.length > 0 && <div className="registration-evidence local-programs"
-      title="最近一次本机清单中匹配到的程序。签名仅使用本机信任数据，未联网检查吊销状态。">
-      {programs.map(({version, signer, shortcut}, index) => <span key={index}>
-        {['本机 EXE', version, shortcut && '快捷方式指向', signer && '签名者 ' + signer].filter(Boolean).join(' · ')}
-      </span>)}
-    </div>}
     <div className="purpose-options" role="group" aria-label="按用途筛选目录">
       <button aria-pressed={!selected} onClick={() => choose(null)}>全部用途</button>
       {items.map(([key, amount, bytes]) => <button key={key} aria-pressed={selected === key}
@@ -1177,10 +1224,13 @@ function SoftwareCatalog({active, refresh, chosen, choose, groups, pathOnly, sta
   const pageSize = 40;
   const last = Math.max(0, Math.ceil(sorted.length / pageSize) - 1) * pageSize;
   const offset = Math.min(start, last);
+  const prevSelection = useRef<{chosen: string | null; order: string}>({chosen: null, order: 'bytes'});
   useEffect(() => {
+    if (prevSelection.current.chosen === chosen && prevSelection.current.order === order) return;
+    prevSelection.current = {chosen, order};
     const index = sorted.findIndex(([id]) => id === chosen);
     setStart(index < 0 ? 0 : Math.floor(index / pageSize) * pageSize);
-  }, [chosen, sorted]);
+  }, [chosen, order, sorted]);
   useEffect(() => {
     list.current?.querySelector('[data-selected="true"]')?.scrollIntoView({block: 'nearest'});
   }, [chosen, offset, order]);

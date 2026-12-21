@@ -214,7 +214,6 @@ struct Trie {
     wildcard: Option<Box<Self>>,
     rules: Vec<&'static Rule>,
     software: Vec<usize>,
-    local: Option<usize>,
     custom: Vec<CustomRule>,
     container: Option<Container>,
 }
@@ -240,13 +239,14 @@ impl Trie {
                 matches.add(rule, rank, leaf);
             }
         }
-        if self.local.is_some() {
-            matches.local = self.local;
-        }
         if !self.software.is_empty() {
             matches.software = Some((&self.software, parts.is_empty() && !files));
         }
-        if let Some(container) = self.container {
+        if let Some(container) = self.container
+            && matches
+                .container
+                .is_none_or(|(old_depth, _)| rank.depth > old_depth)
+        {
             matches.container = Some((rank.depth, container));
         }
         for rule in &self.custom {
@@ -278,7 +278,6 @@ struct Matches<'r> {
     context: Option<Hit<'r>>,
     protection: Option<Hit<'r>>,
     software: Option<(&'r [usize], bool)>,
-    local: Option<usize>,
     container: Option<(usize, Container)>,
     custom: Option<((bool, usize, bool), &'r CustomRule)>,
     custom_protection: bool,
@@ -442,11 +441,6 @@ impl Rules {
                 "Apps",
             ] {
                 result.drive.insert(Path::new(path)).container = Some(Container::Software);
-            }
-        }
-        if infer_software {
-            for (index, product) in result.catalog.local.iter().enumerate() {
-                result.absolute.insert(&product.directory).local = Some(index);
             }
         }
         for (index, record) in result.catalog.records.iter().enumerate() {
@@ -650,62 +644,13 @@ impl Rules {
                 out.classification.impact = "移除可能使应用无法运行或丢失其本地数据。".into();
             }
         }
-        // 本地二进制证据不进入注册表匹配表，也不覆盖规则或已登记产品。
-        let local = matches
-            .local
-            .map(|idx| &self.catalog.local[idx])
-            .filter(|_| !protected && !special && matches.custom.is_none());
-        let inferred = if let Some(product) = local.filter(|_| out.candidates.is_empty()) {
-            let level = if product.signer.is_some() || product.shortcut.is_some() {
-                Level::Supported
-            } else {
-                Level::Heuristic
-            };
-            add_candidate(
-                &mut out,
-                format!("local:{}", product.name.to_lowercase()),
-                &product.name,
-                level,
-            );
-            if out.classification.system_scope == SystemScope::Unknown {
-                out.classification.system_scope = SystemScope::ThirdParty;
-            }
-            Some(product.name.clone())
-        } else if protected || matches.custom.is_some() {
+        let inferred = if protected || matches.custom.is_some() {
             None
         } else {
             matches.container.and_then(|(depth, container)| {
                 self.infer_owner(&mut out, path, &parts, depth, container, file)
             })
         };
-        if let Some(product) = local {
-            let exe = product.executable.to_string_lossy();
-            out.evidence.push(self.evidence(
-                "exe_product",
-                &exe,
-                product.version.as_deref(),
-                &format!("EXE 声明产品名为「{}」，与上级应用目录一致。", product.name),
-                &product.directory.to_string_lossy(),
-            ));
-            if let Some(link) = &product.shortcut {
-                out.evidence.push(self.evidence(
-                    "shortcut",
-                    &link.to_string_lossy(),
-                    None,
-                    "本机快捷方式指向此程序。",
-                    &exe,
-                ));
-            }
-            if let Some(signer) = &product.signer {
-                out.evidence.push(self.evidence(
-                    "code_signer",
-                    signer,
-                    None,
-                    "Windows 本机签名验证通过，未联网检查证书吊销状态。",
-                    &exe,
-                ));
-            }
-        }
         let git = !protected && parts.iter().any(|part| part.as_deref() == Some(".git"));
         if git {
             out.purpose = Purpose::UserData;
@@ -1020,6 +965,8 @@ impl Rules {
                 let name = match first {
                     ".vscode" => "Visual Studio Code",
                     ".cursor" => "Cursor",
+                    ".codex" => "Codex",
+                    ".claude" => "Claude Code",
                     ".gemini" => "Gemini",
                     ".cargo" => "Cargo",
                     ".npm" => "npm",
@@ -1031,6 +978,12 @@ impl Rules {
                     ".conda" => "Conda",
                     ".rustup" => "rustup",
                     ".kube" => "Kubernetes",
+                    ".pyenv" => "pyenv",
+                    ".pytest_cache" => "pytest",
+                    ".hex" => "Hex (Elixir)",
+                    ".mix" => "Elixir Mix",
+                    ".stack" => "Haskell Stack",
+                    ".opam" => "OCaml Opam",
                     _ => raw,
                 };
                 (name.to_owned(), Some(raw.to_owned()), head.to_owned())
@@ -1698,42 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn local_executable_evidence_is_scoped_and_optional() {
-        let mut catalog = catalog();
-        catalog.local.push(crate::software::LocalProduct {
-            directory: r"D:\Portable\Sample".into(),
-            name: "Sample".into(),
-            version: Some("2.1".into()),
-            signer: Some("Example".into()),
-            executable: r"D:\Portable\Sample\Sample.exe".into(),
-            shortcut: Some(r"C:\Desktop\Sample.lnk".into()),
-        });
-        let path = Path::new(r"D:\Portable\Sample\Cache");
-        let rules = Rules::load(&catalog).unwrap();
-        let found = rules.explain(path, None);
-        assert_eq!(found.owner_level, Level::Supported);
-        assert_eq!(found.candidates[0].id, "local:sample");
-        for kind in ["exe_product", "shortcut", "code_signer"] {
-            assert!(found.evidence.iter().any(|e| e.kind == kind));
-        }
-        assert!(
-            rules
-                .explain(Path::new(r"D:\Portable\Sample Backup"), None)
-                .candidates
-                .is_empty()
-        );
-        let off = Rules::with_custom(Arc::new(catalog.clone()), vec![], false)
-            .unwrap()
-            .explain(path, None);
-        assert!(off.candidates.is_empty());
-        assert_eq!(
-            off.classification.deletability,
-            found.classification.deletability
-        );
-        assert_eq!(off.strategy, found.strategy);
-    }
-
-    #[test]
     fn software_container_ownership_inherits_to_directories_and_files() {
         let mut catalog = catalog();
         catalog
@@ -1936,5 +1853,185 @@ mod tests {
             elapsed.as_millis()
         );
         assert!(elapsed < Duration::from_secs(if cfg!(debug_assertions) { 15 } else { 3 }));
+    }
+
+    #[test]
+    fn mole_absorbed_rules_preserve_protected_roots_and_classify_caches() {
+        let mut catalog = catalog();
+        catalog
+            .roots
+            .insert("ProgramFilesX86".into(), r"C:\Program Files (x86)".into());
+        catalog
+            .roots
+            .insert("ProgramData".into(), r"C:\ProgramData".into());
+        let rules = Rules::load(&catalog).unwrap();
+        // Protected AI / Dev / Cloud / Mole-protected roots
+        for (path, expected_del) in [
+            (r"C:\Profile\.claude", Deletability::DoNotDelete),
+            (
+                r"C:\Profile\.claude\projects\demo\Cache",
+                Deletability::DoNotDelete,
+            ),
+            (r"C:\Profile\Roaming\Trae", Deletability::DoNotDelete),
+            (r"C:\Profile\Roaming\GitHub CLI", Deletability::DoNotDelete),
+            (
+                r"C:\Profile\Local\Google\DriveFS",
+                Deletability::DoNotDelete,
+            ),
+            (r"C:\Profile\.mix\archives", Deletability::DoNotDelete),
+            (r"C:\Profile\.stack\snapshots", Deletability::DoNotDelete),
+            (
+                r"C:\Profile\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView",
+                Deletability::DoNotDelete,
+            ),
+            (r"C:\Profile\Local\cursor-agent", Deletability::DoNotDelete),
+            (
+                r"C:\Profile\Local\Microsoft\MSBuild",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Program Files (x86)\Steam\appcache",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\Local\JianyingPro\User Data\Cache",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\Local\CapCut\User Data\Cache",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\Local\pypoetry\Cache\virtualenvs\demo",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"C:\Profile\.local\share\containers",
+                Deletability::OfficialToolOnly,
+            ),
+            (
+                r"C:\Profile\.local\share\containers\storage",
+                Deletability::Unknown,
+            ),
+        ] {
+            let at = rules.explain(Path::new(path), None);
+            assert_eq!(at.classification.deletability, expected_del, "{path}");
+        }
+        // Conditional / Deletable caches, versions & Mole-verified paths
+        for (path, expected_del) in [
+            (
+                r"C:\Profile\.local\share\claude\versions",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\.codex\packages\standalone",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\copilot\pkg\win32-x64",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\cursor-agent\versions",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Roaming\Trae\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Roaming\Qoder\CachedData",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Roaming\t3code-v2\Partitions\t3code-preview-1\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Zed\cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Microsoft\TypeScript",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Microsoft\vscode-cpptools",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\node-gyp\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\electron\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (r"C:\Profile\.pytest_cache", Deletability::Deletable),
+            (
+                r"C:\Profile\Local\pypoetry\Cache\artifacts",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\.cargo\registry\cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\.rustup\downloads",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\go\pkg\mod\cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Google\Chrome Beta\User Data\Default\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Microsoft\Office\16.0\Wef",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\SquirrelTemp",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Microsoft\DirectX Shader Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\VulkanCache",
+                Deletability::ConditionalDelete,
+            ),
+            (r"C:\NVIDIA\DisplayDriver", Deletability::ConditionalDelete),
+            (
+                r"C:\Profile\Local\Microsoft\Windows\WER\ReportArchive",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\Default\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\Steam\htmlcache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Local\JianyingPro\User Data\CEF\Cache\Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Roaming\discordptb\Code Cache",
+                Deletability::ConditionalDelete,
+            ),
+            (
+                r"C:\Profile\Roaming\vesktop\sessionData\GPUCache",
+                Deletability::ConditionalDelete,
+            ),
+        ] {
+            let at = rules.explain(Path::new(path), None);
+            assert_eq!(at.classification.deletability, expected_del, "{path}");
+        }
     }
 }

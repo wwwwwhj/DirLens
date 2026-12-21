@@ -1,31 +1,39 @@
 [package]
 name = "dir-lens"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
+default-run = "dir-lens"
+
+[lib]
+name = "dir_lens"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dir-lens"
+path = "src/main.rs"
+
+[[bin]]
+name = "dir-lens-cli"
+path = "src/bin/dir-lens-cli.rs"
 
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
-sha2 = "=0.10.9"
 tauri = { version = "=2.12.5", features = [] }
 tauri-plugin-dialog = "=2.7.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "=0.32.1", features = ["bundled"] }
-csv = "1"
+memchr = "2"
+rusqlite = { version = "=0.40.1", default-features = false, features = ["bundled", "backup", "cache", "fallible_uint"] }
 libloading = "0.9"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Foundation_Collections", "Management_Deployment", "ApplicationModel", "ApplicationModel_Core", "Storage", "Storage_Search"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Foundation_Collections", "Management_Deployment", "ApplicationModel", "Storage", "Storage_Search"] }
 
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
-
-# 重复大文件校验使用 SHA-256，在开发和测试构建中开启优化以加快校验速度。
-[profile.dev.package.sha2]
-opt-level = 3
 
 [profile.release]
 lto = "thin"

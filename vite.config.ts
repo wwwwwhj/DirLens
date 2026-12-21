@@ -10,7 +10,9 @@ export default defineConfig({
         // Shared Ant Design utilities must initialize before their consumers across chunks.
         strictExecutionOrder: true,
         codeSplitting: {groups: [
-          {name: 'vendor', test: /[/\\]node_modules[/\\]/, minSize: 100_000, maxSize: 800_000},
+          // 只对首屏共享依赖分组，避免把按需加载页面的 Table 拉回入口。
+          {name: 'react', test: /[/\\]node_modules[/\\](?:react|react-dom|scheduler|@tanstack)[/\\]/, priority: 10},
+          {name: 'controls', test: /[/\\]antd[/\\]es[/\\](?:select|modal)[/\\]/},
         ]},
       },
     },

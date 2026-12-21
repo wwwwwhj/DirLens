@@ -8,10 +8,11 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use windows::{
@@ -40,21 +41,40 @@ const FIELD_DATE_MODIFIED: u32 = 4;
 const FIELD_ATTRIBUTES: u32 = 6;
 const WAIT: Duration = Duration::from_secs(12);
 pub const FIRST_BATCH: u32 = 2048;
-pub const BATCH: u32 = 16384;
+// 采集时原始页、解析页和正在写入的页可能重叠。补算只持有一页，保持原来的文件预算。
+pub const BATCH: u32 = 8192;
+const ROLLUP_BATCH: u32 = 16384;
 type Reply = unsafe extern "system" fn(u32, WPARAM, LPARAM, u32) -> i32;
+
+static ACTIVE_WORKER: AtomicBool = AtomicBool::new(false);
 
 macro_rules! sdk {
     ($($name:ident: $ty:ty),+ $(,)?) => {
         #[allow(non_snake_case)]
         struct Sdk { _dll: Library, $( $name: $ty, )+ }
+        impl Drop for Sdk {
+            fn drop(&mut self) {
+                ACTIVE_WORKER.store(false, Ordering::Release);
+            }
+        }
         impl Sdk {
             fn load(path: &Path) -> Result<Self> {
                 if !path.is_absolute() || !path.is_file() { return Err(Error::new("sdk_missing", "应用资源缺少 Everything64.dll")); }
-                // Search dependencies only in System32 and the fixed directory containing this absolute DLL.
-                unsafe {
-                    let dll = Library::load_with_flags(path, 0x900).map_err(|e| Error::new("sdk_load", e.to_string()))?;
-                    Ok(Self { $( $name: *dll.get(concat!(stringify!($name), "\0").as_bytes()).map_err(|e| Error::new("sdk_load", e.to_string()))?, )+ _dll: dll })
+                if ACTIVE_WORKER.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                    return Err(Error::new("sdk_busy", "Everything SDK 工作线程已在运行"));
                 }
+                // Search dependencies only in System32 and the fixed directory containing this absolute DLL.
+                let loaded = unsafe {
+                    Library::load_with_flags(path, 0x900)
+                        .map_err(|e| Error::new("sdk_load", e.to_string()))
+                        .and_then(|dll| {
+                            Ok(Self { $( $name: *dll.get(concat!(stringify!($name), "\0").as_bytes()).map_err(|e| Error::new("sdk_load", e.to_string()))?, )+ _dll: dll })
+                        })
+                };
+                if loaded.is_err() {
+                    ACTIVE_WORKER.store(false, Ordering::Release);
+                }
+                loaded
             }
         }
     };
@@ -109,12 +129,15 @@ fn filetime_to_unix_ms(ft: [u32; 2]) -> Option<i64> {
 
 fn valid_reply(data: &[u8], max: u32) -> bool {
     let read = |offset: usize| -> Option<usize> {
-        Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
+        let end = offset.checked_add(4)?;
+        Some(u32::from_le_bytes(data.get(offset..end)?.try_into().ok()?) as usize)
     };
     let (Some(n), Some(flags)) = (read(4), read(12)) else {
         return false;
     };
-    let header = 20 + n * 8;
+    let Some(header) = n.checked_mul(8).and_then(|bytes| bytes.checked_add(20)) else {
+        return false;
+    };
     if n > max as usize
         || header > data.len()
         || flags & !(FULL_PATH | SIZE | DATE_MODIFIED | ATTRIBUTES) as usize != 0
@@ -122,8 +145,24 @@ fn valid_reply(data: &[u8], max: u32) -> bool {
     {
         return false;
     }
+    let extra = if flags & SIZE as usize != 0 {
+        8usize
+    } else {
+        0
+    } + if flags & DATE_MODIFIED as usize != 0 {
+        8
+    } else {
+        0
+    } + if flags & ATTRIBUTES as usize != 0 {
+        4
+    } else {
+        0
+    };
     (0..n).all(|i| {
-        let offset = read(24 + i * 8).unwrap_or(0);
+        let Some(ptr_offset) = i.checked_mul(8).and_then(|bytes| bytes.checked_add(24)) else {
+            return false;
+        };
+        let offset = read(ptr_offset).unwrap_or(0);
         if offset < header {
             return false;
         }
@@ -133,22 +172,22 @@ fn valid_reply(data: &[u8], max: u32) -> bool {
         if length == 0 || length > 32767 {
             return false;
         }
-        let end = offset + 4 + length * 2;
-        let extra = if flags & SIZE as usize != 0 { 8 } else { 0 }
-            + if flags & DATE_MODIFIED as usize != 0 {
-                8
-            } else {
-                0
-            }
-            + if flags & ATTRIBUTES as usize != 0 {
-                4
-            } else {
-                0
-            };
-        let Some(text) = data.get(offset + 4..end) else {
+        let Some(text_start) = offset.checked_add(4) else {
             return false;
         };
-        data.get(end..end + 2 + extra)
+        let Some(end) = length
+            .checked_mul(2)
+            .and_then(|bytes| text_start.checked_add(bytes))
+        else {
+            return false;
+        };
+        let Some(tail_end) = end.checked_add(2).and_then(|v| v.checked_add(extra)) else {
+            return false;
+        };
+        let Some(text) = data.get(text_start..end) else {
+            return false;
+        };
+        data.get(end..tail_end)
             .is_some_and(|rest| rest.starts_with(&[0, 0]))
             && text.as_chunks::<2>().0.iter().all(|c| *c != [0, 0])
     })
@@ -179,6 +218,8 @@ unsafe extern "system" fn window_proc(
             } else if unsafe { (active.reply)(msg, wparam, lparam, active.id) } != 0 {
                 REPLY_STATE.set(1);
                 return LRESULT(1);
+            } else {
+                REPLY_STATE.set(-1);
             }
         }
         return LRESULT(0);
@@ -271,6 +312,40 @@ struct Query {
     files: bool,
 }
 
+impl Query {
+    fn restrict_to_index(&mut self, indexed: impl Fn(u32) -> bool) -> Result<()> {
+        // 每次发送都核对索引，避免采集中途关闭某个字段后由 Everything 逐项回读磁盘。
+        let size = if self.files {
+            FIELD_FILE_SIZE
+        } else {
+            FIELD_FOLDER_SIZE
+        };
+        for (flag, field) in [
+            (SIZE, size),
+            (DATE_MODIFIED, FIELD_DATE_MODIFIED),
+            (ATTRIBUTES, FIELD_ATTRIBUTES),
+        ] {
+            if self.flags & flag != 0 && !indexed(field) {
+                self.flags &= !flag;
+            }
+        }
+        match self.sort {
+            SIZE_ASC | SIZE_DESC if self.flags & SIZE == 0 => Err(Error::new(
+                "file_size_unindexed",
+                "Everything 未开启文件大小索引",
+            )),
+            PATH_ASC if self.files && self.flags & SIZE == 0 => Err(Error::new(
+                "file_size_unindexed",
+                "Everything 文件大小索引不可用，已停止补算",
+            )),
+            DATE_MODIFIED_ASC | DATE_MODIFIED_DESC if self.flags & DATE_MODIFIED == 0 => Err(
+                Error::new("date_unindexed", "Everything 未开启修改日期索引"),
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn path_search(prefix: &str, path: &Path) -> Vec<u16> {
     prefix
         .encode_utf16()
@@ -280,12 +355,16 @@ fn path_search(prefix: &str, path: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn direct_file_search(path: &Path) -> Vec<u16> {
-    if !path.as_os_str().encode_wide().any(|unit| unit == 34) {
-        return path_search("file: case:parent:", path);
+fn direct_file_search_with_prefix(prefix: &str, path: &Path) -> Vec<u16> {
+    if !path
+        .as_os_str()
+        .encode_wide()
+        .any(|unit| matches!(unit, 34 | 42 | 63))
+    {
+        return path_search(&format!("{prefix}parent:"), path);
     }
     // Everything 1.4 treats ampersands literally and has no quote escape inside parent:"…".
-    let mut search: Vec<_> = "file: case:path:regex:\"^".encode_utf16().collect();
+    let mut search: Vec<_> = format!("{prefix}path:regex:\"^").encode_utf16().collect();
     for unit in path.as_os_str().encode_wide() {
         if unit == 34 {
             search.extend(r"\x22".encode_utf16());
@@ -300,29 +379,57 @@ fn direct_file_search(path: &Path) -> Vec<u16> {
     search
 }
 
+fn direct_file_search(path: &Path) -> Vec<u16> {
+    direct_file_search_with_prefix("file: case:", path)
+}
+
+fn subtree_path_with_sep(dir: &Path) -> PathBuf {
+    let raw = dir.as_os_str().to_string_lossy();
+    if raw.ends_with('\\') || raw.ends_with('/') {
+        dir.to_path_buf()
+    } else {
+        let mut os = OsString::from(dir.as_os_str());
+        os.push("\\");
+        PathBuf::from(os)
+    }
+}
+
 enum Request {
     Status(SyncSender<ProviderStatus>, Arc<AtomicBool>),
     Query {
         query: Query,
         cancel: Arc<AtomicBool>,
+        started: SyncSender<()>,
         reply: SyncSender<Result<Batch>>,
     },
 }
 #[derive(Clone)]
-pub struct Everything(SyncSender<Request>, Arc<AtomicBool>);
+pub struct Everything(
+    SyncSender<Request>,
+    Arc<AtomicBool>,
+    Arc<Mutex<Option<JoinHandle<()>>>>,
+);
 impl Everything {
     pub fn disconnected() -> Self {
         let (tx, _) = mpsc::sync_channel(1);
-        Self(tx, Arc::default())
+        Self(tx, Arc::default(), Arc::default())
     }
 
     pub fn spawn(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(4);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("everything-sdk2".into())
             .spawn(move || run(rx, path))
             .expect("spawn Everything worker");
-        Self(tx, Arc::default())
+        Self(tx, Arc::default(), Arc::new(Mutex::new(Some(handle))))
+    }
+
+    pub fn shutdown(self) {
+        let Everything(tx, _, handle) = self;
+        drop(tx);
+        if let Some(join) = handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = join.join();
+        }
     }
     pub fn status(&self) -> ProviderStatus {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -397,13 +504,82 @@ impl Everything {
             cancel,
         )
     }
-    pub fn largest_files(&self, root: &Path) -> Result<Batch> {
+    pub fn largest_files(
+        &self,
+        root: &Path,
+        date_modified: bool,
+        attributes: bool,
+    ) -> Result<Batch> {
         self.request(
             Query {
                 search: path_search("file: path:", root),
                 offset: 0,
                 max: 1000,
-                flags: FULL_PATH | SIZE | DATE_MODIFIED,
+                flags: FULL_PATH
+                    | SIZE
+                    | if date_modified { DATE_MODIFIED } else { 0 }
+                    | if attributes { ATTRIBUTES } else { 0 },
+                sort: SIZE_DESC,
+                files: true,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn query_direct_files_ext(
+        &self,
+        dir: &Path,
+        ext: &str,
+        max: u32,
+        date_modified: bool,
+        attributes: bool,
+    ) -> Result<Batch> {
+        let prefix = if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            format!("file: ext:{ext} ")
+        } else {
+            "file: ".to_owned()
+        };
+        let search = direct_file_search_with_prefix(&prefix, dir);
+        self.request(
+            Query {
+                search,
+                offset: 0,
+                max,
+                flags: FULL_PATH
+                    | SIZE
+                    | if date_modified { DATE_MODIFIED } else { 0 }
+                    | if attributes { ATTRIBUTES } else { 0 },
+                sort: SIZE_DESC,
+                files: true,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn query_subtree_files(
+        &self,
+        dir: &Path,
+        ext_filter: Option<&str>,
+        max: u32,
+        date_modified: bool,
+        attributes: bool,
+    ) -> Result<Batch> {
+        let bounded = subtree_path_with_sep(dir);
+        let search = match ext_filter {
+            Some(ext) if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                path_search(&format!("file: ext:{ext} path:"), &bounded)
+            }
+            _ => path_search("file: path:", &bounded),
+        };
+        self.request(
+            Query {
+                search,
+                offset: 0,
+                max,
+                flags: FULL_PATH
+                    | SIZE
+                    | if date_modified { DATE_MODIFIED } else { 0 }
+                    | if attributes { ATTRIBUTES } else { 0 },
                 sort: SIZE_DESC,
                 files: true,
             },
@@ -416,7 +592,7 @@ impl Everything {
             Query {
                 search: path_search("file: path:", Path::new(scope)),
                 offset,
-                max: BATCH,
+                max: ROLLUP_BATCH,
                 flags: FULL_PATH | SIZE,
                 sort: PATH_ASC,
                 files: true,
@@ -425,14 +601,29 @@ impl Everything {
         )
     }
     fn request(&self, query: Query, cancel: Arc<AtomicBool>) -> Result<Batch> {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(1);
         self.0
             .try_send(Request::Query {
                 query,
                 cancel: cancel.clone(),
+                started: started_tx,
                 reply: tx,
             })
             .map_err(|_| Error::new("provider_busy", "SDK 工作线程队列不可用"))?;
+        match started_rx.recv_timeout(WAIT) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                cancel.store(true, Ordering::Release);
+                return Err(Error::new(
+                    "provider_busy",
+                    "SDK 工作线程正忙，排队超时，请稍后重试",
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Error::new("provider_busy", "SDK 工作线程不可用"));
+            }
+        }
         rx.recv_timeout(WAIT * 2 + Duration::from_secs(2))
             .map_err(|_| {
                 cancel.store(true, Ordering::Release);
@@ -452,14 +643,15 @@ enum State {
     Faulted,
 }
 struct Worker {
-    sdk: Sdk,
     hwnd: HWND,
+    sdk: Sdk,
     sequence: u32,
     state: State,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         unsafe {
+            (self.sdk.Everything_Reset)();
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -467,15 +659,16 @@ impl Drop for Worker {
 fn run(rx: Receiver<Request>, path: PathBuf) {
     let mut worker = Sdk::load(&path).and_then(|sdk| {
         Ok(Worker {
-            sdk,
             hwnd: reply_window()?,
+            sdk,
             sequence: 0,
             state: State::Idle,
         })
     });
-    loop {
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(Request::Status(reply, pending)) => {
+    while let Ok(request) = rx.recv() {
+        pump();
+        match request {
+            Request::Status(reply, pending) => {
                 let status = match &worker {
                     Ok(w) => w.status(),
                     Err(e) => {
@@ -487,19 +680,27 @@ fn run(rx: Receiver<Request>, path: PathBuf) {
                 pending.store(false, Ordering::Release);
                 let _ = reply.send(status);
             }
-            Ok(Request::Query {
+            Request::Query {
                 query,
                 cancel,
+                started,
                 reply,
-            }) => {
+            } => {
+                let _ = started.send(());
                 let result = match &mut worker {
-                    Ok(w) => w.query(&query, &cancel, &rx),
+                    Ok(w) => {
+                        let mut query = query;
+                        query
+                            .restrict_to_index(|field| unsafe {
+                                (w.sdk.Everything_IsFileInfoIndexed)(field) != 0
+                                    && w.sdk_error() == 0
+                            })
+                            .and_then(|()| w.query(&query, &cancel))
+                    }
                     Err(e) => Err(e.clone()),
                 };
                 let _ = reply.send(result);
             }
-            Err(RecvTimeoutError::Timeout) => pump(),
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -511,6 +712,38 @@ fn pump() {
         }
     }
 }
+fn probe_ipc() -> std::result::Result<(), (&'static str, Error)> {
+    let Ok(client) =
+        (unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) })
+    else {
+        return Err((
+            "disconnected",
+            Error::new(
+                "ipc_unavailable",
+                "当前会话未找到默认实例。客户端、命名实例、Lite 或 IPC 设置均可能影响连接",
+            ),
+        ));
+    };
+    let live = unsafe {
+        SendMessageTimeoutW(
+            client,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            700,
+            None,
+        )
+    };
+    if live.0 == 0 {
+        return Err((
+            "unavailable",
+            Error::new("ipc_unavailable", "默认实例未响应 Win32 消息"),
+        ));
+    }
+    Ok(())
+}
+
 impl Worker {
     fn sdk_error(&self) -> u32 {
         unsafe { (self.sdk.Everything_GetLastError)() }
@@ -526,29 +759,9 @@ impl Worker {
             ));
             return status;
         }
-        let Ok(client) =
-            (unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) })
-        else {
-            status.state = "disconnected";
-            status.error = Some(Error::new(
-                "ipc_unavailable",
-                "当前会话未找到默认实例。客户端、命名实例、Lite 或 IPC 设置均可能影响连接",
-            ));
-            return status;
-        };
-        let live = unsafe {
-            SendMessageTimeoutW(
-                client,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                700,
-                None,
-            )
-        };
-        if live.0 == 0 {
-            status.error = Some(Error::new("ipc_unavailable", "默认实例未响应 Win32 消息"));
+        if let Err((state, err)) = probe_ipc() {
+            status.state = state;
+            status.error = Some(err);
             return status;
         }
         unsafe {
@@ -599,6 +812,7 @@ impl Worker {
         status
     }
     fn send(&mut self, query: &Query, cancelling: bool) -> Result<()> {
+        probe_ipc().map_err(|(_, e)| e)?;
         loop {
             let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }
                 .map_err(|_| Error::new("sdk_unconfirmed", "无法生成回复 ID"))?
@@ -639,7 +853,7 @@ impl Worker {
         }
         Ok(())
     }
-    fn wait(&self, cancel: Option<&AtomicBool>, rx: &Receiver<Request>) -> WaitResult {
+    fn wait(&self, cancel: Option<&AtomicBool>) -> WaitResult {
         let deadline = Instant::now() + WAIT;
         let id = match self.state {
             State::Querying(id) | State::Cancelling(id) => id,
@@ -656,19 +870,12 @@ impl Worker {
                 _ if Instant::now() >= deadline => return WaitResult::Timeout,
                 _ => {}
             }
-            // The queue may contain another query. Only the active worker consumes it after this exchange.
-            let _ = rx;
             unsafe {
                 MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }
-    fn query(
-        &mut self,
-        query: &Query,
-        cancel: &AtomicBool,
-        rx: &Receiver<Request>,
-    ) -> Result<Batch> {
+    fn query(&mut self, query: &Query, cancel: &AtomicBool) -> Result<Batch> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::new("cancelled_before_send", "查询尚未发送"));
         }
@@ -678,13 +885,13 @@ impl Worker {
         let sent = self.send(query, false);
         let result = match sent {
             Err(e) => Err(e),
-            Ok(()) => match self.wait(Some(cancel), rx) {
+            Ok(()) => match self.wait(Some(cancel)) {
                 WaitResult::Reply => self.copy(query, cancel),
                 WaitResult::Invalid => Err(Error::new("sdk_reply", "SDK2 回复格式或字段无效")),
                 reason => {
                     let outcome = self.send(&replacement_query(), true);
                     let confirmed = outcome.is_ok()
-                        && matches!(self.wait(None, rx), WaitResult::Reply)
+                        && matches!(self.wait(None), WaitResult::Reply)
                         && self.sdk_error() == 0;
                     if !confirmed {
                         self.state = State::Faulted;
@@ -792,7 +999,7 @@ fn replacement_query() -> Query {
         search: "folder:regex:^$".encode_utf16().chain([0]).collect(),
         offset: 0,
         max: 0,
-        flags: FULL_PATH | ATTRIBUTES,
+        flags: FULL_PATH,
         sort: PATH_ASC,
         files: false,
     }
@@ -850,6 +1057,33 @@ mod tests {
     }
 
     #[test]
+    fn missing_index_fields_are_never_requested_or_used_for_sorting() {
+        let mut query = Query {
+            flags: FULL_PATH | SIZE | DATE_MODIFIED | ATTRIBUTES,
+            ..replacement_query()
+        };
+        query
+            .restrict_to_index(|field| field == FIELD_FILE_SIZE)
+            .unwrap();
+        assert_eq!(query.flags, FULL_PATH);
+        query.files = true;
+        query.sort = NAME_ASC;
+        query.flags |= SIZE | DATE_MODIFIED | ATTRIBUTES;
+        query.restrict_to_index(|_| false).unwrap();
+        assert_eq!(query.flags, FULL_PATH);
+        for sort in [
+            SIZE_ASC,
+            SIZE_DESC,
+            DATE_MODIFIED_ASC,
+            DATE_MODIFIED_DESC,
+            PATH_ASC,
+        ] {
+            query.sort = sort;
+            assert!(query.restrict_to_index(|_| false).is_err());
+        }
+    }
+
+    #[test]
     fn parent_search_preserves_native_units_and_escapes_quotes() {
         let query = |path| String::from_utf16(&direct_file_search(Path::new(path))).unwrap();
         assert_eq!(query("C:\\"), "file: case:parent:\"C:\\\"\0");
@@ -868,14 +1102,25 @@ mod tests {
         assert!(direct_file_search(&path).ends_with(&[69, 58, 92, 0xd800, 34, 0]));
     }
 
+    // DLL 全局只有一个查询上下文，测试结束必须等待其线程真正释放。
+    static SDK_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     #[ignore = "requires a real Everything index with file sizes"]
     fn real_sdk_large_file_ranking() {
+        let _guard = SDK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
         let sdk = Everything::spawn(dll);
-        assert_eq!(sdk.status().state, "ready");
+        let status = sdk.status();
+        assert_eq!(status.state, "ready");
         let root = Path::new("C:\\");
-        let batch = sdk.largest_files(root).unwrap();
+        let batch = sdk
+            .largest_files(
+                root,
+                status.date_modified == Some(true),
+                status.attributes == Some(true),
+            )
+            .unwrap();
         assert!((1..=1000).contains(&batch.rows.len()));
         assert!(batch.rows.iter().all(|row| row.path.starts_with(root)));
         assert!(batch.rows[0].bytes.is_some_and(|size| size > 0));
@@ -885,11 +1130,13 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].bytes >= pair[1].bytes)
         );
+        sdk.shutdown();
     }
 
     #[test]
     #[ignore = "requires indexed C: and workspace paths in the real default Everything instance"]
     fn real_sdk_direct_file_queries() {
+        let _guard = SDK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
         let sdk = Everything::spawn(dll);
         let status = sdk.status();
@@ -959,11 +1206,13 @@ mod tests {
         let named = query(&dir, FileSort::NameAsc, 0, 2);
         assert_eq!(named.rows[0].name, "a.txt");
         assert_eq!(named.page_bytes.as_deref(), Some("20"));
+        sdk.shutdown();
     }
 
     #[test]
     #[ignore = "requires a controlled real Everything process on a Windows test desktop"]
     fn real_sdk_reports_controlled_state() {
+        let _guard = SDK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let expected = std::env::var("DIR_LENS_EXPECT_SDK_STATE")
             .or_else(|_| std::env::var("FOLDER_INSPECTOR_EXPECT_SDK_STATE"))
             .expect("set the expected SDK state");
@@ -1020,11 +1269,13 @@ mod tests {
             }
             _ => panic!("unsupported controlled state: {expected}"),
         }
+        sdk.shutdown();
     }
 
     #[test]
     #[ignore = "requires an actual default-instance Everything 1.4.1.859+ client in this Windows session"]
     fn real_sdk_queries_scopes_and_replaces_pending_reply() {
+        let _guard = SDK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/everything/Everything64.dll");
         let missing = Everything::spawn(dll.with_file_name("missing-sdk-for-test.dll")).status();
         assert_eq!(missing.state, "sdk_missing");
@@ -1096,14 +1347,13 @@ mod tests {
                 .iter()
                 .all(|r| in_scope("E:\\", &r.path) || r.path == Path::new("E:"))
         );
-        drop(sdk);
+        sdk.shutdown();
         let mut worker = Worker {
-            sdk: Sdk::load(&dll).unwrap(),
             hwnd: reply_window().unwrap(),
+            sdk: Sdk::load(&dll).unwrap(),
             sequence: 0,
             state: State::Idle,
         };
-        let (_, rx) = mpsc::sync_channel(1);
         let mut query = Query {
             search: path_search("folder: path:", Path::new("C:\\")),
             ..replacement_query()
@@ -1112,20 +1362,20 @@ mod tests {
         worker.send(&query, false).unwrap();
         let previous = worker.sequence;
         assert!(matches!(
-            worker.wait(Some(&AtomicBool::new(true)), &rx),
+            worker.wait(Some(&AtomicBool::new(true))),
             WaitResult::Cancelled
         ));
         let mut replacement = replacement_query();
         worker.send(&replacement, true).unwrap();
         assert_ne!(worker.sequence, previous);
-        assert!(matches!(worker.wait(None, &rx), WaitResult::Reply));
+        assert!(matches!(worker.wait(None), WaitResult::Reply));
         let active = AtomicBool::new(false);
         assert_eq!(worker.copy(&replacement, &active).unwrap().received, 0);
         query.max = 1;
-        let next = worker.query(&query, &active, &rx).unwrap();
+        let next = worker.query(&query, &active).unwrap();
         assert_eq!(next.received, 1);
         replacement.max = 1;
-        let empty = worker.query(&replacement, &active, &rx).unwrap();
+        let empty = worker.query(&replacement, &active).unwrap();
         assert_eq!(empty.total, 0);
         if let Some(root) = std::env::var_os("DIR_LENS_TEST_PATH")
             .or_else(|| std::env::var_os("FOLDER_INSPECTOR_TEST_PATH"))
@@ -1135,7 +1385,7 @@ mod tests {
             let root = PathBuf::from(root);
             query.search = path_search("folder: path:", &root);
             query.max = BATCH;
-            let result = worker.query(&query, &active, &rx).unwrap();
+            let result = worker.query(&query, &active).unwrap();
             assert!(result.rows.iter().any(|row| row.path == root));
         }
     }

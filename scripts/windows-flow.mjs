@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {mkdirSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {resolve, dirname, join} from 'node:path';
 import {once} from 'node:events';
@@ -17,13 +17,12 @@ if (!output.toLowerCase().startsWith(resolve('.work').toLowerCase() + '\\')) {
 mkdirSync(output);
 const home = join(output, 'app-data');
 mkdirSync(home);
-// 固定隔离配置，手动补算步骤不能与自动任务争用同一个快照。
+// 用旧版开启的计划验证升级后仍只响应手动操作。
 const settingsHome = mode === 'fixture' ? join(home, 'fixture-only') : home;
 if (settingsHome !== home) mkdirSync(settingsHome);
-const scheduled = mode === 'fixture' && process.argv.includes('--scheduled');
 writeFileSync(join(settingsHome, 'settings.json'), JSON.stringify({
-  theme: 'light', autoRollupSizes: false, showFiles: true, inspectorOpen: true,
-  schedule: scheduled ? {scope: 'C:\\', volumeId: 'fixture', enabledAt: Date.now() - 86400000, hours: 6} : null,
+  theme: 'light', autoRollupSizes: true, showFiles: true, inspectorOpen: true,
+  schedule: mode === 'fixture' ? {scope: 'C:\\', volumeId: 'fixture', enabledAt: Date.now() - 86400000, hours: 6} : null,
 }));
 const RESULT = join(output, 'flow.json');
 const test = {mode, fixtures: mode === 'fixture', results: {}, host: {node: process.version, platform: process.platform, arch: process.arch}};
@@ -93,6 +92,7 @@ const scope = 'C:\\';
 async function start() {
   const port = await heldPort();
   const start = performance.now();
+  const launched = Date.now();
   child = spawn(resolve(executable), mode === 'fixture' ? ['--fixture'] : [], {
     cwd: dirname(resolve(executable)), stdio: 'ignore', env: {...process.env, DIR_LENS_ACCEPTANCE_DIR: home,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`},
@@ -102,6 +102,7 @@ async function start() {
     const response = await fetch(`http://127.0.0.1:${port}/json/list`);
     return (await response.json()).find((e) => e.type === 'page' && e.webSocketDebuggerUrl);
   }, 'WebView2 未出现', 22_000);
+  const targetMs = Math.round(performance.now() - start);
   socket = new WebSocket(tab.webSocketDebuggerUrl);
   await once(socket, 'open');
   socket.addEventListener('message', (e) => {
@@ -111,16 +112,28 @@ async function start() {
   });
   await send('Runtime.enable');
   await until(() => js(() => Boolean(document.querySelector('.work-header [data-action=inventory]'))), '应用 UI 未出现');
-  return Math.round(performance.now() - start);
+  const buttonMs = Math.round(performance.now() - start);
+  const timing = await js(() => ({
+    timeOrigin: Math.round(performance.timeOrigin),
+    domMs: Math.round(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0),
+  }));
+  (test.results.launches ??= []).push({
+    targetMs, navigationMs: timing.timeOrigin - launched, domMs: timing.domMs, buttonMs,
+  });
+  return buttonMs;
 }
 async function stop() {
-  if (!child || child.exitCode !== null || child.signalCode) return;
-  const done = once(child, 'exit');
-  try {await send('Browser.close');} catch {}
-  await Promise.race([done, wait(1500)]);
-  if (child.exitCode === null && !child.signalCode) child.kill();
-  await done;
-  socket?.close();
+  try {
+    if (child && child.exitCode === null && !child.signalCode) {
+      const done = once(child, 'exit');
+      try {await send('Browser.close');} catch {}
+      await Promise.race([done, wait(1500)]);
+      if (child.exitCode === null && !child.signalCode) child.kill();
+      await done;
+    }
+  } finally {
+    socket?.close();
+  }
 }
 async function screenshot(name) {
   await wait(220);
@@ -156,32 +169,6 @@ async function interactPath(path, expand = false, selectOnly = false) {
     target.click();
     return true;
   }, path, expand, selectOnly));
-}
-async function report(snap, nodeId, format) {
-  const target = join(output, `验收报告.${format}`);
-  const reportIsVisible = () => js(() => [...document.querySelectorAll('.ant-modal-title')]
-    .some((title) => title.textContent === '导出目录报告' && title.checkVisibility({visibilityProperty: true})));
-  assert(await click('.report-button'));
-  await until(reportIsVisible, '报告格式对话框未打开');
-  const helper = spawn('pwsh', ['-NoProfile', '-File', resolve('scripts/windows-save-dialog.ps1'),
-    '-AppId', String(child.pid), '-Target', target], {stdio: 'inherit', windowsHide: true});
-  const finished = once(helper, 'exit');
-  assert(await click('.modal-actions button', format.toUpperCase()));
-  assert.deepEqual(await finished, [0, null]);
-  const contents = await until(() => {
-    const value = readFileSync(target, 'utf8');
-    return value.includes('Windows 验收备注') && value;
-  }, `${format} 报告未写入`);
-  if (format === 'json') {
-    const json = JSON.parse(contents);
-    assert.equal(json.metadata.snapshot.id, snap.id);
-    assert.equal(json.directories[0].directory.id, nodeId);
-    assert.equal(json.directories[0].directory.attribution.systemScope, 'system_core');
-    assert.equal(json.directories[0].annotation.annotation.note, 'Windows 验收备注');
-  } else {
-    assert(contents.includes('报告元数据 JSON') && contents.includes('可删除性'));
-  }
-  await until(async () => !(await reportIsVisible()), '报告对话框未关闭');
 }
 const waitJob = (id, maximum = 110_000) => until(async () => {
   const job = await status(id);
@@ -223,18 +210,26 @@ try {
   }
   test.results.drives = drives.length;
   assert.equal(await theme(), 'light');
-  if (!scheduled) assert(await until(() => click('[data-action="inventory"]'), '采集按钮未启用'));
-  else test.results.scheduled = true;
+  if (mode === 'fixture') {
+    // 旧版会在启动 5 秒后检查过期计划，等到这个时间点之后再确认没有采集。
+    await wait(6000);
+    assert.deepEqual(await invoke('list_snapshots', {scope}), []);
+  }
+  assert(await until(() => click('[data-action="inventory"]'), '采集按钮未启用'));
   const first = performance.now();
   await waitTree();
   test.results.firstDirectoryInUiMs = Math.round(performance.now() - first);
   let number = 1;
-  const job = await waitJob(number);
+  // 真实索引规模随机器变化，单独给全量采集留出时间，取消和交互仍使用原时限。
+  const job = await waitJob(number, mode === 'real' ? 600_000 : undefined);
   assert.equal(job.state, 'complete', JSON.stringify(job));
   let snap = await latest();
   assert(snap.count > 0);
   if (mode === 'fixture') assert.equal(snap.count, 100_000);
   test.results.snapshot = {count: snap.count, elapsedMs: snap.finished - snap.started};
+  test.results.firstBatchMs = job.firstBatchMs;
+  test.results.jobMs = job.finished - job.started;
+  test.results.providerTotal = job.listedTotal;
   if (mode === 'real') {
     const usage = await invoke('get_app_data_status');
     const purposes = await invoke('get_summary', {snapshotId: snap.id, software: false});
@@ -355,7 +350,8 @@ try {
     await screenshot('fixture-tree-light.png');
   }
   assert(await click('.panel-toggle'));
-  await until(() => js(() => document.querySelector('#details')?.hidden), '详情面板未关闭');
+  await until(() => js(() => !document.querySelector('#details:not([hidden])') &&
+    document.querySelector('.inspector-shell')?.inert && document.querySelector('.panel-toggle')?.getAttribute('aria-pressed') === 'false'), '详情面板未关闭');
   assert(await click('.panel-toggle'));
   assert(await setTheme());
   await until(async () => await theme() === 'dark', '深色模式未启用');
@@ -400,21 +396,58 @@ try {
   }
 
   const find = mode === 'fixture' ? '合成测试目录 099999' : 'Windows';
+  // 在页面内另记输入到结果的时间，保留原来的轮询断言和端到端计时，便于对照旧记录。
+  await js((term) => {
+    document.querySelector('input[aria-label="搜索目录"]').addEventListener('input', () => {
+      performance.mark('search-input');
+      const watch = new MutationObserver(() => {
+        const names = [...document.querySelectorAll('[role="grid"] .row-name')];
+        if (names.length && names.every((el) => el.title.toLowerCase().includes(term.toLowerCase()))) {
+          performance.mark('search-results');
+          watch.disconnect();
+        }
+      });
+      watch.observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['role', 'title']});
+    }, {once: true});
+  }, find);
   const filterAt = performance.now();
   assert(await fill('input[aria-label="搜索目录"]', find));
   await until(() => js((term) => {
     const names = [...document.querySelectorAll('[role="grid"] .row-name')];
-    return names.length > 0 && names.every((el) => el.title.includes(term));
+    // 快照保存小写搜索键，界面标题保留原始路径大小写。
+    return names.length > 0 && names.every((el) => el.title.toLowerCase().includes(term.toLowerCase()));
   }, find), '搜索未切换到扁平结果');
   test.results.filterUiMs = Math.round(performance.now() - filterAt);
+  test.results.search = await js(() => {
+    const start = performance.getEntriesByName('search-input')[0].startTime;
+    const end = performance.getEntriesByName('search-results')[0].startTime;
+    const request = performance.getEntriesByType('resource').find((r) =>
+      r.startTime >= start && r.startTime <= end && r.name.includes('query_directories'));
+    return {domMs: Math.round(end - start), requestStartMs: request ? Math.round(request.startTime - start) : null,
+      requestMs: request ? Math.round(request.duration) : null};
+  });
   assert(await click('.clear-filter'));
   await waitTree();
+  // 输入法组词期间保留目录树。上屏后才执行搜索，清空时还原树和原来的展开状态。
+  const compose = (type) => js((type) => {
+    document.querySelector('input[aria-label="搜索目录"]').dispatchEvent(new CompositionEvent(type, {bubbles: true}));
+  }, type);
+  await compose('compositionstart');
+  assert(await fill('input[aria-label="搜索目录"]', find));
+  await wait(220);
+  assert(await js(() => Boolean(document.querySelector('[role="treegrid"] .row-name'))), '组词时提前搜索');
+  await compose('compositionend');
+  await until(() => js((term) => [...document.querySelectorAll('[role="grid"] .row-name')]
+    .some((el) => el.title.toLowerCase().includes(term.toLowerCase())), find), '组词上屏后未搜索');
+  assert(await fill('input[aria-label="搜索目录"]', ''));
+  await waitTree();
+  test.results.compositionSearch = true;
   assert(await click('.collapse-all') || await waitTree());
   await interactPath(branch.path);
   await until(() => js(() => Boolean(document.querySelector('#note-text'))), '目录标注未显示');
   assert((await text('.explanations')).includes('维护建议'));
   for (const command of ['build_cleanup_plan', 'confirm_cleanup_plan', 'execute_cleanup_plan',
-    'get_cleanup_result', 'delete', 'delete_path', 'run_shell']) {
+    'get_cleanup_result', 'delete', 'delete_path', 'run_shell', 'export_report', 'list_unexplained_software_groups']) {
     await assert.rejects(invoke(command), /not found|not allowed|denied|unknown/i);
   }
   await assert.rejects(invoke('remove_snapshot', {snapshotId: snap.id, revision: snap.revision}), /snapshot_stale/);
@@ -449,9 +482,6 @@ try {
   assert(fresh.revision > snap.revision);
   await assert.rejects(page(snap, view), /snapshot_stale/);
   if (mode === 'real') {
-    await report(fresh, branch.id, 'json');
-    await report(fresh, branch.id, 'csv');
-    test.results.reports = ['JSON', 'CSV'];
     assert(await setTheme());
   }
 
@@ -495,6 +525,11 @@ try {
     assert(await click('main .ant-checkbox-wrapper', '仅看同大小候选'));
     await until(async () => (await text('main .ant-table-tbody')).includes('b.bin'), '同大小候选缺失');
     await screenshot('fixture-files.png');
+    assert(await click('main .ant-segmented-item-label', '空间洞察'));
+    await until(() => js(() => document.querySelectorAll('.regret-tier-card').length === 4 &&
+      document.querySelector('.insights-view')?.textContent.includes('example-sdk-setup.msi')), '未展示四级洞察和安装包候选');
+    const insights = await text('.insights-view');
+    assert(insights.includes('扩展名匹配') && !insights.includes('零后悔'));
     test.results.explore = true;
     await send('Emulation.setDeviceMetricsOverride', {width: 760, height: 580, deviceScaleFactor: 1, mobile: false});
     assert(await click('.settings-trigger'));
@@ -520,8 +555,9 @@ try {
     await until(async () => (await text('.ant-modal-body')).includes('快照中没有识别到'), '未展示项目汇总');
     assert(await click('.ant-modal-close'));
     assert(await click('.settings-trigger'));
-    await until(() => js(() => Boolean(document.querySelector('[aria-label="定期快照"]'))), '定期快照设置未显示');
-    if (scheduled) assert.equal((await invoke('get_settings')).schedule.hours, 6);
+    await until(() => js(() => Boolean(document.querySelector('#scan-settings'))), '采集设置未显示');
+    const settings = await invoke('get_settings');
+    assert.equal('schedule' in settings || 'autoRollupSizes' in settings, false);
   }
   assert.deepEqual(errors, []);
   test.results.restart = {theme: 'dark', annotationPreserved: true};

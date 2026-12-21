@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {Button, Checkbox, Input, Segmented, Select, Table} from 'antd';
 import {useQuery} from '@tanstack/react-query';
 import {api, branchView, type Directory, type Snapshot, type Unit} from './ipc';
-import {date, errorText, formatBytes, shortDate, zh} from './zh';
+import {date, decodeAttributeFlags, errorText, formatBytes, shortDate, zh} from './zh';
 
 type Props = {
   snapshot: Snapshot; snapshots: Snapshot[]; unit: Unit; active: boolean;
@@ -15,15 +15,17 @@ type Tile = {id: string; name: string; size: number; label: string; color: numbe
 function partition(items: Tile[], x = 0, y = 0, w = 100, h = 100): (Tile & {
   x: number; y: number; w: number; h: number;
 })[] {
-  if (!items.length) return [];
-  if (items.length === 1) return [{...items[0], x, y, w, h}];
-  const total = items.reduce((sum, item) => sum + item.size, 0);
-  let split = 1, sum = items[0].size;
-  while (split < items.length - 1 && sum + items[split].size / 2 < total / 2) {
-    sum += items[split++].size;
+  const positive = items.filter((item) => item.size > 0);
+  if (!positive.length) return [];
+  if (positive.length === 1) return [{...positive[0], x, y, w, h}];
+  const total = positive.reduce((sum, item) => sum + item.size, 0);
+  if (total <= 0) return [];
+  let split = 1, sum = positive[0].size;
+  while (split < positive.length - 1 && sum + positive[split].size / 2 < total / 2) {
+    sum += positive[split++].size;
   }
   const fraction = sum / total;
-  const left = items.slice(0, split), right = items.slice(split);
+  const left = positive.slice(0, split), right = positive.slice(split);
   if (w * 2 > h) {
     const cut = w * fraction;
     return [...partition(left, x, y, cut, h), ...partition(right, x + cut, y, w - cut, h)];
@@ -34,8 +36,9 @@ function partition(items: Tile[], x = 0, y = 0, w = 100, h = 100): (Tile & {
 
 export function AreaMap({items, select, selected}: {items: Tile[]; select: (id: string) => void; selected?: string}) {
   const list = useRef<HTMLDivElement>(null);
-  const sum = items.reduce((total, item) => total + item.size, 0);
-  const share = (size: number) => size / sum < 0.001 ? '<0.1%' : (size / sum * 100).toFixed(1) + '%';
+  const validItems = items.filter((item) => item.size > 0);
+  const sum = validItems.reduce((total, item) => total + item.size, 0);
+  const share = (size: number) => sum <= 0 ? '--' : size / sum < 0.001 ? '<0.1%' : (size / sum * 100).toFixed(1) + '%';
   useEffect(() => {
     const row = list.current?.querySelector<HTMLElement>('[aria-pressed=true]');
     if (row && list.current) {
@@ -45,7 +48,7 @@ export function AreaMap({items, select, selected}: {items: Tile[]; select: (id: 
     }
   }, [selected]);
   return <div className="area-layout">
-    <div className="area-map">{partition(items).map(item =>
+    <div className="area-map">{partition(validItems).map(item =>
       <button key={item.id} title={item.name + ' · ' + item.label} aria-label={item.name + ' · ' + item.label}
         aria-pressed={selected === undefined ? undefined : selected === item.id}
         onClick={() => select(item.id)} style={{left: item.x + '%', top: item.y + '%', width: item.w + '%',
@@ -53,8 +56,8 @@ export function AreaMap({items, select, selected}: {items: Tile[]; select: (id: 
         <strong>{item.name}</strong><span>{item.label} · {share(item.size)}</span>
       </button>)}</div>
     <div className="area-ranking">
-      <div className="area-caption"><strong>图中占比</strong><span>{items.length} 项</span></div>
-      <div className="area-rows" ref={list}>{items.map(item =>
+      <div className="area-caption"><strong>图中占比</strong><span>{validItems.length} 项</span></div>
+      <div className="area-rows" ref={list}>{validItems.map(item =>
         <button key={item.id} title={item.name} onClick={() => select(item.id)}
           aria-pressed={selected === undefined ? undefined : selected === item.id}>
           <i style={{background: 'hsl(' + item.color + ' 46% 40%)'}} />
@@ -131,7 +134,7 @@ function DirectoryMap({snapshot, snapshots, unit, directory}: Props) {
         '本层没有可绘制的子目录。若大小未知，可补算目录大小。'}
     {focus && <>
       <div className="analysis-line">
-        <Select aria-label="选中目录" showSearch optionFilterProp="label" value={focus.id} onChange={choose}
+        <Select aria-label="选中目录" showSearch={{optionFilterProp: 'label'}} value={focus.id} onChange={choose}
           options={rows.map(row => ({value: row.id, label: row.name}))} />
         <strong>{focus.sizeState === 'partial' && '≥ '}{formatBytes(focus.bytes, unit)}</strong>
         <Button disabled={!focus.hasChildren} onClick={() => {setTrail([...trail, focus]); choose(undefined);}}>进入子目录</Button>
@@ -159,13 +162,6 @@ function LargeFiles({snapshot, unit, active, directory}: Props) {
   const located = parent.data;
   const [term, search] = useState('');
   const [type, filter] = useState('全部类型');
-  const [selected, select] = useState<string[]>([]);
-  const [progress, setProgress] = useState<number>();
-  const [result, setResult] = useState('');
-  const running = useRef(false);
-  useEffect(() => () => {
-    if (running.current) void api.cancelCompare().catch(() => {});
-  }, []);
   const [groupBytes, pickGroup] = useState<string>();
   const [same, toggle] = useState(false);
   const live = snapshot.current && !!snapshot.volumeId;
@@ -173,81 +169,39 @@ function LargeFiles({snapshot, unit, active, directory}: Props) {
     enabled: live && !active, queryFn: () => api.largeFiles(snapshot.id)});
   if (!live) return <p>文件来自实时索引，请切换到当前完整快照。</p>;
   const counts = new Map<string, number>();
-  const files = (query.data ?? []).map(([path, bytes, modified]) => {
+  const files = (query.data ?? []).map(({path, bytes, modified, attributes}) => {
     counts.set(bytes, (counts.get(bytes) ?? 0) + 1);
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
     const kind = types.find(([, list]) => list.split(' ').includes(ext))?.[0] ?? '其他';
-    return {path, bytes, modified, kind};
+    return {path, bytes, modified, attributes, kind, badges: decodeAttributeFlags(attributes).badges};
   });
   const groups = [...counts].filter(([, count]) => count > 1);
   const rows = files.filter(file => (!same || !groupBytes || file.bytes === groupBytes) && (type === '全部类型' || file.kind === type) &&
     (!same || counts.get(file.bytes)! > 1) && file.path.toLowerCase().includes(term.trim().toLowerCase()));
-  const size = files.find(file => file.path === selected[0])?.bytes;
-  const checking = progress !== undefined;
-  const changeSelection = (paths: string[]) => {
-    setResult('');
-    select(paths);
-  };
-  const verify = async () => {
-    if (running.current || !size || selected.length !== 2) return;
-    running.current = true;
-    setResult('');
-    setProgress(0);
-    try {
-      const verdict = await api.compareFiles(snapshot.id, selected, size, percent => {
-        if (running.current) setProgress(percent);
-      });
-      setResult({
-        identical: '内容相同 · 两个独立文件，SHA-256 一致',
-        different: '文件大小相同，内容不同',
-        hard_link: '同一文件的硬链接，不计为重复副本',
-      }[verdict]);
-    } catch (error) {
-      setResult(errorText(error));
-    } finally {
-      running.current = false;
-      setProgress(undefined);
-    }
-  };
   return <>
     <div className="analysis-line">
       <Input aria-label="搜索文件路径" allowClear placeholder="搜索文件路径" value={term} onChange={e => search(e.target.value)} />
       <Select aria-label="文件类型" value={type} onChange={filter} options={['全部类型', ...types.map(t => t[0]), '其他'].map(value => ({value}))} />
       <Checkbox aria-label="仅看同大小候选" checked={same} onChange={e => {toggle(e.target.checked); pickGroup(undefined);}}>仅看同大小候选</Checkbox>
-      {same && <Select aria-label="同大小候选分组" value={groupBytes} disabled={checking} allowClear
-        placeholder={`全部候选 · ${groups.length} 组`} onChange={value => {pickGroup(value); changeSelection([]);}}
+      {same && <Select aria-label="同大小候选分组" value={groupBytes} allowClear
+        placeholder={`全部候选 · ${groups.length} 组`} onChange={pickGroup}
         options={groups.map(([bytes, total]) => ({value: bytes, label: `${formatBytes(bytes, 'B')} · ${total} 项`}))} />}
-      <Button disabled={active || checking} loading={query.isFetching} onClick={() => {
-        changeSelection([]); pickGroup(undefined); setParentPath(''); void query.refetch();
+      <Button disabled={active} loading={query.isFetching} onClick={() => {
+        pickGroup(undefined); setParentPath(''); void query.refetch();
       }}>刷新索引结果</Button>
     </div>
-    <span className="secondary">当前索引返回 {files.length} 项（最多 1,000 项），匹配 {rows.length} 项。仅展示已知正值。同大小按筛选前的列表统计。勾选两个同大小文件可校验。</span>
-    {selected.length > 0 && <section className="compare-files">
-      {selected.map(path => <div className="analysis-path" key={path}>{path}</div>)}
-      <div className="analysis-line">
-        {checking ? <Button onClick={() => void api.cancelCompare().catch(error => setResult(errorText(error)))}>
-          停止校验 · {progress}%
-        </Button> : <>
-          <Button type="primary" disabled={active || selected.length !== 2 || !size || snapshot.volumeId === 'fixture'}
-            onClick={verify}>校验文件内容</Button>
-          <Button onClick={() => changeSelection([])}>清空选择</Button>
-        </>}
-        <strong role="status">{result}</strong>
-      </div>
-      <span className="secondary">仅支持真实本地卷。校验会先排除硬链接，最多读取两个文件的全部内容，期间可能阻止写入或替换。离开页面将停止校验。</span>
-    </section>}
+    <span className="secondary">当前索引返回 {files.length} 项（最多 1,000 项），匹配 {rows.length} 项。仅展示已知正值。同大小按筛选前的列表统计。大小相同仅供筛选，无法据此判断内容是否重复。</span>
     {parentPath && <div className="analysis-line">
       <span className="analysis-path">{parentPath}</span>
-      {parent.isPending ? '正在定位…' : located && located.path === parentPath ?
+      {parent.isPending ? '正在定位…' : parent.error ? <>
+        <span role="alert">{errorText(parent.error)}</span>
+        <Button size="small" onClick={() => void parent.refetch()}>重试</Button>
+      </> : located && located.path.toLowerCase() === parentPath.toLowerCase() ?
         <Button onClick={() => directory(located.id)}>在目录树定位</Button> : '快照中未找到精确匹配的父目录'}
       <Button onClick={() => setParentPath('')}>关闭</Button>
     </div>}
-    {query.error ? errorText(query.error) : active ? '任务结束后可查看文件。' :
+    {query.error ? <div className="notice" role="alert">{errorText(query.error)}</div> : active ? '任务结束后可查看文件。' :
       <Table className="file-list" tableLayout="fixed" size="small" loading={query.isFetching} rowKey="path" dataSource={rows} pagination={{pageSize: 15, showSizeChanger: false}}
-        rowSelection={{selectedRowKeys: selected, preserveSelectedRowKeys: true, hideSelectAll: true,
-          onChange: keys => changeSelection(keys.map(String)),
-          getCheckboxProps: row => ({'aria-label': '选择文件 ' + row.path, disabled: checking || active || counts.get(row.bytes) === 1 ||
-            (!selected.includes(row.path) && (selected.length === 2 || (!!size && size !== row.bytes)))})}}
         locale={{emptyText: '没有匹配文件，请检查筛选条件和 Everything 文件大小索引。'}}
         columns={[
           {title: '文件与所在目录', dataIndex: 'path', render: (path: string) => {
@@ -258,7 +212,12 @@ function LargeFiles({snapshot, unit, active, directory}: Props) {
               <button className="analysis-path file-path-link" title={path} onClick={() => setParentPath(parent)}>{content}</button> :
               <span className="analysis-path" title={path}>{content}</span>;
           }},
-          {title: '类型', dataIndex: 'kind', width: 105},
+          {title: '类型', width: 138, render: (_, row) => (
+            <div className="large-file-kind">
+              <span>{row.kind}</span>
+              {row.badges.map((b) => <span key={b.label} className="pill" data-tone={b.tone} title={b.title}>{b.label}</span>)}
+            </div>
+          )},
           {title: '逻辑大小', width: 108, render: (_, row) => formatBytes(row.bytes, unit)},
           {title: '修改日期', width: 100, render: (_, row) => (
             <span className="numbers" title={row.modified !== null ? date(row.modified) : undefined}>
@@ -319,7 +278,6 @@ function SoftwareAnalysis({snapshot, snapshots, software, unit, active, refresh,
           {title: '逻辑大小', render: (_, row) => formatBytes(row[3], unit)},
           {title: '核对提示', render: (_, [id]) => {
             const evidence = [
-              data.localPrograms[id]?.length && '本机程序',
               hints.data?.processes.includes(id) && '同名进程',
               hints.data?.services.includes(id) && '同名服务或驱动登记',
             ].filter(Boolean);
@@ -330,11 +288,259 @@ function SoftwareAnalysis({snapshot, snapshots, software, unit, active, refresh,
   </>;
 }
 
+function StorageInsightsView({snapshot, unit, active, directory}: Props) {
+  const [selectedTier, setSelectedTier] = useState<string>('tier1_offline_rebuildable');
+  const [copyState, setCopyState] = useState<{cmd: string; ok: boolean} | null>(null);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  const query = useQuery({
+    queryKey: ['storage-insights', snapshot.id, snapshot.revision],
+    enabled: !active,
+    queryFn: () => api.storageInsights(snapshot.id),
+  });
+  const copyCommand = async (cmd: string) => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopyState({cmd, ok: true});
+    } catch {
+      setCopyState({cmd, ok: false});
+    }
+    copyTimer.current = window.setTimeout(() => {
+      setCopyState((prev) => prev?.cmd === cmd ? null : prev);
+      copyTimer.current = null;
+    }, 1800);
+  };
+  if (active) return <p>任务结束后可生成空间洞察。</p>;
+  if (query.error) return <p role="alert">{errorText(query.error)} <Button onClick={() => void query.refetch()}>重试</Button></p>;
+  if (query.isPending || !query.data) return <p>正在生成清理优先级与空间洞察…</p>;
+  const data = query.data;
+  const installers = data.oldInstallers;
+  const downloads = data.oldDownloads;
+  const installersChecked = installers.status === 'complete' || installers.status === 'partial';
+  const downloadsChecked = downloads.status === 'complete' || downloads.status === 'partial';
+  const uncheckedTier = (rank: number) => rank === 3 && !installersChecked && !downloadsChecked;
+  const partialTier = (rank: number) => rank === 3 &&
+    (installers.status !== 'complete' || downloads.status !== 'complete');
+  const activeTier = data.regretTiers.find((t) => t.id === selectedTier) ?? data.regretTiers[0];
+
+  return <div className="insights-view">
+    <div className="analysis-line">
+      <span className="secondary">
+        以下均为索引逻辑大小，实际可释放空间可能更小。请先核对风险和维护条件，应用不会自动执行命令。
+      </span>
+      <Button loading={query.isFetching} onClick={() => void query.refetch()}>刷新洞察</Button>
+    </div>
+    {data.warnings.length > 0 && (
+      <div className="notice" role="status">
+        {data.warnings.map((w) => <p key={w}>{w}</p>)}
+      </div>
+    )}
+    <section className="insights-section" aria-label="按后悔成本分级">
+      <h3>清理优先级分层（按后悔成本）</h3>
+      <div className="regret-tiers">
+        {data.regretTiers.map((tier) => (
+          <button
+            type="button"
+            key={tier.id}
+            className="regret-tier-card"
+            aria-pressed={activeTier?.id === tier.id}
+            onClick={() => setSelectedTier(tier.id)}
+          >
+            <div className="regret-tier-head">
+              <span className="pill" data-tone={`tier-${tier.rank}`}>第 {tier.rank} 级</span>
+              <strong className="numbers">
+                {tier.knownBytes !== null && (partialTier(tier.rank) || tier.missingSizeCount > 0) && '≥ '}
+                {tier.knownBytes !== null ? formatBytes(tier.knownBytes, unit) : '--'}
+              </strong>
+            </div>
+            <div className="regret-tier-title">{tier.title.replace(/^第 \d 级 · /, '')}</div>
+            <small className="secondary">{uncheckedTier(tier.rank) ? '暂无检查结果' :
+              (partialTier(tier.rank) ? '部分结果 · ' : '') + tier.itemCount + ' 项'}{tier.missingSizeCount > 0 ? `（${tier.missingSizeCount} 项大小未知）` : ''}</small>
+          </button>
+        ))}
+      </div>
+      {activeTier && (
+        <div className="tier-detail-panel">
+          <div className="tier-detail-head">
+            <div>
+              <strong>{activeTier.title}</strong>
+              <p className="secondary">{activeTier.description}</p>
+            </div>
+            <span className="numbers">{uncheckedTier(activeTier.rank) ? '未完成' : activeTier.itemCount + ' 项'}</span>
+          </div>
+          {activeTier.items.length === 0 ? (
+            <p className="secondary">{partialTier(activeTier.rank) ? '下载检查未完成，详情见下方。' :
+              '当前层级在本次快照中没有命中的项目。'}</p>
+          ) : (
+            <div className="insight-entry-list">
+              {activeTier.items.map((item) => {
+                const badges = decodeAttributeFlags(item.attributes.raw).badges;
+                return (
+                  <div className="insight-entry-row" key={`${item.path}:${item.nodeId ?? 'file'}`}>
+                    <div className="insight-entry-main">
+                      <div className="insight-entry-title">
+                        <strong>{item.name}</strong>
+                        <span className="pill" data-tone={item.deletability}>{zh.deletability[item.deletability]}</span>
+                        <span className="secondary">风险{zh.riskLevel[item.riskLevel]}</span>
+                        {badges.map((b) => <span key={b.label} className="pill" data-tone={b.tone} title={b.title}>{b.label}</span>)}
+                      </div>
+                      <code className="path">{item.path}</code>
+                      <small className="secondary">{item.reason}</small>
+                      {item.precondition && <small>{item.precondition}</small>}
+                      {item.commands.length > 0 && (
+                        <div className="insight-commands">
+                          {item.commands.slice(0, 2).map((cmd) => (
+                            <div key={cmd.command}>
+                              <small>{cmd.note}</small>
+                              <Button size="small" onClick={() => void copyCommand(cmd.command)}>
+                              {copyState?.cmd === cmd.command
+                                ? (copyState.ok ? `已复制 ${cmd.command}` : '复制失败')
+                                : `复制: ${cmd.command}`}
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="insight-entry-side">
+                      <strong className="numbers">{item.sizeState === 'partial' && '≥ '}{item.bytes !== null ? formatBytes(item.bytes, unit) : '--'}</strong>
+                      {item.nodeId !== null && (
+                        <Button size="small" onClick={() => directory(item.nodeId!)}>定位到目录树</Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+
+    <section className="insights-section" aria-label="静默吃盘热点">
+      <h3>静默吃盘热点</h3>
+      {data.hotspots.length === 0 ? (
+        <p className="secondary">当前驱动器快照中未检测到常见热点目录。</p>
+      ) : (
+        <div className="hotspot-cards">
+          {data.hotspots.map((card) => {
+            const badges = decodeAttributeFlags(card.attributes.raw).badges;
+            return (
+              <article className="hotspot-card" key={card.id}>
+                <div className="hotspot-head">
+                  <span className="pill" data-tone="system_component">{card.category}</span>
+                  <strong className="numbers">{card.sizeState === 'partial' && '≥ '}{card.bytes !== null ? formatBytes(card.bytes, unit) : '--'}</strong>
+                </div>
+                <h4>{card.title}</h4>
+                <code className="path">{card.path}</code>
+                <p className="secondary">{card.note}</p>
+                <div className="hotspot-actions">
+                  {badges.map((b) => <span key={b.label} className="pill" data-tone={b.tone} title={b.title}>{b.label}</span>)}
+                  {card.commands[0] && (
+                    <div>
+                    <small>{card.commands[0].note}</small>
+                    <Button size="small" onClick={() => void copyCommand(card.commands[0].command)}>
+                      {copyState?.cmd === card.commands[0].command
+                        ? (copyState.ok ? '已复制命令' : '复制失败')
+                        : `复制 ${card.commands[0].command}`}
+                    </Button>
+                    </div>
+                  )}
+                  {card.nodeId !== null && (
+                    <Button size="small" onClick={() => directory(card.nodeId!)}>在目录树定位</Button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+
+    <section className="insights-section" aria-label="老旧安装包与历史下载体检">
+      <div className="insights-split">
+        <div className="insights-panel">
+          <div className="tier-detail-head">
+            <h3>.msi 候选（≥ {installers.minAgeDays} 天未修改）</h3>
+            <strong className="numbers">{installersChecked ?
+              (installers.status === 'partial' ? '≥ ' : '') + formatBytes(installers.totalBytes, unit) : '--'}</strong>
+          </div>
+          <p className="secondary">仅按 Everything 索引匹配，未读取文件头。{installers.excludedExeNote}</p>
+          {installers.status === 'partial' && <p role="status">{installers.truncated ?
+            '已达到查询或候选上限，仅显示部分结果。' : '索引字段不完整，仅显示已知项。'}</p>}
+          {!installersChecked ? <p role="status">{installers.status === 'failed' ? '检查失败，请刷新洞察重试。' : '本次未检查安装包。'}</p> :
+            installers.items.length === 0 ? (
+            <p className="secondary">{installers.status === 'complete' ? '未检测到符合条件的 .msi 文件。' : '已知范围内暂无候选。'}</p>
+          ) : (
+            <Table
+              size="small"
+              rowKey="path"
+              pagination={{pageSize: 8, showSizeChanger: false}}
+              dataSource={data.oldInstallers.items}
+              columns={[
+                {title: '安装包', dataIndex: 'name', render: (name: string, row) => (
+                  <div className="growth-name">
+                    <strong>{name}</strong>
+                    <small className="secondary">{row.msiVerified ? '已核验 OLE 安装包头' : '扩展名匹配'}</small>
+                  </div>
+                )},
+                {title: '未改天数', width: 88, render: (_, row) => <span className="numbers">{row.ageDays} 天</span>},
+                {title: '逻辑大小', width: 102, render: (_, row) => <span className="numbers">{formatBytes(row.bytes, unit)}</span>},
+              ]}
+            />
+          )}
+        </div>
+        <div className="insights-panel">
+          <div className="tier-detail-head">
+            <h3>90 天以上历史下载</h3>
+            <strong className="numbers">{downloadsChecked ?
+              (downloads.status === 'partial' ? '≥ ' : '') + formatBytes(downloads.knownBytes, unit) : '--'}</strong>
+          </div>
+          {downloadsChecked && <p className="secondary">
+            {downloads.fileCount} 项，按逻辑大小汇总，已排除 .exe。本地估算 {formatBytes(downloads.localBytes, unit)}。
+            {downloads.cloudPlaceholderCount > 0 ? '含 ' + downloads.cloudPlaceholderCount + ' 项云占位。' : ''}
+            {downloads.truncated ? '已达到索引查询上限 4,096 项。' : downloads.status === 'partial' ? '仅包含字段完整的条目。' : ''}
+          </p>}
+          {!downloadsChecked ? <p role="status">{downloads.status === 'failed' ? '检查失败，请刷新洞察重试。' : '本次未检查历史下载。'}</p> :
+            downloads.items.length === 0 ? (
+            <p className="secondary">{downloads.status === 'complete' ? '未检测到 90 天以上未修改的下载项。' : '已知范围内暂无候选。'}</p>
+          ) : (
+            <Table
+              size="small"
+              rowKey="path"
+              pagination={{pageSize: 8, showSizeChanger: false}}
+              dataSource={data.oldDownloads.items}
+              columns={[
+                {title: '文件', dataIndex: 'name', render: (name: string, row) => {
+                  const badges = decodeAttributeFlags(row.attributes.raw).badges;
+                  return <div className="growth-name">
+                    <strong>{name}</strong>
+                    {badges.length > 0 && <div className="large-file-kind">
+                      {badges.map((b) => <span key={b.label} className="pill" data-tone={b.tone}>{b.label}</span>)}
+                    </div>}
+                  </div>;
+                }},
+                {title: '未改天数', width: 88, render: (_, row) => <span className="numbers">{row.ageDays} 天</span>},
+                {title: '大小', width: 102, render: (_, row) => <span className="numbers">{formatBytes(row.bytes, unit)}</span>},
+              ]}
+            />
+          )}
+        </div>
+      </div>
+    </section>
+  </div>;
+}
+
 export function Explore(props: Props) {
   const [mode, setMode] = useState('目录分布');
   return <main className="maintenance growth-view">
-    <Segmented value={mode} onChange={setMode} options={['目录分布', '软件分布', '疑似残留', '大文件']} />
-    {mode === '目录分布' ? <DirectoryMap {...props} /> : mode === '大文件' ? <LargeFiles {...props} /> :
+    <Segmented aria-label="分析视图" value={mode} onChange={setMode} options={['目录分布', '空间洞察', '软件分布', '疑似残留', '大文件']} />
+    {mode === '目录分布' ? <DirectoryMap {...props} /> :
+      mode === '空间洞察' ? <StorageInsightsView {...props} /> :
+      mode === '大文件' ? <LargeFiles {...props} /> :
       <SoftwareAnalysis {...props} residue={mode === '疑似残留'} />}
   </main>;
 }

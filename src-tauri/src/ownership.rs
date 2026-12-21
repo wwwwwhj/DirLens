@@ -66,6 +66,54 @@ const PRODUCTS: &[(&str, &str, &[&str])] = &[
         "Android Studio",
         &["google android studio"],
     ),
+    (
+        "anthropic.claude",
+        "Claude Code",
+        &["claude", "claude code", "anthropic claude"],
+    ),
+    ("bytedance.trae", "Trae", &["trae", "trae ide"]),
+    ("alibaba.qoder", "Qoder", &["qoder", "qoder ide"]),
+    ("zed.editor", "Zed", &["zed", "zed editor"]),
+    (
+        "discord.app",
+        "Discord",
+        &[
+            "discord",
+            "discord ptb",
+            "discord canary",
+            "discordptb",
+            "discordcanary",
+        ],
+    ),
+    (
+        "microsoft.teams",
+        "Microsoft Teams",
+        &["teams", "ms-teams", "microsoft teams"],
+    ),
+    (
+        "google.drive",
+        "Google Drive",
+        &["google drive", "googledrivefs", "google drivefs"],
+    ),
+    ("bytedance.capcut", "CapCut", &["capcut"]),
+    ("kiro.ide", "Kiro", &["kiro", "kiro ide"]),
+    (
+        "tencent.codebuddy",
+        "CodeBuddy",
+        &["codebuddy", "tencent codebuddy"],
+    ),
+    ("gog.galaxy", "GOG Galaxy", &["gog galaxy", "galaxyclient"]),
+    ("ea.app", "EA app", &["ea app", "ea desktop", "eadesktop"]),
+    (
+        "ubisoft.connect",
+        "Ubisoft Connect",
+        &["ubisoft connect", "ubisoft game launcher"],
+    ),
+    (
+        "blizzard.battlenet",
+        "Battle.net",
+        &["battle.net", "battlenet"],
+    ),
 ];
 
 pub fn generic_path(name: &str) -> bool {
@@ -195,9 +243,7 @@ pub fn scoped_product(vendor: &str, path: &str) -> Option<(String, String)> {
             }
             if let Some((_, rest)) = path.split_once(&format!("{root}\\")) {
                 let child = rest.split('\\').next()?;
-                if let Some(product) = ide(&format!("jetbrains {child}")) {
-                    return Some(product);
-                }
+                return ide(&format!("jetbrains {child}"));
             }
         }
         return identity("custom:jetbrainside", "JetBrains IDE");

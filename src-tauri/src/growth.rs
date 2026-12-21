@@ -273,40 +273,53 @@ struct Finding {
 }
 
 fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec<Change>> {
-    findings.sort_unstable_by(|a, b| {
+    let compare = |a: &Finding, b: &Finding| {
         b.magnitude
             .cmp(&a.magnitude)
             .then_with(|| a.path.cmp(&b.path))
-    });
+    };
     let mut selected = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut result = Vec::new();
     let mut native = conn.prepare_cached("SELECT native FROM directory WHERE id=?1")?;
-    for row in &findings {
-        let path = row.path.as_str();
-        let selected = selected.entry(row.state).or_default();
-        // Selected subtrees are disjoint. In path order only the adjacent entries can overlap.
-        if selected
-            .range(..=path)
-            .next_back()
-            .is_some_and(|parent| path.starts_with(parent))
-            || selected
-                .range(path..)
-                .next()
-                .is_some_and(|child| child.starts_with(path))
-        {
-            continue;
+    // 父子去重可能消耗整个前 50，按需扩大有序前缀，避免每次搜索都对所有变化全排序。
+    let mut rest = findings.as_mut_slice();
+    let mut window = LIMIT;
+    while !rest.is_empty() && result.len() < LIMIT {
+        let n = rest.len().min(window);
+        if n < rest.len() {
+            rest.select_nth_unstable_by(n, compare);
         }
-        let value: Vec<u8> = native.query_row([row.node], |record| record.get(0))?;
-        result.push(Change::new(
-            row.node.to_string(),
-            db::display_limit(decode(&value).to_string_lossy().into_owned()),
-            row.before.map(u128::from),
-            row.after.map(u128::from),
-            row.state,
-        ));
-        selected.insert(path);
-        if result.len() == LIMIT {
-            break;
+        let (batch, tail) = rest.split_at_mut(n);
+        rest = tail;
+        window = window.saturating_mul(2);
+        batch.sort_unstable_by(compare);
+        for row in batch.iter() {
+            let path = row.path.as_str();
+            let selected = selected.entry(row.state).or_default();
+            // Selected subtrees are disjoint. In path order only the adjacent entries can overlap.
+            if selected
+                .range(..=path)
+                .next_back()
+                .is_some_and(|parent| path.starts_with(parent))
+                || selected
+                    .range(path..)
+                    .next()
+                    .is_some_and(|child| child.starts_with(path))
+            {
+                continue;
+            }
+            let value: Vec<u8> = native.query_row([row.node], |record| record.get(0))?;
+            result.push(Change::new(
+                row.node.to_string(),
+                db::display_limit(decode(&value).to_string_lossy().into_owned()),
+                row.before.map(u128::from),
+                row.after.map(u128::from),
+                row.state,
+            ));
+            selected.insert(path);
+            if result.len() == LIMIT {
+                break;
+            }
         }
     }
     Ok(result)
@@ -325,7 +338,9 @@ pub fn search_changes(
     if search.encode_utf16().count() > 256 {
         return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
     }
-    let search = search.trim().replace('/', "\\").to_lowercase();
+    let trimmed = search.trim().to_lowercase();
+    let name_search = trimmed.as_str();
+    let search = trimmed.replace('/', "\\");
     let old = db::snapshot(conn, before.id)?;
     let new = db::snapshot(conn, after.id)?;
     if old.revision != before.revision || new.revision != after.revision {
@@ -355,10 +370,18 @@ pub fn search_changes(
 
     // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
     db::prepare_owners(conn, &old)?;
+    struct ClearGrowthOwner<'a>(&'a Connection);
+    impl Drop for ClearGrowthOwner<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.execute("DELETE FROM growth_owner", []);
+        }
+    }
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS growth_owner(node INTEGER PRIMARY KEY,product TEXT,title TEXT);
         DELETE FROM growth_owner;
         INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review';")?;
+    let _clear_growth_owner = ClearGrowthOwner(conn);
     db::prepare_owners(conn, &new)?;
+    db::files::pair(conn, old.id, new.id)?;
     conn.execute("INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review'", [])?;
     let sql = "SELECT d.id,rtrim(replace(d.search,'/',char(92)),char(92))||char(92) AS path,
                   CASE WHEN d.size_state<>'partial' THEN d.bytes END,d.size_state,o.product,o.title
@@ -481,7 +504,7 @@ pub fn search_changes(
             }
         }
     }
-    let (software_growth, software_decline) = software.finish(&search);
+    let (software_growth, software_decline) = software.finish(name_search);
     Ok(Comparison {
         directory_net_bytes: net.map(|bytes| bytes.to_string()),
         directory_growth: rank_directories(conn, growth)?,
@@ -496,6 +519,39 @@ pub fn search_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_fills_the_limit_after_skipping_a_whole_subtree() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE directory(id INTEGER PRIMARY KEY,native BLOB)")
+            .unwrap();
+        let rows = (0..=2 * LIMIT)
+            .rev()
+            .map(|i| {
+                db.execute("INSERT INTO directory VALUES(?1, X'6100')", [i])
+                    .unwrap();
+                let bytes = (3 * LIMIT - i) as u64;
+                Finding {
+                    path: match i {
+                        0 => r"c:\root\".to_owned(),
+                        1..=LIMIT => format!(r"c:\root\{i}\"),
+                        _ => format!(r"c:\other{i}\"),
+                    },
+                    node: i as i64,
+                    before: Some(0),
+                    after: Some(bytes),
+                    magnitude: Some(bytes),
+                    state: "compared",
+                }
+            })
+            .collect();
+        let ranked = rank_directories(&db, rows).unwrap();
+        assert_eq!(ranked.len(), LIMIT);
+        assert_eq!(ranked[0].key, "0");
+        for (index, item) in ranked.iter().enumerate().skip(1) {
+            assert_eq!(item.key, (LIMIT + index).to_string());
+        }
+    }
 
     #[test]
     fn identical_titles_do_not_merge_distinct_products() {
