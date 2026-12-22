@@ -681,6 +681,7 @@ dependencies = [
  "embed-resource",
  "libloading 0.9.0",
  "memchr",
+ "miniz_oxide",
  "rfd",
  "rusqlite",
  "serde",

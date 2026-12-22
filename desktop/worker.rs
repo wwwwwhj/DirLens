@@ -35,6 +35,8 @@ pub enum Work {
     PathTrend(String),
     Map(Option<i64>),
     Diagnose,
+    Probe,
+    Client(crate::client::Request),
     Insights,
     Large,
     Software,
@@ -70,7 +72,10 @@ pub enum Event {
     Software(Box<crate::catalog::CatalogView>),
     PathTrend(String, Vec<(String, Option<String>)>),
     Compared(growth::Comparison),
-    Connection(ProviderStatus, Vec<DriveInfo>),
+    Connection(ProviderStatus, Vec<DriveInfo>, Option<PathBuf>),
+    Probe(ProviderStatus),
+    ClientProgress(u8),
+    Client(Result<crate::client::Reply>),
     Rows(u64, Option<Snapshot>, Load, Vec<Item>),
     Progress(Job),
     Inspection(u64, Result<Box<Inspection>>),
@@ -85,11 +90,11 @@ pub fn prepare(home: PathBuf, fixture: bool, emit: service::JobEmitter) -> Resul
     let dll = std::env::current_exe()?
         .with_file_name("vendor")
         .join("everything/Everything64.dll");
-    // 只有正式默认库需要识别早期 Windows 版的存储位置。验收和指定目录必须隔离。
-    let default_home = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".dir-lens"));
+    // 只有显式打开旧用户库时才识别早期 Windows 版的存储位置，避免便携包带入本机数据。
+    let profile_home = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".dir-lens"));
     let isolated = fixture
         || std::env::var_os("DIR_LENS_ACCEPTANCE_DIR").is_some()
-        || default_home.as_ref() != Some(&home);
+        || profile_home.as_ref() != Some(&home);
     let mut legacy = Vec::new();
     if !isolated && let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         let root = PathBuf::from(dir);
@@ -186,6 +191,15 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
             let _ = prefetch.catalog();
         });
     }
+    let connection = || {
+        let provider = svc.provider();
+        let path = if fixture {
+            None
+        } else {
+            crate::client::detect(&svc)
+        };
+        Event::Connection(provider, svc.drives(), path)
+    };
     let mut snapshot: Option<Snapshot> = None;
     let mut summary_cache: Option<(i64, u32, db::Summary)> = None;
     let mut class_cache: Option<(i64, u32, db::ClassificationSummary)> = None;
@@ -262,7 +276,11 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         fixture,
                     )?)
                 }
-                Work::Diagnose => Event::Connection(svc.provider(), svc.drives()),
+                Work::Diagnose => connection(),
+                Work::Probe => Event::Probe(svc.provider()),
+                Work::Client(request) => Event::Client(crate::client::handle(&svc, request, |n| {
+                    notify(Event::ClientProgress(n));
+                })),
                 Work::Preferences(request) => Event::Preferences(match request {
                     None => svc.preferences.settings()?,
                     Some(value) => svc.preferences.save_settings(value)?,
@@ -340,7 +358,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                 Work::Insights => Event::Insights(Box::new(svc.storage_insights(current()?.id)?)),
                 Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
-                        notify(Event::Connection(svc.provider(), svc.drives()));
+                        notify(connection());
                     }
                     let all = svc.snapshots(scope)?;
                     snapshot = all

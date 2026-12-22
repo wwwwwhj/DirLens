@@ -123,11 +123,12 @@ impl Lens {
                         ui.separator();
                         ui.row().w_fill().children(|ui| {
                             ui.text("每个驱动器保留的完整快照").w_fill();
-                            *changed |= ui.segmented(&mut prefs.snapshots_per_drive).children(|g| {
-                                for n in 2..=8 {
-                                    g.item(n, n);
-                                }
-                            });
+                            *changed |=
+                                ui.segmented(&mut prefs.snapshots_per_drive).children(|g| {
+                                    for n in 2..=8 {
+                                        g.item(n, n);
+                                    }
+                                });
                         });
                         ui.text("下次成功采集该盘时会移除超出上限的旧快照。")
                             .text_sm()
@@ -197,8 +198,9 @@ impl Lens {
                                 ui.alert(&e.detail).danger();
                             }
                         }
+                        self.client_actions(ui);
                         ui.separator();
-                        ui.text("感谢 David Carpenter（voidtools）开发 Everything 并提供 SDK，让目录镜能直接读取已有索引。")
+                        ui.text("感谢 voidtools 提供 Everything SDK，让目录镜能直接读取已有索引。")
                             .text_sm()
                             .muted();
                         if ui
@@ -220,7 +222,10 @@ impl Lens {
                                 )
                             };
                             if result.0 as isize <= 32 {
-                                self.notify("无法打开 Everything 官网，请检查默认浏览器设置。", Tone::Danger);
+                                self.notify(
+                                    "无法打开 Everything 官网，请检查默认浏览器设置。",
+                                    Tone::Danger,
+                                );
                             }
                         }
                     });

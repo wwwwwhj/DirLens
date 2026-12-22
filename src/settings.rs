@@ -50,6 +50,8 @@ pub struct AppSettings {
     pub inspector_open: bool,
     pub snapshots_per_drive: u8,
     pub path_software_inference: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub everything_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -63,6 +65,7 @@ impl Default for AppSettings {
             inspector_open: true,
             snapshots_per_drive: 3,
             path_software_inference: true,
+            everything_path: None,
         }
     }
 }

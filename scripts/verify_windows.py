@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -75,7 +76,14 @@ def check(exe,upgrade):
     meta = dict(sha256={"cpui":hashlib.sha256(exe.read_bytes()).hexdigest()},upgrade=upgrade)
     with tempfile.TemporaryDirectory(dir=out, prefix="transfer-") as tmp:
         profile = Path(tmp)
-        new = profile/".dir-lens"
+        # 默认库随程序移动，必须连同两个 exe 和 SDK 一起隔离。
+        portable = profile/"portable"
+        portable.mkdir()
+        shutil.copy2(exe, portable)
+        shutil.copy2(exe.with_name("dir-lens-cli.exe"), portable)
+        shutil.copytree(exe.parent/"vendor"/"everything", portable/"vendor"/"everything")
+        exe = portable/exe.name
+        new = portable/"data"
         old = prepare(new if upgrade else profile/"source")
         if upgrade:
             meta["sha256"]["tauri"]=hashlib.sha256(win.programs["tauri"].read_bytes()).hexdigest()
@@ -86,7 +94,7 @@ def check(exe,upgrade):
         for k in ("DIR_LENS_ACCEPTANCE_DIR","DIR_LENS_DATA_DIR"):
             env.pop(k,None)
         args = [exe] if upgrade else [exe,"--import-from",old]
-        p = subprocess.Popen(args,env=env,cwd=exe.parent)
+        p = subprocess.Popen(args,env=env,cwd=profile)
         h = None
         try:
             deadline = time.monotonic()+90

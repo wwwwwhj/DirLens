@@ -98,6 +98,11 @@ pub struct ReadonlyStoragePaths {
     pub db_exists: bool,
 }
 
+// 快捷方式和终端的工作目录可能不同，桌面端和 CLI 始终以各自的 exe 为准。
+pub fn default_home() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("data"))
+}
+
 /// Resolves the active DirLens config & data directory purely read-only (no locks, no writes, no dir creation).
 pub fn resolve_readonly_data_dir(override_dir: Option<PathBuf>) -> Result<ReadonlyStoragePaths> {
     let base = match override_dir {
@@ -108,13 +113,7 @@ pub fn resolve_readonly_data_dir(override_dir: Option<PathBuf>) -> Result<Readon
             {
                 PathBuf::from(env_dir)
             } else {
-                let profile = std::env::var_os("USERPROFILE").ok_or_else(|| {
-                    Error::new(
-                        "storage_path",
-                        "未找到 USERPROFILE，请通过 --data-dir 指定目录",
-                    )
-                })?;
-                PathBuf::from(profile).join(".dir-lens")
+                default_home()?
             }
         }
     };
@@ -191,7 +190,7 @@ fn acquire_lock(path: &Path) -> Result<File> {
     unreachable!("lock loop returns on final attempt")
 }
 
-pub(crate) fn local_folder(path: &Path) -> bool {
+pub fn local_folder(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };

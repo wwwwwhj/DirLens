@@ -298,10 +298,12 @@ impl Lens {
                         .icon(Icon::Search)
                         .description("尝试清空搜索关键词或切换分类筛选。");
                 } else {
-                    let subtitle = if self.ready() {
-                        "仅使用 Everything 现有索引，不遍历磁盘。"
-                    } else {
-                        "请启动 Everything 完整版默认实例，并等待索引就绪。"
+                    let subtitle = match self.provider.as_ref().map(|p| p.state) {
+                        Some("ready" | "fixture") => "仅使用 Everything 现有索引，不遍历磁盘。",
+                        Some("unsupported") => "版本过低，请退出当前实例并使用新版 Everything 完整版。",
+                        Some("loading") => "Everything 正在准备文件索引。",
+                        Some("disconnected") => "启动 Everything 完整版的默认实例，即可从已有索引采集快照。",
+                        _ => "请检查 Everything 连接和 SDK 状态。",
                     };
                     ui.empty(if self.ready() {
                         "从索引采集目录"
@@ -311,7 +313,9 @@ impl Lens {
                     .icon(Icon::HardDrive)
                     .description(subtitle)
                     .children(|ui| {
-                        if let Some(d) = self.drives.iter().find(|d| d.scope == self.scope) {
+                        if self.ready()
+                            && let Some(d) = self.drives.iter().find(|d| d.scope == self.scope)
+                        {
                             ui.text(format_args!(
                                 "{} · 已用 {} / {}",
                                 d.scope,
@@ -326,10 +330,14 @@ impl Lens {
                             if ui.button("开始采集").icon(Icon::Play).primary().clicked() {
                                 self.task(Task::Inventory);
                             }
-                        } else if let Some(e) =
-                            self.provider.as_ref().and_then(|p| p.error.as_ref())
-                        {
-                            ui.alert(&e.detail).danger();
+                        } else {
+                            if let Some(s) = &self.provider
+                                && s.state != "disconnected"
+                                && let Some(e) = &s.error
+                            {
+                                ui.alert(&e.detail).danger();
+                            }
+                            self.client_actions(ui);
                         }
                     });
                 }
@@ -969,6 +977,7 @@ impl Lens {
                 });
         });
         self.sidebar(ui);
+        self.install_dialog(ui);
         ui.set_toast_position(ToastPosition::BottomRight);
         ui.set_toast_insets(cpui::Edges {
             bottom: 42.0,

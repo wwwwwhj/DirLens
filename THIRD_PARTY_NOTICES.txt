@@ -3,16 +3,18 @@ DirLens 目录镜 · 第三方开源声明与致谢
 
 感谢以下项目的作者和贡献者。DirLens 的 MIT 许可证仅适用于项目自身的原创内容。
 各第三方组件保留各自的版权和许可。本清单针对 Windows x64 桌面版和 CLI，
-包含构建依赖，不包含未参与构建的旧版 Tauri 工程。
+包含构建依赖。
 
 Everything 与 Everything SDK
 -----------------------------
 
-感谢 David Carpenter（voidtools）开发 Everything 并提供 SDK。
+感谢 voidtools 提供 Everything SDK。
 官网 https://www.voidtools.com/
 SDK 文档 https://www.voidtools.com/support/everything/sdk/
 
-Everything 主程序由用户单独安装，适用其自身的许可。随包提供的是未经修改的
+Everything 主程序适用其自身的许可，不随 DirLens 分发。用户可使用已有程序，
+或在桌面端确认后从 https://www.voidtools.com/downloads/ 下载官方便携版。
+随 DirLens 提供的是未经修改的
 Everything SDK 2 动态库 Everything64.dll（Copyright (C) 2022 David Carpenter）。
 SDK 的 MIT 许可原文见 vendor/everything/LICENSE.txt，来源及校验值见同目录的 NOTICE.md。
 

@@ -876,6 +876,47 @@ fn stale_half_year_boundaries() {
 }
 
 #[test]
+fn everything_setup_and_reconnect() {
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name("dir-lens-setup");
+    let mut app = Lens::new(home, true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    let status = |state| {
+        let mut p = ProviderStatus::new(state);
+        p.sdk_loaded = true;
+        p
+    };
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(dir_lens::storage::default_home().unwrap(), exe.with_file_name("data"));
+    assert_eq!(client::default_dir().unwrap(), exe.with_file_name("tools").join("Everything"));
+    app.client_status(status("disconnected"));
+    step(&mut app, None, "everything-first-run");
+    app.show_install();
+    step(&mut app, None, "");
+    if std::env::var_os("DIR_LENS_CAPTURE_DIR").is_some() {
+        // 等待原生弹窗淡入完成，避免截图透出底层文字。
+        for _ in 0..12 {
+            step(&mut app, None, "");
+        }
+        step(&mut app, None, "everything-install");
+    }
+    step(&mut app, Some(Key::Escape), "");
+    app.navigate(Tab::Settings);
+    step(&mut app, None, "");
+    app.client.path = Some(PathBuf::from(r"C:\Tools\Everything\Everything.exe"));
+    step(&mut app, None, "everything-options");
+    app.receive(Event::Client(Ok(client::Reply::Opened)));
+    app.receive(Event::Probe(status("loading")));
+    assert!(!app.pending && !app.ready());
+    app.receive(Event::Probe(status("ready")));
+    assert!(app.ready());
+    assert_eq!(app.notice, "Everything 已连接");
+    assert!(app.tab == Tab::Settings);
+}
+
+#[test]
 fn dialog_cancel_and_dismiss_do_not_reopen() {
     let home = std::env::current_exe()
         .unwrap()

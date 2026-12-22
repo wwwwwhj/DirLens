@@ -5,6 +5,7 @@ mod analysis;
 mod browse;
 mod catalog;
 mod charts;
+mod client;
 mod history;
 mod inspector;
 mod maintenance;
@@ -57,6 +58,7 @@ struct Lens {
     scope: String,
     drives: Vec<DriveInfo>,
     provider: Option<ProviderStatus>,
+    client: client::Client,
     snap: Option<Snapshot>,
     job: Option<Job>,
     tree: Tree,
@@ -97,6 +99,7 @@ impl Lens {
         let (tx, incoming) = mpsc::channel();
         let (out, rx) = mpsc::channel();
         Self {
+            client: Default::default(),
             start: Some((home, fixture, incoming, out)),
             tx,
             rx,
@@ -382,13 +385,17 @@ impl Lens {
                 self.pending = false;
                 self.space.groups = Some(g);
             }
-            Event::Connection(p, drives) => {
+            Event::Connection(p, drives, path) => {
                 if self.tab == Tab::Settings {
                     self.pending = false;
                 }
-                self.provider = Some(p);
+                self.client.path = path;
+                self.client_status(p);
                 self.drives = drives;
             }
+            Event::Probe(p) => self.client_status(p),
+            Event::ClientProgress(n) => self.client.progress(n),
+            Event::Client(result) => self.client_reply(result),
             Event::Rows(epoch, s, load, rows) => {
                 let is_children = if let Load::Children(id) = load {
                     self.expanding.remove(&id);
@@ -576,6 +583,7 @@ impl App for Lens {
         if let Some(a) = self.appearance.take() {
             ui.set_appearance(a);
         }
+        self.poll_client(ui);
         self.draw(ui);
         if let Some(t) = self.inspect_at {
             if t > Instant::now() {
@@ -619,7 +627,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Err("支持的参数为 --data-dir 或 --import-from".into());
         }
     }
-    // 常规启动只使用独立目录。正式版沿用原有指引，额外数据源必须显式指定。
+    // 常规启动只使用程序旁的独立目录，额外数据源必须显式指定。
     let home = match std::env::var_os("DIR_LENS_ACCEPTANCE_DIR") {
         Some(p) if PathBuf::from(&p).is_absolute() && PathBuf::from(&p).is_dir() => {
             PathBuf::from(p)
@@ -627,8 +635,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Some(_) => return Err("验收目录必须是已存在的绝对路径".into()),
         None => match &custom {
             Some(p) => p.clone(),
-            None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or("无法定位用户目录")?)
-                .join(".dir-lens"),
+            None => dir_lens::storage::default_home()?,
         },
     };
     if let Some(source) = source {

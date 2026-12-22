@@ -7,7 +7,7 @@
 | Flag | Description |
 |---|---|
 | `--drive <C:\>` | Target drive root (`C`, `C:`, or `C:\`). Defaults to `C:\` or the first drive with a complete snapshot. |
-| `--data-dir <PATH>` | Override DirLens config/data directory (defaults to `%USERPROFILE%\.dir-lens` or `DIR_LENS_DATA_DIR`, following the published `storage.json` pointer and checking the destination identity). |
+| `--data-dir <PATH>` | Override DirLens config/data directory (defaults to the `data` folder beside the executable unless `DIR_LENS_DATA_DIR` is set, following the published `storage.json` pointer and checking the destination identity). |
 | `--json` | Emit compact JSON (default). |
 | `--pretty` | Emit pretty-printed JSON. |
 | `-h`, `--help` | Print help text and exit `0`. |
