@@ -1,6 +1,6 @@
 # DirLens Windows 包管理器发布清单
 
-此目录保存 **Scoop** 与 **WinGet** 发布清单，结构与版本由 `scripts/render-packaging.ps1` 根据 `src-tauri/tauri.conf.json` 同步维护。
+此目录保存 **Scoop** 与 **WinGet** 发布清单，结构与版本由 `scripts/render-packaging.ps1` 根据 `Cargo.toml` 同步维护。
 
 ## 文件说明
 

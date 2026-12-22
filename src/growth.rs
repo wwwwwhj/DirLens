@@ -1,0 +1,582 @@
+use crate::{
+    db,
+    model::{Error, Result},
+    software::decode,
+};
+use rusqlite::{Connection, Rows};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+const LIMIT: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotRef {
+    pub id: i64,
+    pub revision: u32,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    only_before: u32,
+    only_after: u32,
+    missing_size: u32,
+    different_size_basis: u32,
+    owner_changed: u32,
+    ambiguous_path: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    pub directory_net_bytes: Option<String>,
+    pub directory_growth: Vec<Change>,
+    pub directory_decline: Vec<Change>,
+    pub visible_once: Vec<Change>,
+    pub software_growth: Vec<Change>,
+    pub software_decline: Vec<Change>,
+    pub coverage: Coverage,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub key: String,
+    pub name: String,
+    pub before_bytes: Option<String>,
+    pub after_bytes: Option<String>,
+    pub delta_bytes: Option<String>,
+    pub state: &'static str,
+}
+
+impl Change {
+    fn new(
+        key: String,
+        name: String,
+        before: Option<u128>,
+        after: Option<u128>,
+        state: &'static str,
+    ) -> Self {
+        Self {
+            key,
+            name,
+            before_bytes: before.map(|n| n.to_string()),
+            after_bytes: after.map(|n| n.to_string()),
+            delta_bytes: before
+                .zip(after)
+                .map(|(a, b)| (b as i128 - a as i128).to_string()),
+            state,
+        }
+    }
+}
+
+struct Owner {
+    product: String,
+    title: String,
+}
+
+struct Entry {
+    id: i64,
+    path: String,
+    bytes: Option<u64>,
+    indexed: bool,
+    owner: Option<Owner>,
+}
+
+fn next_entry(rows: &mut Rows<'_>) -> Result<Option<Entry>> {
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(Entry {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        bytes: row.get(2)?,
+        indexed: row.get::<_, String>(3)? == "indexed",
+        owner: match row.get(4)? {
+            Some(product) => Some(Owner {
+                product,
+                title: row.get(5)?,
+            }),
+            None => None,
+        },
+    }))
+}
+
+fn take_path(
+    rows: &mut Rows<'_>,
+    next: &mut Option<Entry>,
+    path: &str,
+    ambiguous: &mut bool,
+) -> Result<Option<Entry>> {
+    if next.as_ref().is_none_or(|entry| entry.path != path) {
+        return Ok(None);
+    }
+    let first = next.take();
+    *next = next_entry(rows)?;
+    // A case-sensitive Windows directory can contain two entries with the same normalized path.
+    while next.as_ref().is_some_and(|entry| entry.path == path) {
+        *ambiguous = true;
+        *next = next_entry(rows)?;
+    }
+    Ok(first)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Amounts {
+    before: u128,
+    after: u128,
+}
+
+impl Amounts {
+    fn delta(self) -> i128 {
+        self.after as i128 - self.before as i128
+    }
+
+    fn without(self, subtree: Self) -> Option<Self> {
+        Some(Self {
+            before: self.before.checked_sub(subtree.before)?,
+            after: self.after.checked_sub(subtree.after)?,
+        })
+    }
+}
+
+struct Span {
+    path: String,
+    owner: Option<Owner>,
+    total: Option<(Amounts, bool)>,
+    remaining: Option<Amounts>,
+}
+
+#[derive(Default)]
+struct SoftwareGrowth {
+    spans: Vec<Span>,
+    totals: BTreeMap<String, (String, Amounts)>,
+}
+
+impl SoftwareGrowth {
+    fn observe(
+        &mut self,
+        path: &str,
+        stable_owner: Option<Owner>,
+        one_sided_owner: Option<&Owner>,
+        measured: Option<(Amounts, bool)>,
+    ) {
+        self.close_before(path);
+        if let Some(parent) = self.spans.last() {
+            if one_sided_owner.is_some_and(|owner| same_owner(Some(owner), parent.owner.as_ref())) {
+                return;
+            }
+            if same_owner(parent.owner.as_ref(), stable_owner.as_ref())
+                && (stable_owner.is_none() || parent.total.is_some() || measured.is_none())
+            {
+                return;
+            }
+        } else if stable_owner.is_none() {
+            return;
+        }
+        self.spans.push(Span {
+            path: path.into(),
+            owner: stable_owner,
+            total: measured,
+            remaining: measured.map(|(amounts, _)| amounts),
+        });
+    }
+
+    fn close_before(&mut self, path: &str) {
+        while self
+            .spans
+            .last()
+            .is_some_and(|span| !path.starts_with(&span.path))
+        {
+            let span = self.spans.pop().expect("last span exists");
+            if let Some(parent) = self.spans.last_mut() {
+                // Subtract the whole child boundary, including descendants attributed elsewhere.
+                // Missing, mixed-basis or inconsistent sizes make the parent remainder unusable.
+                parent.remaining = parent.remaining.and_then(|remaining| {
+                    let (child, indexed) = span.total?;
+                    if parent.total?.1 != indexed {
+                        return None;
+                    }
+                    remaining.without(child)
+                });
+            }
+            if let (Some(owner), Some(amounts)) = (span.owner, span.remaining) {
+                let (_, total) = self
+                    .totals
+                    .entry(owner.product)
+                    .or_insert((owner.title, Amounts::default()));
+                total.before += amounts.before;
+                total.after += amounts.after;
+            }
+        }
+    }
+
+    fn finish(mut self, search: &str) -> (Vec<Change>, Vec<Change>) {
+        self.close_before("");
+        let (mut growth, mut decline) = (Vec::new(), Vec::new());
+        for (product, (name, amounts)) in self.totals {
+            if !search.is_empty() && !name.to_lowercase().contains(search) {
+                continue;
+            }
+            match amounts.delta().cmp(&0) {
+                Ordering::Greater => {
+                    growth.push((amounts.delta().unsigned_abs(), name, product, amounts))
+                }
+                Ordering::Less => {
+                    decline.push((amounts.delta().unsigned_abs(), name, product, amounts))
+                }
+                Ordering::Equal => {}
+            }
+        }
+        let rank = |mut rows: Vec<(u128, String, String, Amounts)>| {
+            rows.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            rows.into_iter()
+                .take(LIMIT)
+                .map(|(_, name, product, amounts)| {
+                    Change::new(
+                        product,
+                        db::display_limit(name),
+                        Some(amounts.before),
+                        Some(amounts.after),
+                        "compared",
+                    )
+                })
+                .collect()
+        };
+        (rank(growth), rank(decline))
+    }
+}
+
+fn same_owner(left: Option<&Owner>, right: Option<&Owner>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a.product == b.product,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct Finding {
+    // 两份输入已经按路径归并，序号可以打破同大小的平局，无需复制全部路径。
+    order: u32,
+    node: i64,
+    before: Option<u64>,
+    after: Option<u64>,
+    magnitude: Option<u64>,
+    state: &'static str,
+}
+
+fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec<Change>> {
+    let compare = |a: &Finding, b: &Finding| {
+        b.magnitude
+            .cmp(&a.magnitude)
+            .then_with(|| a.order.cmp(&b.order))
+    };
+    let mut selected = BTreeMap::<&str, BTreeSet<String>>::new();
+    let mut result = Vec::new();
+    let mut native=conn.prepare_cached("SELECT native,rtrim(replace(search,'/',char(92)),char(92))||char(92) FROM directory WHERE id=?1")?;
+    // 父子去重可能消耗整个前 50，按需扩大有序前缀，避免每次搜索都对所有变化全排序。
+    let mut rest = findings.as_mut_slice();
+    let mut window = LIMIT;
+    while !rest.is_empty() && result.len() < LIMIT {
+        let n = rest.len().min(window);
+        if n < rest.len() {
+            rest.select_nth_unstable_by(n, compare);
+        }
+        let (batch, tail) = rest.split_at_mut(n);
+        rest = tail;
+        window = window.saturating_mul(2);
+        batch.sort_unstable_by(compare);
+        for row in batch.iter() {
+            use std::ops::Bound::{Included, Unbounded};
+            let (value, path): (Vec<u8>, String) =
+                native.query_row([row.node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let selected = selected.entry(row.state).or_default();
+            // Selected subtrees are disjoint. In path order only the adjacent entries can overlap.
+            if selected
+                .range::<str, _>((Unbounded, Included(path.as_str())))
+                .next_back()
+                .is_some_and(|parent| path.starts_with(parent))
+                || selected
+                    .range::<str, _>((Included(path.as_str()), Unbounded))
+                    .next()
+                    .is_some_and(|child| child.starts_with(&path))
+            {
+                continue;
+            }
+            result.push(Change::new(
+                row.node.to_string(),
+                db::display_limit(decode(&value).to_string_lossy().into_owned()),
+                row.before.map(u128::from),
+                row.after.map(u128::from),
+                row.state,
+            ));
+            selected.insert(path);
+            if result.len() == LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Result<Comparison> {
+    search_changes(conn, before, after, "")
+}
+
+pub fn search_changes(
+    conn: &Connection,
+    before: SnapshotRef,
+    after: SnapshotRef,
+    search: &str,
+) -> Result<Comparison> {
+    if search.encode_utf16().count() > 256 {
+        return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
+    }
+    let trimmed = search.trim().to_lowercase();
+    let name_search = trimmed.as_str();
+    let search = trimmed.replace('/', "\\");
+    let old = db::snapshot(conn, before.id)?;
+    let new = db::snapshot(conn, after.id)?;
+    if old.revision != before.revision || new.revision != after.revision {
+        return Err(Error::new(
+            "snapshot_stale",
+            "快照已变化，请刷新采集记录后重试",
+        ));
+    }
+    if old.id >= new.id
+        || old.scope != new.scope
+        || old.volume_id.is_empty()
+        || old.volume_id != new.volume_id
+        || old.state != "complete"
+        || new.state != "complete"
+    {
+        return Err(Error::new(
+            "growth_selection",
+            "请选择同一盘中按时间先后的两份完整快照",
+        ));
+    }
+    if old.source != new.source {
+        return Err(Error::new(
+            "growth_source",
+            "两份快照的采集来源不同，无法对比",
+        ));
+    }
+
+    // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
+    db::prepare_owners(conn, &old)?;
+    struct ClearGrowthOwner<'a>(&'a Connection);
+    impl Drop for ClearGrowthOwner<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.execute("DELETE FROM growth_owner", []);
+        }
+    }
+    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS growth_owner(node INTEGER PRIMARY KEY,product TEXT,title TEXT);
+        DELETE FROM growth_owner;
+        INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review';")?;
+    let _clear_growth_owner = ClearGrowthOwner(conn);
+    db::prepare_owners(conn, &new)?;
+    db::files::pair(conn, old.id, new.id)?;
+    conn.execute("INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review'", [])?;
+    let sql = "SELECT d.id,rtrim(replace(d.search,'/',char(92)),char(92))||char(92) AS path,
+                  CASE WHEN d.size_state<>'partial' THEN d.bytes END,d.size_state,o.product,o.title
+               FROM directory d LEFT JOIN growth_owner o ON o.node=d.id WHERE d.snapshot=?1 ORDER BY path,d.id";
+    let (mut left, mut right) = (conn.prepare(sql)?, conn.prepare(sql)?);
+    let (mut left, mut right) = (left.query([old.id])?, right.query([new.id])?);
+    let (mut a, mut b) = (next_entry(&mut left)?, next_entry(&mut right)?);
+    let mut software = SoftwareGrowth::default();
+    let mut coverage = Coverage::default();
+    let (mut growth, mut decline, mut once) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ambiguous_prefix = None::<String>;
+    let same_basis = old.size_source == new.size_source;
+    let mut net = None::<i128>;
+    let mut counted_root = String::new();
+
+    while let Some(path) = match (&a, &b) {
+        (Some(a), Some(b)) => Some(a.path.as_str().min(&b.path)),
+        (Some(entry), None) | (None, Some(entry)) => Some(entry.path.as_str()),
+        (None, None) => None,
+    }
+    .map(str::to_owned)
+    {
+        let mut ambiguous = false;
+        let prior = take_path(&mut left, &mut a, &path, &mut ambiguous)?;
+        let later = take_path(&mut right, &mut b, &path, &mut ambiguous)?;
+        if ambiguous_prefix
+            .as_ref()
+            .is_some_and(|prefix| path.starts_with(prefix))
+        {
+            coverage.ambiguous_path += 1;
+            continue;
+        }
+        if ambiguous {
+            coverage.ambiguous_path += 1;
+            software.observe(&path, None, None, None);
+            ambiguous_prefix = Some(path);
+            continue;
+        }
+        match (prior, later) {
+            (Some(prior), Some(later)) => {
+                let stable = same_owner(prior.owner.as_ref(), later.owner.as_ref());
+                coverage.owner_changed += u32::from(!stable);
+                let measured = match (prior.bytes, later.bytes) {
+                    (Some(before), Some(after)) if same_basis && prior.indexed == later.indexed => {
+                        Some((
+                            Amounts {
+                                before: before.into(),
+                                after: after.into(),
+                            },
+                            later.indexed,
+                        ))
+                    }
+                    (Some(_), Some(_)) => {
+                        coverage.different_size_basis += 1;
+                        None
+                    }
+                    _ => {
+                        coverage.missing_size += 1;
+                        None
+                    }
+                };
+                // 两次都没有独立归属的目录沿用父级，与软件占用汇总一致。
+                if prior.owner.is_none() && later.owner.is_none() {
+                    software.close_before(&path);
+                } else {
+                    software.observe(&path, later.owner.filter(|_| stable), None, measured);
+                }
+                if let Some((amounts, _)) = measured {
+                    let delta = amounts.delta();
+                    // 路径已按带分隔符的前缀排序。净变化只计最外层可比目录，
+                    // 包括净变化为零的父级，避免跨增长榜和减少榜重复累计。
+                    if counted_root.is_empty() || !path.starts_with(&counted_root) {
+                        net = Some(net.unwrap_or_default() + delta);
+                        counted_root.clone_from(&path);
+                    }
+                    // 先计算全卷净值，再过滤排行，匹配的子目录不会被不匹配的父目录遮蔽。
+                    if delta != 0 && path.contains(&search) {
+                        let rows = if delta > 0 { &mut growth } else { &mut decline };
+                        rows.push(Finding {
+                            order: rows.len() as u32,
+                            node: later.id,
+                            before: prior.bytes,
+                            after: later.bytes,
+                            magnitude: Some(delta.unsigned_abs() as u64),
+                            state: "compared",
+                        });
+                    }
+                }
+            }
+            (prior, later) => {
+                let is_after = later.is_some();
+                let entry = later
+                    .or(prior)
+                    .expect("path appears in at least one snapshot");
+                if is_after {
+                    coverage.only_after += 1;
+                } else {
+                    coverage.only_before += 1;
+                }
+                if entry.owner.is_some() {
+                    software.observe(&path, None, entry.owner.as_ref(), None);
+                } else {
+                    software.close_before(&path);
+                }
+                if !path.contains(&search) {
+                    continue;
+                }
+                once.push(Finding {
+                    order: once.len() as u32,
+                    node: entry.id,
+                    before: if is_after { None } else { entry.bytes },
+                    after: if is_after { entry.bytes } else { None },
+                    magnitude: entry.bytes,
+                    state: if is_after {
+                        "only_after"
+                    } else {
+                        "only_before"
+                    },
+                });
+            }
+        }
+    }
+    let (software_growth, software_decline) = software.finish(name_search);
+    Ok(Comparison {
+        directory_net_bytes: net.map(|bytes| bytes.to_string()),
+        directory_growth: rank_directories(conn, growth)?,
+        directory_decline: rank_directories(conn, decline)?,
+        visible_once: rank_directories(conn, once)?,
+        software_growth,
+        software_decline,
+        coverage,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_fills_the_limit_after_skipping_a_whole_subtree() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE directory(id INTEGER PRIMARY KEY,native BLOB,search TEXT)")
+            .unwrap();
+        let rows = (0..=2 * LIMIT)
+            .rev()
+            .map(|i| {
+                let key = match i {
+                    0 => r"c:\root\".to_owned(),
+                    1..=LIMIT => format!(r"c:\root\{i}\"),
+                    _ => format!(r"c:\other{i}\"),
+                };
+                db.execute(
+                    "INSERT INTO directory VALUES(?1,X'6100',?2)",
+                    rusqlite::params![i, key],
+                )
+                .unwrap();
+                let bytes = (3 * LIMIT - i) as u64;
+                Finding {
+                    order: i as u32,
+                    node: i as i64,
+                    before: Some(0),
+                    after: Some(bytes),
+                    magnitude: Some(bytes),
+                    state: "compared",
+                }
+            })
+            .collect();
+        let ranked = rank_directories(&db, rows).unwrap();
+        assert_eq!(ranked.len(), LIMIT);
+        assert_eq!(ranked[0].key, "0");
+        for (index, item) in ranked.iter().enumerate().skip(1) {
+            assert_eq!(item.key, (LIMIT + index).to_string());
+        }
+    }
+
+    #[test]
+    fn identical_titles_do_not_merge_distinct_products() {
+        let mut usage = SoftwareGrowth::default();
+        for (product, after) in [("A", 120), ("B", 90)] {
+            usage.observe(
+                &format!(r"C:\{product}\"),
+                Some(Owner {
+                    product: product.into(),
+                    title: "Editor".into(),
+                }),
+                None,
+                Some((Amounts { before: 100, after }, true)),
+            );
+        }
+        let (growth, decline) = usage.finish("");
+        assert_eq!(growth[0].key, "A");
+        assert_eq!(growth[0].delta_bytes.as_deref(), Some("20"));
+        assert_eq!(decline[0].key, "B");
+        assert_eq!(decline[0].delta_bytes.as_deref(), Some("-10"));
+    }
+}

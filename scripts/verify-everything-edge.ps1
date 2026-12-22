@@ -88,9 +88,9 @@ folder_update_types=0
 index_folder_size=1
 "@ | Set-Content -LiteralPath $config -Encoding utf8BOM
 
-$build = cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run --message-format json
+$build = cargo test --lib --locked --no-run --message-format json
 $native = $build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
-    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'dir-lens' -and $_.profile.test -and $_.executable
+    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'dir_lens' -and $_.profile.test -and $_.executable
 } | Select-Object -Last 1 -ExpandProperty executable
 if (!$native) { throw '找不到 Windows SDK 测试程序。' }
 

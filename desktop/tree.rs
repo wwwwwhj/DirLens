@@ -1,0 +1,347 @@
+use dir_lens::{
+    db::{self, Cursor, Mode, Sort, View},
+    model::{Attribution, FileSort, Result, Snapshot},
+    service::Service,
+};
+
+pub const LIMIT: u32 = 100;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub id: Option<i64>,
+    pub parent: Option<i64>,
+    pub parent_bytes: Option<String>,
+    pub children: bool,
+    pub name: String,
+    pub path: String,
+    pub bytes: Option<String>,
+    pub state: &'static str,
+    pub attrs: Option<u32>,
+    pub modified: Option<i64>,
+    pub info: Attribution,
+}
+
+#[derive(Clone)]
+pub enum Load {
+    Root,
+    Children(i64),
+    Directories(Cursor),
+    Files(Option<i64>, u32),
+}
+
+pub enum Item {
+    Entry(Box<Entry>),
+    More(Load, String),
+    Empty(i64),
+}
+
+pub struct Row {
+    pub depth: usize,
+    pub item: Item,
+}
+
+impl Row {
+    pub fn entry(&self) -> Option<&Entry> {
+        match &self.item {
+            Item::Entry(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn key(&self) -> (u8, Option<i64>, u32, &str) {
+        match &self.item {
+            Item::Entry(e) => (0, e.id, 0, &e.path),
+            Item::More(Load::Directories(c), _) => (1, c.view.parent, c.offset, ""),
+            Item::More(Load::Files(parent, offset), _) => (2, *parent, *offset, ""),
+            Item::Empty(id) => (3, Some(*id), 0, ""),
+            Item::More(..) => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Quick {
+    #[default]
+    All,
+    Safe,
+    Protected,
+    System,
+    Unknown,
+    Missing,
+    Junk,
+    Suspect,
+    Cache,
+    Temp,
+}
+
+#[derive(Clone)]
+pub struct Filter {
+    pub quick: Quick,
+    pub exact: Option<String>,
+    pub mode: Mode,
+    pub purpose: Option<dir_lens::model::Purpose>,
+    pub junk: Option<dir_lens::model::JunkClass>,
+    pub software: Option<String>,
+    pub query: String,
+    pub root: Option<i64>,
+    pub sort: Sort,
+    pub files: bool,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            quick: Quick::All,
+            exact: None,
+            mode: Mode::Branch,
+            purpose: None,
+            junk: None,
+            software: None,
+            query: String::new(),
+            root: None,
+            sort: Sort::Largest,
+            files: true,
+        }
+    }
+}
+
+impl Filter {
+    pub fn hierarchical(&self) -> bool {
+        self.mode == Mode::Branch
+            && self.query.is_empty()
+            && self.software.is_none()
+            && self.quick == Quick::All
+    }
+    pub fn read(&self, svc: &Service, snap: &Snapshot, load: &Load) -> Result<Vec<Item>> {
+        if matches!(load, Load::Root)
+            && let Some(path) = self.exact.clone()
+        {
+            let id = snap.id;
+            let d = svc.db.read(move |c| db::find_directory(c, id, &path))?;
+            return Ok(vec![Item::from(d)]);
+        }
+        let parent = match load {
+            Load::Children(id) => Some(*id),
+            Load::Directories(c) => c.view.parent,
+            Load::Files(p, _) => *p,
+            Load::Root => self.root,
+        };
+        let mut rows = Vec::new();
+        let id = snap.id;
+        if !matches!(load, Load::Files(..)) {
+            let cursor = if let Load::Directories(c) = load {
+                Some(c.clone())
+            } else {
+                None
+            };
+            let view = View {
+                parent,
+                mode: if self.mode == Mode::Branch && !self.hierarchical() {
+                    Mode::All
+                } else {
+                    self.mode.clone()
+                },
+                purpose: self.purpose,
+                junk_class: match self.quick {
+                    Quick::Unknown => Some(dir_lens::model::JunkClass::Unknown),
+                    Quick::Junk => Some(dir_lens::model::JunkClass::Junk),
+                    Quick::Suspect => Some(dir_lens::model::JunkClass::SuspectedJunk),
+                    Quick::Cache => Some(dir_lens::model::JunkClass::RebuildableCache),
+                    Quick::Temp => Some(dir_lens::model::JunkClass::LogTemp),
+                    _ => self.junk,
+                },
+                system_only: self.quick == Quick::System,
+                missing_size: self.quick == Quick::Missing,
+                deletability: match self.quick {
+                    Quick::Safe => Some(dir_lens::model::Deletability::Deletable),
+                    Quick::Protected => Some(dir_lens::model::Deletability::DoNotDelete),
+                    _ => None,
+                },
+                software: self.software.clone(),
+                search: self.query.clone(),
+                sort: self.sort.clone(),
+                ..View::default()
+            };
+            let rev = snap.revision;
+            let page = svc
+                .db
+                .read(move |conn| db::page(conn, id, rev, view, cursor, LIMIT))?;
+            rows.extend(page.rows.into_iter().map(Item::from));
+            if let Some(c) = page.next {
+                rows.push(Item::More(Load::Directories(c), "加载更多目录…".into()));
+            }
+        }
+        // 文件来自当前索引。目录使用快照游标，文件使用独立偏移，任一侧翻页都保留另一侧。
+        if self.files
+            && self.hierarchical()
+            && snap.require_current().is_ok()
+            && !matches!(load, Load::Directories(_))
+        {
+            let offset = if let Load::Files(_, n) = load { *n } else { 0 };
+            let sort = match self.sort {
+                Sort::Name => FileSort::NameAsc,
+                Sort::NameDesc => FileSort::NameDesc,
+                Sort::Oldest => FileSort::DateModifiedAsc,
+                Sort::Newest => FileSort::DateModifiedDesc,
+                Sort::Smallest => FileSort::SizeAsc,
+                _ => FileSort::SizeDesc,
+            };
+            match svc.directory_files(id, parent, sort, offset, LIMIT) {
+                Ok(page) => {
+                    let parent_bytes = if let Some(node) = parent {
+                        let d = svc
+                            .db
+                            .read(move |conn| db::node(conn, id, node).map(|d| d.directory))?;
+                        if d.size_state == "partial" {
+                            None
+                        } else {
+                            d.bytes
+                        }
+                    } else {
+                        snap.volume_used_bytes.clone()
+                    };
+                    for f in page.rows {
+                        rows.push(Item::Entry(Box::new(Entry {
+                            id: None,
+                            parent,
+                            parent_bytes: parent_bytes.clone(),
+                            children: false,
+                            name: f.name,
+                            path: f.path,
+                            bytes: f.bytes,
+                            state: f.size_state,
+                            attrs: f.attributes,
+                            modified: f.modified,
+                            info: f.attribution,
+                        })));
+                    }
+                    if let Some(next) = page.next_offset {
+                        rows.push(Item::More(
+                            Load::Files(parent, next),
+                            format!("加载更多文件 · 已读 {next} / {}", page.total_count),
+                        ));
+                    }
+                }
+                Err(e) => rows.push(Item::More(
+                    Load::Files(parent, offset),
+                    format!("重试读取文件 · {}", e.detail),
+                )),
+            }
+        }
+        if rows.is_empty()
+            && let Some(parent) = parent
+            && !matches!(load, Load::Files(..))
+        {
+            rows.push(Item::Empty(parent));
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Default)]
+pub struct Tree {
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    pub files: usize,
+    pub filter: Filter,
+}
+
+impl Tree {
+    pub fn entry(&self) -> Option<&Entry> {
+        self.rows.get(self.selected)?.entry()
+    }
+    pub fn open(&self, i: usize) -> bool {
+        self.rows
+            .get(i + 1)
+            .is_some_and(|r| r.depth > self.rows[i].depth)
+    }
+    pub fn expandable(&self, e: &Entry) -> bool {
+        e.id.is_some() && (e.children || self.filter.files) && self.filter.hierarchical()
+    }
+
+    pub fn apply(&mut self, load: Load, mut items: Vec<Item>) {
+        let i = self.selected;
+        let (range, depth) = match load {
+            Load::Root => {
+                self.selected = 0;
+                (0..self.rows.len(), 0)
+            }
+            Load::Children(_) => (i + 1..i + 1, self.rows[i].depth + 1),
+            Load::Files(parent, _) => {
+                // 实时索引在翻页期间可能发生变化。
+                let seen: std::collections::HashSet<_> = self.rows[..i]
+                    .iter()
+                    .filter_map(Row::entry)
+                    .filter(|e| e.id.is_none() && e.parent == parent)
+                    .map(|e| e.path.as_str())
+                    .collect();
+                items.retain(
+                    |item| !matches!(item, Item::Entry(e) if seen.contains(e.path.as_str())),
+                );
+                (i..i + 1, self.rows[i].depth)
+            }
+            Load::Directories(_) => (i..i + 1, self.rows[i].depth),
+        };
+        self.rows
+            .splice(range, items.into_iter().map(|item| Row { depth, item }));
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.count_files();
+    }
+
+    pub fn count_files(&mut self) {
+        self.files = self
+            .rows
+            .iter()
+            .filter_map(Row::entry)
+            .filter(|e| e.id.is_none())
+            .count();
+    }
+    pub fn activate(&mut self) -> Option<Load> {
+        let i = self.selected;
+        let row = self.rows.get(i)?;
+        match &row.item {
+            Item::More(load, _) => Some(load.clone()),
+            Item::Entry(e) if self.expandable(e) => {
+                if !self.open(i) {
+                    return e.id.map(Load::Children);
+                }
+                let count = self.rows[i + 1..]
+                    .iter()
+                    .take_while(|r| r.depth > row.depth)
+                    .count();
+                self.rows.drain(i + 1..i + 1 + count);
+                self.count_files();
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn left(&mut self) {
+        let i = self.selected;
+        if self.open(i) {
+            self.activate();
+        } else if let Some(p) = self.rows[..i]
+            .iter()
+            .rposition(|r| r.depth < self.rows[i].depth)
+        {
+            self.selected = p;
+        }
+    }
+}
+impl From<dir_lens::model::Directory> for Item {
+    fn from(d: dir_lens::model::Directory) -> Self {
+        Item::Entry(Box::new(Entry {
+            id: Some(d.id),
+            parent: d.parent_id,
+            parent_bytes: d.parent_bytes,
+            children: d.has_children,
+            name: d.name,
+            path: d.path,
+            bytes: d.bytes,
+            state: d.size_state,
+            attrs: d.attributes,
+            modified: d.modified,
+            info: d.attribution,
+        }))
+    }
+}

@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: DirLens.DirLens
-PackageVersion: 0.8.2
+PackageVersion: 0.9.0
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19041.0
@@ -9,7 +9,7 @@ Scope: user
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/dir-lens/dir-lens/releases/download/v0.8.2/dir-lens-0.8.2-windows-x64-setup.exe
-    InstallerSha256: 3909A8ACF597CA905AE0BB6B12502518DF775192EC6EBE9D0BD82EAEC807DB3F
+    InstallerUrl: https://github.com/dir-lens/dir-lens/releases/download/v0.9.0/dir-lens-0.9.0-windows-x64-setup.exe
+    InstallerSha256: BB328A487E5B32DE1AE69AD999547AB962D61BB93BEBA70620B3D6509C8268F8
 ManifestType: installer
 ManifestVersion: 1.6.0

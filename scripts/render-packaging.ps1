@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$RepoSlug = 'dir-lens/dir-lens',
     [string]$PortableHash,
     [string]$InstallerHash,
@@ -8,8 +8,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-$tauri = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw -Encoding utf8 | ConvertFrom-Json
-$version = $tauri.version
+$version = & (Join-Path $PSScriptRoot 'release-version.ps1')
 if ($version -notmatch '^\d+\.\d+\.\d+$') {
     throw "无效的应用版本号: $version"
 }
@@ -52,7 +51,7 @@ foreach ($field in 'InstallerUrl', 'InstallerSha256') {
 $scoop = Get-Content -LiteralPath $scoopPath -Raw -Encoding utf8 | ConvertFrom-Json
 if ($Check) {
     if ($scoop.version -ne $version) {
-        throw "Scoop 清单版本 ($($scoop.version)) 与 tauri.conf.json ($version) 不一致"
+        throw "Scoop 清单版本 ($($scoop.version)) 与 Cargo.toml ($version) 不一致"
     }
     if (-not ($scoop.bin -contains 'dir-lens-cli.exe')) {
         throw "Scoop 清单缺少 dir-lens-cli.exe 入口"
@@ -93,7 +92,7 @@ if ($PortableHash) {
     $scoop.architecture.'64bit'.hash = $PortableHash.ToLowerInvariant()
 }
 $scoop.autoupdate.architecture.'64bit'.url = "https://github.com/$RepoSlug/releases/download/v`$version/dir-lens-`$version-windows-x64.zip"
-[IO.File]::WriteAllText((Resolve-Path $scoopPath), ($scoop | ConvertTo-Json -Depth 8) + "`n", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Resolve-Path $scoopPath), ($scoop | ConvertTo-Json -Depth 8).Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
 
 foreach ($wf in @($wingetVersionPath, $wingetInstallerPath, $wingetZhPath, $wingetEnPath)) {
     $raw = Get-Content -LiteralPath $wf -Raw -Encoding utf8

@@ -1,0 +1,4668 @@
+use crate::{
+    model::*,
+    rules::Rules,
+    software::{decode, encode, path_key},
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
+};
+
+mod capture;
+pub(crate) mod files;
+mod search_blocks;
+pub(crate) use capture::Capture;
+
+pub const MAX_ROWS: u32 = 1_000_000;
+const NEW_PAGE_BYTES: u32 = 16 * 1024;
+const MAX_DB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const CHECKPOINT_BYTES: u32 = 32 * 1024 * 1024;
+const MAX_PAGE: u32 = 200;
+const SEARCH_WINDOW: u32 = 1024;
+const PAGE_BYTES: usize = 512 * 1024;
+pub const SOURCE: &str = "Everything SDK2";
+
+// 仅验收时写数字，既不保存用户路径，也不在生产环境累积逐页样本。
+pub fn metric(key: &'static str, value: u64) {
+    use std::{
+        io::Write,
+        sync::{Mutex, OnceLock},
+    };
+    static OUT: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
+    if let Some(out) = OUT.get_or_init(|| {
+        let home = PathBuf::from(std::env::var_os("DIR_LENS_ACCEPTANCE_DIR")?);
+        if !home.is_absolute() {
+            return None;
+        }
+        fs::File::create_new(home.join("performance.tsv"))
+            .or_else(|_| fs::File::create_new(home.join("performance-restart.tsv")))
+            .ok()
+            .map(Mutex::new)
+    }) && let Ok(mut file) = out.lock()
+    {
+        let _ = writeln!(file, "{}\t{key}\t{value}", now());
+    }
+}
+
+pub(crate) fn elapsed(key: &'static str, start: std::time::Instant) {
+    metric(key, start.elapsed().as_micros() as u64);
+}
+
+// 仅在桌面验收环境记录进程累计量，重叠任务共用计数，不能将各段相加。日志不含路径。
+pub(crate) fn phase(stage: &'static str) {
+    use std::{
+        io::Write,
+        sync::{Mutex, OnceLock},
+    };
+    static OUT: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let home = PathBuf::from(std::env::var_os("DIR_LENS_ACCEPTANCE_DIR")?);
+        if !home.is_absolute() {
+            return None;
+        }
+        fs::File::create_new(home.join("capture-metrics.tsv"))
+            .ok()
+            .map(Mutex::new)
+    }) else {
+        return;
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessIoCounters(process: isize, counters: *mut u64) -> i32;
+    }
+    let mut values = [0u64; 6];
+    // SAFETY: IO_COUNTERS consists of six consecutive ULONGLONG fields, filled synchronously.
+    if let Ok(mut f) = out.lock()
+        && unsafe { GetProcessIoCounters(GetCurrentProcess(), values.as_mut_ptr()) } != 0
+    {
+        let _ = writeln!(f, "{}\t{stage}\t{}\t{}", now(), values[3], values[4]);
+    }
+}
+pub const COVERAGE: &str = "仅本次采集时默认实例索引可见的目录。排除项、未索引卷和采集期间的变化可能造成缺项。大小为索引递归逻辑大小，可能受硬链接等影响。";
+const SNAPSHOT: &str = "id,scope,started,finished,source,state,count,revision,size_indexed,attributes_indexed,current,volume_total_bytes,volume_used_bytes,size_source,missing_size_count,volume_id";
+type Work = Box<dyn FnOnce(&mut Connection) + Send>;
+pub(crate) struct Pending<T>(mpsc::Receiver<Result<T>>);
+
+impl<T> Pending<T> {
+    pub(crate) fn wait(self) -> Result<T> {
+        self.0
+            .recv()
+            .map_err(|_| Error::new("database", "数据库线程已退出"))?
+    }
+}
+
+#[derive(Clone)]
+pub struct Db {
+    tx: SyncSender<Work>,
+    search: std::sync::Arc<search_blocks::Worker>,
+    interactive: Arc<std::sync::Mutex<Option<search_blocks::Position>>>,
+    pub home: PathBuf,
+}
+impl Db {
+    pub fn open(home: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&home)?;
+        let db = home.join("inventory.sqlite3");
+        let (ready, result) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel::<Work>(8);
+        std::thread::Builder::new()
+            .name("directory-cache".into())
+            .spawn(move || match initialize(&db) {
+                Ok(mut conn) => {
+                    let _ = ready.send(Ok(()));
+                    while let Ok(work) = rx.recv() {
+                        work(&mut conn);
+                    }
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                }
+            })?;
+        result
+            .recv()
+            .map_err(|_| Error::new("database", "数据库线程未启动"))??;
+        let search = search_blocks::Worker::start(home.join("inventory.sqlite3"));
+        let db = Self {
+            tx,
+            search,
+            home,
+            interactive: Default::default(),
+        };
+        db.refresh_search();
+        Ok(db)
+    }
+    pub(crate) fn refresh_search(&self) {
+        self.search.request();
+    }
+    pub fn call<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.dispatch(work, false)?.wait()
+    }
+
+    // 仅文本搜索使用一条临时只读连接，避免被增长、分类等长查询阻塞。
+    // 软件筛选仍复用原连接的归属临时表。每次只允许一个额外读者，读完立即归还页缓存。
+    pub fn directory_page(
+        &self,
+        id: i64,
+        revision: u32,
+        view: View,
+        cursor: Option<Cursor>,
+        limit: u32,
+    ) -> Result<Page> {
+        if view.search.trim().is_empty() || view.software.is_some() {
+            return self.read(move |c| page(c, id, revision, view, cursor, limit));
+        }
+        let queued = std::time::Instant::now();
+        let mut position = self.interactive.lock().unwrap_or_else(|e| e.into_inner());
+        elapsed("search_queue_us", queued);
+        let start = std::time::Instant::now();
+        let mut conn = Connection::open_with_flags(
+            self.home.join("inventory.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout=1000; PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA temp.cache_size=-480")?;
+        let tx = conn.transaction()?;
+        elapsed("search_open_us", start);
+        let result = page_from(&tx, id, revision, view, cursor, limit, &mut position)?;
+        tx.commit()?;
+        elapsed("search_sql_us", start);
+        Ok(result)
+    }
+
+    // 重新识别在另一个 WAL 连接提交。版本检查和后续查询必须共享同一个读快照。
+    pub fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let value = work(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+    }
+
+    // 后台写入允许等待队列空位。尤其是采集收尾，丢弃任务会让快照一直处于采集中。
+    pub fn write_task<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.dispatch(work, true)?.wait()
+    }
+
+    pub(crate) fn queue_insert(&self, snapshot: i64, rows: Vec<Prepared>) -> Result<Pending<u32>> {
+        self.dispatch(move |conn| insert(conn, snapshot, rows), true)
+    }
+
+    fn dispatch<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        wait: bool,
+    ) -> Result<Pending<T>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let task: Work = Box::new(move |conn| {
+            let result = work(conn);
+            // 事务结束后再释放 ATTACH。否则历史读取会长期占用文件和页缓存。
+            let cleanup = files::release(conn);
+            let _ = tx.send(result.and_then(|value| cleanup.map(|()| value)));
+        });
+        if wait {
+            self.tx
+                .send(task)
+                .map_err(|_| Error::new("database", "数据库线程已退出"))?;
+        } else {
+            self.tx
+                .try_send(task)
+                .map_err(|_| Error::new("database_busy", "缓存队列已满，请稍后重试"))?;
+        }
+        Ok(Pending(rx))
+    }
+}
+pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > 10 {
+        return Err(Error::new(
+            "database_version",
+            format!("数据库版本过新 (v{version})，请使用更新版本的 DirLens"),
+        ));
+    }
+    Ok(version)
+}
+
+fn prepare_owner_tables(conn: &Connection) -> Result<()> {
+    // 软件归属和路径排序可能涉及整卷。限制临时页缓存，允许大排序溢写，避免峰值随路径总长增长。
+    conn.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-8192;")?;
+    // 旧快照继续读逐目录关联。新快照把同一解释的候选只存一次，读取时还原节点。
+    conn.execute_batch(
+        "CREATE TEMP TABLE class_totals(slot INTEGER PRIMARY KEY, name TEXT NOT NULL, count INTEGER, bytes TEXT, missing INTEGER);
+         CREATE TEMP TABLE evidence_nodes(evidence INTEGER,node INTEGER,
+            PRIMARY KEY(evidence,node)) WITHOUT ROWID;",
+    )?;
+    if supported_version(conn)? >= 8 {
+        conn.execute_batch(
+            "CREATE TEMP VIEW linked_candidate AS
+             SELECT snapshot,node,software,name FROM candidate
+             UNION ALL
+             SELECT c.snapshot,n.node,c.software,c.name FROM evidence_candidate c
+             JOIN evidence_nodes n ON n.evidence=c.evidence;",
+        )?;
+    } else {
+        conn.execute_batch("CREATE TEMP VIEW linked_candidate AS SELECT * FROM candidate;")?;
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE owner_map(
+        source TEXT, label TEXT, product TEXT, title TEXT, PRIMARY KEY(source,label)) WITHOUT ROWID;
+        CREATE INDEX owner_product ON owner_map(product);
+        CREATE TEMP TABLE owner_snapshot(id INTEGER, revision INTEGER);
+        CREATE TEMP TABLE scoped_owner(snapshot INTEGER,node INTEGER,source TEXT,product TEXT,title TEXT);
+        CREATE INDEX scoped_product ON scoped_owner(product,node);
+        CREATE TEMP TABLE software_owner(node INTEGER PRIMARY KEY, product TEXT NOT NULL,title TEXT NOT NULL);
+        CREATE INDEX software_product ON software_owner(product,node);
+        CREATE TEMP VIEW owner_candidates AS
+            SELECT c.snapshot,c.node,m.source,m.product,m.title
+            FROM linked_candidate c JOIN owner_map m ON m.source=c.software AND m.label=c.name
+            UNION ALL SELECT snapshot,node,source,product,title FROM scoped_owner;",
+    )?;
+    Ok(())
+}
+
+pub fn open_readonly(home: &Path) -> Result<Connection> {
+    let db = home.join("inventory.sqlite3");
+    if !db.is_file() {
+        return Err(Error::new(
+            "database_missing",
+            format!(
+                "未找到快照数据库 {}，请先在 DirLens 中采集至少一个驱动器快照",
+                db.display()
+            ),
+        ));
+    }
+    let conn = Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA busy_timeout=3000; PRAGMA cache_size=-16000;")?;
+    supported_version(&conn)?;
+    prepare_owner_tables(&conn)?;
+    Ok(conn)
+}
+
+// 老库保留现有页大小。所有写连接都按字节预算换算，避免换页后把上限放大四倍。
+pub(crate) fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
+    let page: u32 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    conn.execute_batch(&format!(
+        "PRAGMA max_page_count={}; PRAGMA wal_autocheckpoint={};",
+        MAX_DB_BYTES / u64::from(page),
+        CHECKPOINT_BYTES / page
+    ))
+}
+
+fn initialize(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    // 旧程序必须在修改日志模式、结构或采集状态之前拒绝新版本库。
+    let version = supported_version(&conn)?;
+    // v0 也可能是有数据的旧库。仅全新空库可以把中间检查点合并到最后一次。
+    let fresh = version == 0
+        && conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if fresh {
+        conn.pragma_update(None, "page_size", NEW_PAGE_BYTES)?;
+    }
+    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        PRAGMA temp_store=FILE; PRAGMA cache_size=-4096;
+        BEGIN;
+        CREATE TABLE IF NOT EXISTS snapshot(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER,
+            source TEXT NOT NULL, state TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+            size_indexed INTEGER NOT NULL, attributes_indexed INTEGER NOT NULL, current INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS directory_search_index(
+            snapshot INTEGER PRIMARY KEY REFERENCES snapshot(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL, blocks INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS directory_search_block(
+            snapshot INTEGER NOT NULL REFERENCES directory_search_index(snapshot) ON DELETE CASCADE,
+            part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(snapshot,part)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS explanation(id INTEGER PRIMARY KEY, snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+            value TEXT NOT NULL, UNIQUE(snapshot,value));
+        CREATE TABLE IF NOT EXISTS directory(id INTEGER PRIMARY KEY AUTOINCREMENT, snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+            native BLOB NOT NULL, parent BLOB NOT NULL, name TEXT NOT NULL, display TEXT NOT NULL, search TEXT NOT NULL,
+            bytes INTEGER, attrs INTEGER, purpose TEXT NOT NULL, owner_level TEXT NOT NULL, attribution INTEGER NOT NULL,
+            UNIQUE(snapshot,native));
+        CREATE INDEX IF NOT EXISTS directory_snapshot_id ON directory(snapshot,id);
+        CREATE INDEX IF NOT EXISTS directory_size ON directory(snapshot,bytes DESC,id);
+        CREATE INDEX IF NOT EXISTS directory_purpose ON directory(snapshot,purpose,id);
+        CREATE TABLE IF NOT EXISTS candidate(snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+            node INTEGER NOT NULL REFERENCES directory(id) ON DELETE CASCADE, software TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(node,software));
+        CREATE INDEX IF NOT EXISTS candidate_filter ON candidate(snapshot,software,node);
+        CREATE TABLE IF NOT EXISTS annotation(scope TEXT NOT NULL,native BLOB NOT NULL, snapshot INTEGER NOT NULL,
+            revision INTEGER NOT NULL, observed INTEGER NOT NULL, value TEXT NOT NULL, identity BLOB, PRIMARY KEY(scope,native));
+        UPDATE snapshot SET state='interrupted', finished=strftime('%s','now')*1000, revision=revision+1 WHERE state='collecting';
+        COMMIT;")?;
+    if version == 0 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("INSERT INTO explanation(snapshot,value) SELECT DISTINCT snapshot,attribution FROM directory;
+            UPDATE directory AS d SET attribution=(SELECT id FROM explanation e WHERE e.snapshot=d.snapshot AND e.value=d.attribution);
+            PRAGMA user_version=1;")?;
+        tx.commit()?;
+    }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("ALTER TABLE snapshot ADD COLUMN volume_total_bytes TEXT;
+            ALTER TABLE snapshot ADD COLUMN volume_used_bytes TEXT;
+            ALTER TABLE snapshot ADD COLUMN size_source TEXT NOT NULL DEFAULT 'none';
+            ALTER TABLE directory ADD COLUMN parent_id INTEGER;
+            ALTER TABLE directory ADD COLUMN size_state TEXT NOT NULL DEFAULT 'not_indexed';
+            ALTER TABLE directory ADD COLUMN has_children INTEGER NOT NULL DEFAULT 0;
+            DROP INDEX IF EXISTS directory_branch;
+            ALTER TABLE directory DROP COLUMN display;
+            UPDATE snapshot SET size_source='everything_folder_index' WHERE size_indexed=1;
+            UPDATE directory AS d SET parent_id=p.id,parent=X'' FROM directory AS p
+                WHERE d.parent<>X'' AND p.snapshot=d.snapshot AND p.native=d.parent;
+            UPDATE directory SET size_state='indexed' WHERE bytes IS NOT NULL;
+            CREATE INDEX directory_parent_size ON directory(snapshot,parent_id,bytes DESC,name,id);
+            CREATE INDEX directory_parent_name ON directory(snapshot,parent_id,name COLLATE NOCASE,id);
+            CREATE INDEX directory_unlinked ON directory(snapshot,parent) WHERE parent_id IS NULL AND parent<>X'';
+            UPDATE directory AS d SET has_children=1 WHERE EXISTS(
+                SELECT 1 FROM directory AS c WHERE c.snapshot=d.snapshot AND c.parent_id=d.id);
+            PRAGMA user_version=2;")?;
+        tx.commit()?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE directory ADD COLUMN system_scope TEXT NOT NULL DEFAULT 'unknown';
+            ALTER TABLE directory ADD COLUMN junk_class TEXT NOT NULL DEFAULT 'unknown';
+            ALTER TABLE directory ADD COLUMN deletability TEXT NOT NULL DEFAULT 'unknown';
+            CREATE INDEX directory_system_scope ON directory(snapshot,system_scope);
+            CREATE INDEX directory_junk_class ON directory(snapshot,junk_class);
+            CREATE INDEX directory_deletability ON directory(snapshot,deletability);
+            PRAGMA user_version=3;",
+        )?;
+        tx.commit()?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+    }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE snapshot ADD COLUMN missing_size_count INTEGER NOT NULL DEFAULT 0;
+             UPDATE snapshot SET missing_size_count=(SELECT COUNT(*) FROM directory
+                 WHERE directory.snapshot=snapshot.id AND bytes IS NULL);
+             DROP INDEX directory_parent_size;
+             CREATE INDEX directory_parent_size ON directory(snapshot,parent_id,bytes DESC,name COLLATE NOCASE,id);
+             PRAGMA user_version=4;",
+        )?;
+        tx.commit()?;
+        if !fresh {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        // 旧库仅有盘符，无法证明当前挂载的卷就是采集时的卷。保留记录供查阅。
+        // 旧版 rolled_up 也未区分子目录估算、部分文件与完整文件汇总。
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS current_scope;
+             ALTER TABLE snapshot ADD COLUMN volume_id TEXT NOT NULL DEFAULT '';
+             UPDATE snapshot SET current=0;
+             CREATE UNIQUE INDEX current_volume ON snapshot(scope,volume_id) WHERE current=1;
+             UPDATE directory SET size_state='partial' WHERE size_state='rolled_up';
+             UPDATE snapshot SET missing_size_count=(SELECT COUNT(*) FROM directory
+                 WHERE directory.snapshot=snapshot.id AND (bytes IS NULL OR size_state='partial'));
+             CREATE TABLE annotation_link(snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+                 native BLOB NOT NULL,identity BLOB NOT NULL,PRIMARY KEY(snapshot,native));
+             PRAGMA user_version=5;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE directory ADD COLUMN modified INTEGER;
+             PRAGMA user_version=6;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS directory_search ON directory(snapshot,search);
+             PRAGMA user_version=7;",
+        )?;
+        tx.commit()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    }
+    if version < 8 {
+        // 名称排序一直使用 NOCASE，旧的二进制名称索引无法提供该顺序。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS evidence_candidate(
+                 snapshot INTEGER NOT NULL, evidence INTEGER NOT NULL REFERENCES explanation(id) ON DELETE CASCADE,
+                 software TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(evidence,software)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS evidence_software ON evidence_candidate(snapshot,software,name);
+             DROP INDEX IF EXISTS directory_name;
+             PRAGMA user_version=8;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 9 {
+        conn.execute_batch("BEGIN;
+            CREATE TABLE IF NOT EXISTS snapshot_file(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
+            PRAGMA user_version=9; COMMIT;")?;
+    }
+    if version < 10 {
+        let tx = conn.transaction()?;
+        files::upgrade(&tx)?;
+        tx.execute_batch("PRAGMA user_version=10")?;
+        tx.commit()?;
+    }
+    files::reap(&conn)?;
+    prepare_owner_tables(&conn)?;
+    // 旧库一个完整导入批次约写 6,000 页。让相邻批次复用 WAL，收尾仍显式执行 TRUNCATE。
+    configure_writer(&conn)?;
+    Ok(conn)
+}
+
+// 数据库线程串行处理请求。仅缓存当前快照的映射，旧快照也能使用新别名，无需重写原始证据。
+pub(crate) fn prepare_owners(conn: &Connection, info: &Snapshot) -> Result<()> {
+    files::bind(conn, info.id)?;
+    if conn
+        .prepare_cached("SELECT 1 FROM owner_snapshot WHERE id=?1 AND revision=?2")?
+        .exists(params![info.id, info.revision])?
+    {
+        return Ok(());
+    }
+    // 单独调用时也要保证临时表更新原子性，已有读事务时由调用方统一提交。
+    let transaction = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let tx = conn;
+    tx.execute_batch(
+        "DELETE FROM owner_snapshot; DELETE FROM owner_map; DELETE FROM scoped_owner;
+         DELETE FROM software_owner; DELETE FROM evidence_nodes;",
+    )?;
+    // 只在用户查看软件归属时为这一份快照建立数字反查索引，避免每个厂商都重读目录表。
+    if supported_version(tx)? >= 8 {
+        tx.execute(
+            "INSERT INTO evidence_nodes SELECT attribution,id FROM directory
+             WHERE snapshot=?1 AND EXISTS(SELECT 1 FROM evidence_candidate WHERE snapshot=?1)",
+            [info.id],
+        )?;
+    }
+    {
+        let mut pairs =
+            tx.prepare("SELECT DISTINCT software,name FROM linked_candidate WHERE snapshot=?1")?;
+        let mut rows = pairs.query([info.id])?;
+        let mut insert = tx.prepare("INSERT INTO owner_map VALUES (?1,?2,?3,?4)")?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let label: String = row.get(1)?;
+            if let Some(vendor) = crate::ownership::scoped_vendor(&source, &label) {
+                let mut paths = tx.prepare(
+                    "SELECT d.id,d.search FROM linked_candidate c JOIN directory d ON d.id=c.node
+                    WHERE c.snapshot=?1 AND c.software=?2 AND c.name=?3",
+                )?;
+                let mut nodes = paths.query(params![info.id, source, label])?;
+                let mut save = tx.prepare("INSERT INTO scoped_owner VALUES (?1,?2,?3,?4,?5)")?;
+                while let Some(node) = nodes.next()? {
+                    let path: String = node.get(1)?;
+                    if let Some((product, title)) = crate::ownership::scoped_product(vendor, &path)
+                    {
+                        save.execute(params![
+                            info.id,
+                            node.get::<_, i64>(0)?,
+                            source,
+                            product,
+                            title
+                        ])?;
+                    }
+                }
+            } else if let Some((product, title)) = crate::ownership::identity(&source, &label) {
+                insert.execute(params![source, label, product, title])?;
+            }
+        }
+    }
+    // 快照保留所有原始关联。临时表只负责占用归属，列表和筛选共用这一结果。
+    tx.execute(
+        "INSERT INTO software_owner(node,product,title)
+         SELECT node,product,title FROM owner_candidates WHERE snapshot=?1
+         ON CONFLICT(node) DO UPDATE SET
+            product=CASE WHEN product=excluded.product THEN product ELSE 'shared:review' END,
+            title=CASE WHEN product=excluded.product THEN min(title,excluded.title) ELSE '归属待核对' END",
+        [info.id],
+    )?;
+    // 仅多产品目录需要解析原始证据。相同最高等级没有唯一胜者时保留待核对分组。
+    tx.execute(
+        "WITH ranked AS (
+            SELECT m.node,m.product,min(m.title) AS title,
+                MAX(CASE j.value->>'level' WHEN 'strong_evidence' THEN 3
+                    WHEN 'supported' THEN 2 WHEN 'heuristic' THEN 1 ELSE 0 END) AS score
+            FROM software_owner o JOIN directory d ON d.id=o.node
+            JOIN explanation e ON e.id=d.attribution AND e.snapshot=d.snapshot
+            JOIN owner_candidates m ON m.node=o.node AND m.snapshot=d.snapshot
+            LEFT JOIN json_each(e.value,'$.candidates') j ON j.value->>'id'=m.source
+            WHERE o.product='shared:review' AND d.snapshot=?1 GROUP BY m.node,m.product
+        ), winners AS (
+            SELECT *,rank() OVER (PARTITION BY node ORDER BY score DESC) AS pos FROM ranked
+        )
+        UPDATE software_owner SET product=w.product,title=w.title FROM
+            (SELECT node,min(product) AS product,min(title) AS title FROM winners
+             WHERE pos=1 GROUP BY node HAVING count(*)=1) w WHERE software_owner.node=w.node",
+        [info.id],
+    )?;
+    tx.execute(
+        "INSERT INTO owner_snapshot VALUES (?1,?2)",
+        params![info.id, info.revision],
+    )?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
+    Ok(())
+}
+fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<()> {
+    // SQLite yields once for each reclaimed page, so stepping only once leaves the file large.
+    let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+    let mut pages = stmt.query([])?;
+    while pages.next()?.is_some() {}
+    Ok(())
+}
+fn read_snapshot(row: &Row<'_>) -> rusqlite::Result<Snapshot> {
+    Ok(Snapshot {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        volume_id: row.get(15)?,
+        started: row.get(2)?,
+        finished: row.get(3)?,
+        source: row.get(4)?,
+        state: row.get(5)?,
+        count: row.get(6)?,
+        revision: row.get(7)?,
+        size_indexed: row.get(8)?,
+        attributes_indexed: row.get(9)?,
+        current: row.get(10)?,
+        volume_total_bytes: row.get(11)?,
+        volume_used_bytes: row.get(12)?,
+        size_source: row.get(13)?,
+        missing_size_count: row.get(14)?,
+    })
+}
+pub fn snapshot(conn: &Connection, id: i64) -> Result<Snapshot> {
+    conn.query_row(
+        &format!("SELECT {SNAPSHOT} FROM snapshot WHERE id=?1"),
+        [id],
+        read_snapshot,
+    )
+    .optional()?
+    .ok_or_else(|| Error::new("snapshot_missing", "快照已过期或已清除"))
+}
+pub fn snapshots(conn: &Connection, scope: &str) -> Result<Vec<Snapshot>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SNAPSHOT} FROM snapshot WHERE scope=?1 ORDER BY id DESC"
+    ))?;
+    Ok(stmt
+        .query_map([scope], read_snapshot)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn mounted_snapshots(conn: &Connection, scope: &str, mounted: &str) -> Result<Vec<Snapshot>> {
+    let mut rows = snapshots(conn, scope)?;
+    // 未绑定卷的旧快照仅供历史查阅，不能用作当前卷的分析依据。
+    rows.retain(|s| s.volume_id.is_empty() || s.volume_id == mounted);
+    Ok(rows)
+}
+
+pub fn begin(
+    conn: &mut Connection,
+    scope: &str,
+    source: &str,
+    size: bool,
+    attrs: bool,
+    volume: Option<&DriveInfo>,
+) -> Result<i64> {
+    conn.execute("INSERT INTO snapshot(scope,source,started,state,size_indexed,attributes_indexed,volume_total_bytes,volume_used_bytes,size_source,volume_id)
+        VALUES (?1,?2,?3,'collecting',?4,?5,?6,?7,CASE WHEN ?4 THEN 'everything_folder_index' ELSE 'none' END,?8)",
+        params![scope, source, now(), size, attrs, volume.and_then(|v| v.total_bytes.as_deref()), volume.and_then(|v| v.used_bytes.as_deref()), volume.map_or("fixture", |v| v.volume_id.as_str())])?;
+    Ok(conn.last_insert_rowid())
+}
+fn wire<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| Error::new("encoding", e.to_string()))
+}
+fn parse<T: serde::de::DeserializeOwned>(text: String) -> Result<T> {
+    serde_json::from_str(&text).map_err(|e| Error::new("encoding", e.to_string()))
+}
+fn enum_tag<T: Serialize>(value: &T) -> Result<String> {
+    Ok(wire(value)?.trim_matches('"').to_owned())
+}
+
+pub struct Prepared {
+    native: Vec<u8>,
+    parent_len: usize,
+    name: String,
+    search: String,
+    bytes: Option<i64>,
+    attrs: Option<u32>,
+    modified: Option<i64>,
+    evidence: Arc<PreparedEvidence>,
+}
+
+impl Prepared {
+    fn parent(&self) -> &[u8] {
+        &self.native[..self.parent_len]
+    }
+}
+
+struct PreparedEvidence {
+    purpose: String,
+    level: String,
+    system_scope: String,
+    junk_class: String,
+    deletability: String,
+    explain: Arc<str>,
+    candidates: Vec<Candidate>,
+}
+pub fn prepare(
+    scope: &str,
+    rows: Vec<NativeRow>,
+    rules: &Rules,
+    own_folders: &[&Path],
+) -> Result<Vec<Prepared>> {
+    // 证据包含观测时间和命中规则，必须按完整内容复用。池只存活一页，避免常驻全量索引。
+    let mut pool = HashMap::<Arc<str>, Arc<PreparedEvidence>>::new();
+    let mut encoded = Vec::new();
+    rows.into_iter()
+        .filter(|r| {
+            in_scope(scope, &r.path)
+                && r.path.file_name().is_some()
+                && r.path.parent().is_some()
+                && !own_folders
+                    .iter()
+                    .any(|folder| crate::software::path_matches(&r.path, folder, true))
+        })
+        .map(|row| {
+            let native = encode(&row.path);
+            let parent_path = row.path.parent().expect("filtered parent");
+            // 父目录是同一条原始 UTF-16 路径的前缀，无需再为每行分配和复制父路径。
+            use std::os::windows::ffi::OsStrExt;
+            let parent_len = if parent_path.file_name().is_none() {
+                0
+            } else {
+                parent_path.as_os_str().encode_wide().count() * 2
+            };
+            let explain = rules.explain(&row.path, row.attributes);
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &explain)
+                .map_err(|e| Error::new("encoding", e.to_string()))?;
+            let value =
+                std::str::from_utf8(&encoded).map_err(|e| Error::new("encoding", e.to_string()))?;
+            let evidence = if let Some(found) = pool.get(value) {
+                found.clone()
+            } else {
+                let key: Arc<str> = value.into();
+                let shared = Arc::new(PreparedEvidence {
+                    purpose: enum_tag(&explain.purpose)?,
+                    level: enum_tag(&explain.owner_level)?,
+                    system_scope: enum_tag(&explain.classification.system_scope)?,
+                    junk_class: enum_tag(&explain.classification.junk_class)?,
+                    deletability: enum_tag(&explain.classification.deletability)?,
+                    explain: key.clone(),
+                    candidates: explain.candidates,
+                });
+                pool.insert(key, shared.clone());
+                shared
+            };
+            Ok(Prepared {
+                native,
+                parent_len,
+                name: row
+                    .path
+                    .file_name()
+                    .expect("filtered name")
+                    .to_string_lossy()
+                    .into_owned(),
+                search: row.path.to_string_lossy().to_lowercase(),
+                bytes: row.bytes,
+                attrs: row.attributes,
+                modified: row.modified,
+                evidence,
+            })
+        })
+        .collect()
+}
+// 新子项可能指向旧父项，先前未关联的子项也可能在本批找到新父项。
+// 直接按 parent_id 取本批新父项，避免为每个目录重复查找整个子项范围。
+const MARK_PARENTS: &str = "UPDATE directory SET has_children=1 WHERE has_children=0 AND id IN (
+    SELECT parent_id FROM directory NOT INDEXED WHERE id>=?2 AND snapshot=?1 AND parent_id<?2
+    UNION ALL
+    SELECT parent_id FROM directory WHERE snapshot=?1 AND parent_id>=?2)";
+
+pub fn insert(conn: &mut Connection, id: i64, rows: Vec<Prepared>) -> Result<u32> {
+    let tx = conn.transaction()?;
+    let (added, missing) = append_rows(&tx, id, rows, None)?;
+    let updated = tx.execute(
+        "UPDATE snapshot SET count=count+?2,missing_size_count=missing_size_count+?3,revision=revision+1
+         WHERE id=?1 AND state='collecting'",
+        params![id, added, missing],
+    )?;
+    if updated != 1 {
+        return Err(Error::new("snapshot_stale", "采集代次已切换"));
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+fn append_rows(
+    tx: &Connection,
+    id: i64,
+    rows: Vec<Prepared>,
+    mut counts: Option<&mut capture::Counts>,
+) -> Result<(u32, u32)> {
+    let mut added = 0;
+    let mut missing = 0;
+    let mut first = None;
+    {
+        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified,has_children)
+            VALUES (?1,?2,CASE WHEN ?15 IS NULL THEN ?3 ELSE X'' END,?4,?5,?6,?7,?8,?9,?10,
+                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,?15,?11,?12,?13,?14,?16)
+            ON CONFLICT DO NOTHING")?;
+        let mut lookup_parent =
+            tx.prepare_cached("SELECT id FROM directory WHERE snapshot=?1 AND native=?2")?;
+        // Everything 按路径排序，大部分父项在同一批。只借用本批路径，跨批仍以同一快照的唯一索引为准。
+        let mut nodes = HashMap::<&[u8], i64>::with_capacity(rows.len());
+        // 先借用这一批的父路径。零仅表示有子项，不能当作已经解析出的父节点 ID。
+        for row in &rows {
+            if row.parent_len != 0 {
+                nodes.insert(row.parent(), 0);
+            }
+        }
+        let mut mark_old = tx.prepare_cached(
+            "UPDATE directory SET has_children=1 WHERE id=?1 AND snapshot=?2 AND has_children=0",
+        )?;
+        let mut save_evidence = tx.prepare_cached(
+            "INSERT INTO explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING",
+        )?;
+        let mut read_evidence =
+            tx.prepare_cached("SELECT id FROM explanation WHERE snapshot=?1 AND value=?2")?;
+        let mut candidate = tx.prepare_cached(SAVE_CANDIDATE)?;
+        // The same system or software evidence often covers thousands of directories.
+        let mut evidence_ids = HashMap::new();
+        for row in &rows {
+            let evidence = &row.evidence;
+            let key = Arc::as_ptr(evidence);
+            let evidence_id = if let Some(&existing) = evidence_ids.get(&key) {
+                existing
+            } else {
+                save_evidence.execute(params![id, evidence.explain.as_ref()])?;
+                let evidence_id = read_evidence
+                    .query_row(params![id, evidence.explain.as_ref()], |item| {
+                        item.get::<_, i64>(0)
+                    })?;
+                for item in &evidence.candidates {
+                    candidate.execute(params![id, evidence_id, item.id, item.name])?;
+                }
+                evidence_ids.insert(key, evidence_id);
+                evidence_id
+            };
+            let parent_id = if row.parent_len == 0 {
+                None
+            } else if let Some(&node) = nodes.get(row.parent()).filter(|&&node| node != 0) {
+                Some(node)
+            } else {
+                let parent = lookup_parent
+                    .query_row(params![id, row.parent()], |r| r.get(0))
+                    .optional()?;
+                if let Some(node) = parent {
+                    mark_old.execute(params![node, id])?;
+                    nodes.insert(row.parent(), node);
+                }
+                parent
+            };
+            if dir.execute(params![
+                id,
+                row.native,
+                row.parent(),
+                row.name,
+                row.search,
+                row.bytes,
+                row.attrs,
+                evidence.purpose,
+                evidence.level,
+                evidence_id,
+                evidence.system_scope,
+                evidence.junk_class,
+                evidence.deletability,
+                row.modified,
+                parent_id,
+                nodes.contains_key(row.native.as_slice()),
+            ])? == 0
+            {
+                continue;
+            }
+            if let Some(totals) = counts.as_deref_mut() {
+                totals.add(evidence);
+            }
+            let node = tx.last_insert_rowid();
+            nodes.insert(&row.native, node);
+            missing += u32::from(row.bytes.is_none());
+            first.get_or_insert(node);
+            added += 1;
+        }
+    }
+    if let Some(first) = first {
+        // 乱序子项可在后续页才找到父级。正常有序页只需检查很小的部分索引。
+        if tx.prepare_cached("SELECT 1 FROM directory INDEXED BY directory_unlinked WHERE snapshot=?1 AND parent_id IS NULL AND parent<>X'' LIMIT 1")?.exists([id])? {
+            link_parents(tx, id, first)?;
+        }
+    }
+    Ok((added, missing))
+}
+
+fn link_parents(tx: &Connection, id: i64, first: i64) -> Result<()> {
+    // Keep the parent path only for orphans, which can arrive before their parent in another batch.
+    tx.execute("WITH links AS MATERIALIZED (
+            SELECT child.id AS child_id,p.id AS parent_id FROM directory AS p NOT INDEXED
+            CROSS JOIN directory AS child INDEXED BY directory_unlinked
+                ON child.snapshot=?1 AND child.parent_id IS NULL AND child.parent<>X'' AND child.parent=p.native
+            WHERE p.id>=?2 AND p.snapshot=?1
+        ) UPDATE directory AS d SET parent_id=links.parent_id,parent=X'' FROM links
+            WHERE d.id=links.child_id", params![id, first])?;
+    tx.prepare_cached(MARK_PARENTS)?
+        .execute(params![id, first])?;
+    Ok(())
+}
+pub fn finish(conn: &mut Connection, id: i64, state: &'static str) -> Result<Snapshot> {
+    finish_with_retention(
+        conn,
+        id,
+        state,
+        crate::settings::AppSettings::default().snapshots_per_drive,
+    )
+}
+
+pub fn finish_with_retention(
+    conn: &mut Connection,
+    id: i64,
+    state: &'static str,
+    retain: u8,
+) -> Result<Snapshot> {
+    let tx = conn.transaction()?;
+    let (info, removed) = finish_transaction(&tx, id, state, retain)?;
+    tx.commit()?;
+    after_publish(conn, removed);
+    let _ = files::reap(conn);
+    Ok(info)
+}
+
+fn finish_transaction(
+    tx: &Transaction<'_>,
+    id: i64,
+    state: &'static str,
+    retain: u8,
+) -> Result<(Snapshot, usize)> {
+    let info = snapshot(tx, id)?;
+    let complete = state == "complete";
+    if info.state != "collecting" {
+        return Err(Error::new("snapshot_stale", "该快照已经结束采集"));
+    }
+    if complete {
+        // 卷仍挂载不代表 Everything 仍在索引它。空结果不能挤掉同卷已有的有效历史。
+        if info.count == 0
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshot WHERE scope=?1 AND volume_id=?2
+                 AND state='complete' AND count>0)",
+                params![info.scope, info.volume_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::new(
+                "inventory_empty",
+                "本次未获取到目录，已保留原快照。请检查 Everything 是否仍在索引该卷。",
+            ));
+        }
+        if files::file(tx, id)?.is_none() {
+            rollup_missing_parents(tx, id)?;
+        }
+        // Everything 的路径无法证明同名目录未被替换，新快照中的历史标注需要重新确认。
+        tx.execute(
+            "UPDATE snapshot SET current=0 WHERE scope=?1 AND volume_id=?2 AND current=1",
+            params![info.scope, info.volume_id],
+        )?;
+    }
+    tx.execute("UPDATE snapshot SET state=?2,finished=?3,revision=revision+1,current=?4 WHERE id=?1 AND state='collecting'", params![id,state,now(),complete])?;
+    // 失败或取消只替换本盘的临时记录，不能挤掉用于对比的完整快照。
+    let mut removed = tx.execute(
+        "DELETE FROM snapshot WHERE scope=?1 AND id<>?2 AND volume_id=?3 AND state NOT IN ('collecting','complete')",
+        params![info.scope, id, info.volume_id],
+    )?;
+    if complete {
+        removed += tx.execute(
+            "DELETE FROM snapshot WHERE id IN (
+                SELECT id FROM snapshot WHERE scope=?1 AND volume_id=?3 AND state='complete'
+                ORDER BY current DESC, id DESC LIMIT -1 OFFSET ?2)",
+            params![info.scope, retain.clamp(2, 8), info.volume_id],
+        )?;
+    }
+    Ok((snapshot(tx, id)?, removed))
+}
+
+fn after_publish(conn: &Connection, removed: usize) {
+    if removed > 0 {
+        let _ = reclaim_free_pages(conn);
+    }
+    // The snapshot is already committed. A checkpoint can be retried without republishing it.
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+
+pub fn rollup_missing_parents(tx: &Connection, id: i64) -> Result<()> {
+    rollup_parents(tx, id, true)
+}
+
+fn rollup_parents(tx: &Connection, id: i64, catalog: bool) -> Result<()> {
+    let has_sized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory WHERE snapshot=?1 AND bytes IS NOT NULL)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !has_sized {
+        return Ok(());
+    }
+    let parents = {
+        // A linked child's native path is longer than its parent's even when rows arrived out of order.
+        let mut stmt = tx.prepare(
+            "SELECT id FROM directory WHERE snapshot=?1 AND bytes IS NULL AND has_children=1
+             ORDER BY length(native) DESC",
+        )?;
+        stmt.query_map([id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut fill = tx.prepare_cached(
+        "UPDATE directory SET bytes=?3,size_state='partial' WHERE snapshot=?1 AND id=?2 AND bytes IS NULL",
+    )?;
+    let mut children = tx.prepare_cached(
+        "SELECT bytes FROM directory WHERE snapshot=?1 AND parent_id=?2 AND bytes IS NOT NULL",
+    )?;
+    let mut filled = 0;
+    for parent in parents {
+        let mut rows = children.query(params![id, parent])?;
+        let mut total: u128 = 0;
+        let mut count = 0usize;
+        while let Some(row) = rows.next()? {
+            let value: i64 = row.get(0)?;
+            if value >= 0 {
+                total = total.saturating_add(value as u128);
+            }
+            count += 1;
+        }
+        if count > 0
+            && let Ok(bytes) = i64::try_from(total)
+        {
+            filled += fill.execute(params![id, parent, bytes])?;
+        }
+    }
+    // 子目录之和缺少直属文件，仍需计入待补算数量。
+    if filled > 0 && catalog {
+        tx.execute(
+            "UPDATE snapshot SET revision=revision+1 WHERE id=?1 AND state='complete'",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct RollupSize {
+    pub node_id: i64,
+    pub known_sum: i64,
+    pub known_files: u64,
+    pub unknown_files: u64,
+}
+impl RollupSize {
+    pub fn bytes(&self) -> Option<i64> {
+        (self.known_files > 0 || self.unknown_files == 0).then_some(self.known_sum)
+    }
+}
+
+#[derive(Default)]
+pub struct RollupSizes {
+    nodes: Vec<RollupSize>,
+    // 只保留原始路径。规范化哈希只用于定位，任何命中仍按路径核验。
+    paths: Vec<Box<Path>>,
+    db_parents: Vec<i64>,
+    parent_indices: Vec<u32>,
+    index: HashMap<u64, u32>,
+    collisions: HashMap<u32, u32>,
+    hash: std::hash::RandomState,
+    scratch: String,
+}
+
+pub(crate) fn write_path_key(path: &Path, out: &mut String) {
+    out.clear();
+    if let Some(raw) = path.to_str()
+        && !raw.contains('/')
+        && !raw.ends_with('\\')
+    {
+        if raw.is_ascii() {
+            out.push_str(raw);
+            out.make_ascii_lowercase();
+        } else {
+            for ch in raw.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+        return;
+    }
+    out.push_str(&path_key(path));
+}
+
+impl RollupSizes {
+    #[cfg(test)]
+    pub fn insert(&mut self, path: PathBuf, node_id: i64) {
+        self.insert_with_parent(path, node_id, None);
+    }
+
+    pub fn insert_with_parent(&mut self, path: PathBuf, node_id: i64, parent_id: Option<i64>) {
+        use std::hash::BuildHasher;
+        write_path_key(&path, &mut self.scratch);
+        let key = self.hash.hash_one(&self.scratch);
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(RollupSize {
+            node_id,
+            ..Default::default()
+        });
+        self.paths.push(path.into_boxed_path());
+        self.db_parents.push(parent_id.unwrap_or(0));
+        self.parent_indices.push(u32::MAX);
+        if let Some(prior) = self.index.insert(key, idx) {
+            self.collisions.insert(idx, prior);
+        }
+    }
+
+    pub fn find_exact(&self, path: &Path, scratch: &mut String) -> Option<usize> {
+        use std::hash::BuildHasher;
+        write_path_key(path, scratch);
+        let mut idx = *self.index.get(&self.hash.hash_one(&*scratch))?;
+        let mut unique = None;
+        let mut other = String::new();
+        let mut ambiguous = false;
+        loop {
+            let stored = self.paths[idx as usize].as_ref();
+            if stored == path {
+                return Some(idx as usize);
+            }
+            // 只有唯一匹配时才允许索引返回不同的大小写。
+            write_path_key(stored, &mut other);
+            if other == *scratch {
+                ambiguous |= unique.replace(idx as usize).is_some()
+            }
+            let Some(&next) = self.collisions.get(&idx) else {
+                break;
+            };
+            idx = next;
+        }
+        if ambiguous { None } else { unique }
+    }
+
+    pub fn find_nearest(&self, path: &Path, scratch: &mut String) -> Option<usize> {
+        for ancestor in path.ancestors() {
+            if let Some(idx) = self.find_exact(ancestor, scratch) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn node_id(&self, idx: usize) -> i64 {
+        self.nodes[idx].node_id
+    }
+
+    pub fn add_file_at(&mut self, idx: usize, bytes: Option<i64>) -> Result<()> {
+        let node = &mut self.nodes[idx];
+        if let Some(bytes) = bytes {
+            node.known_sum = node
+                .known_sum
+                .checked_add(bytes)
+                .ok_or_else(|| Error::new("size_overflow", "目录汇总大小超出 SQLite 整数范围"))?;
+            node.known_files += 1;
+        } else {
+            node.unknown_files += 1;
+        }
+        Ok(())
+    }
+
+    pub fn build_parent_links(&mut self) {
+        // 查询已按节点号排序，二分查找省去整卷 ID 反查表。未收录父目录时沿路径寻找最近祖先。
+        let mut scratch = String::new();
+        for (idx, parent_id) in std::mem::take(&mut self.db_parents).into_iter().enumerate() {
+            if parent_id != 0
+                && let Ok(parent) = self
+                    .nodes
+                    .binary_search_by_key(&parent_id, |node| node.node_id)
+            {
+                self.parent_indices[idx] = parent as u32;
+                continue;
+            }
+            for ancestor in self.paths[idx].ancestors().skip(1) {
+                if let Some(parent_idx) = self.find_exact(ancestor, &mut scratch) {
+                    self.parent_indices[idx] = parent_idx as u32;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn propagate_to_ancestors(&mut self) -> Result<()> {
+        let mut order: Vec<u32> = (0..self.nodes.len() as u32).collect();
+        order
+            .sort_unstable_by_key(|&i| std::cmp::Reverse(self.paths[i as usize].as_os_str().len()));
+        for idx in order {
+            let idx = idx as usize;
+            let parent = self.parent_indices[idx];
+            if parent == u32::MAX {
+                continue;
+            }
+            let parent = parent as usize;
+            let known_sum = self.nodes[idx].known_sum;
+            let known_files = self.nodes[idx].known_files;
+            let unknown_files = self.nodes[idx].unknown_files;
+            if known_files > 0 || unknown_files > 0 {
+                let target = &mut self.nodes[parent];
+                target.known_sum = target.known_sum.checked_add(known_sum).ok_or_else(|| {
+                    Error::new("size_overflow", "目录汇总大小超出 SQLite 整数范围")
+                })?;
+                target.known_files += known_files;
+                target.unknown_files += unknown_files;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_nodes(self) -> Vec<RollupSize> {
+        self.nodes
+    }
+
+    #[cfg(test)]
+    pub fn get_mut(&mut self, path: &Path) -> Option<&mut RollupSize> {
+        let mut scratch = String::new();
+        let idx = self.find_exact(path, &mut scratch)?;
+        Some(&mut self.nodes[idx])
+    }
+}
+
+pub fn rollup_targets(conn: &Connection, id: i64) -> Result<RollupSizes> {
+    files::bind(conn, id)?;
+    let capacity = snapshot(conn, id)?.count.min(MAX_ROWS) as usize;
+    let mut stmt =
+        conn.prepare("SELECT native,id,parent_id FROM directory WHERE snapshot=?1 ORDER BY id")?;
+    let mut rows = stmt.query([id])?;
+    let mut targets = RollupSizes {
+        nodes: Vec::with_capacity(capacity),
+        paths: Vec::with_capacity(capacity),
+        db_parents: Vec::with_capacity(capacity),
+        parent_indices: Vec::with_capacity(capacity),
+        index: HashMap::with_capacity(capacity),
+        ..Default::default()
+    };
+    while let Some(row) = rows.next()? {
+        targets.insert_with_parent(decode(&row.get::<_, Vec<u8>>(0)?), row.get(1)?, row.get(2)?);
+    }
+    Ok(targets)
+}
+
+pub fn publish_rollup(
+    conn: &mut Connection,
+    id: i64,
+    revision: u32,
+    sizes: RollupSizes,
+) -> Result<()> {
+    // 大向量的生命周期应止于计算阶段，发布时只需 ID 与汇总值。
+    let mut sizes = sizes.into_nodes();
+    // 空索引和未匹配到任何快照目录的索引都无法证明整卷目录为空。
+    if !sizes.is_empty() && sizes.iter().all(|size| size.known_files == 0) {
+        return Err(Error::new(
+            "rollup_empty",
+            "文件索引中没有可用于补算的大小，已保留原结果。请检查 Everything 的索引范围。",
+        ));
+    }
+    // Row ID order keeps writes local on the directory b-tree.
+    sizes.sort_unstable_by_key(|size| size.node_id);
+    let info = snapshot(conn, id)?;
+    if info.revision != revision || !info.can_rollup() {
+        return Err(Error::new("snapshot_stale", "快照在汇总期间已变化"));
+    }
+    files::revise(
+        conn,
+        &info,
+        |tx| {
+            let mut update = tx.prepare_cached(
+            "UPDATE main.directory SET bytes=?2,size_state=CASE WHEN ?4 THEN 'rolled_up' ELSE 'partial' END
+             WHERE id=?1 AND snapshot=?3 AND (bytes IS NULL
+                OR (size_state='partial' AND (?4 OR bytes<?2))
+                OR (?4 AND bytes<?2))",
+        )?;
+            for size in sizes {
+                if let Some(bytes) = size.bytes() {
+                    // Partial file sums can fill gaps but cannot establish a replacement for an indexed size.
+                    update.execute(params![size.node_id, bytes, id, size.unknown_files == 0])?;
+                }
+            }
+            Ok(tx.query_row("SELECT COUNT(*) FROM main.directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial')",[id],|r|r.get::<_,i64>(0))?)
+        },
+        |tx, missing| {
+            tx.execute("UPDATE snapshot SET size_indexed=1,revision=revision+1,
+            size_source=CASE WHEN size_source='none' THEN 'everything_file_rollup' ELSE size_source END,
+            missing_size_count=?2 WHERE id=?1",params![id,missing])?;
+            Ok(())
+        },
+    )
+}
+
+const SAVE_CANDIDATE: &str = "INSERT INTO evidence_candidate(snapshot,evidence,software,name)
+    VALUES (?1,?2,?3,?4) ON CONFLICT(evidence,software) DO NOTHING";
+
+pub fn reclassify(
+    conn: &mut Connection,
+    id: i64,
+    rules: &Rules,
+    mut progress: impl FnMut(u32) -> Result<()>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let info = snapshot(conn, id)?;
+    if !info.current || info.state != "complete" {
+        return Err(Error::new(
+            "reclassify_snapshot",
+            "仅可重新识别当前完整快照",
+        ));
+    }
+    let detached = files::file(conn, id)?.is_some();
+    files::revise(
+        conn,
+        &info,
+        |tx| {
+            {
+                let mut read = tx.prepare(
+            "SELECT id,native,attrs FROM main.directory WHERE snapshot=?1 AND id>?2 ORDER BY id LIMIT 2048",
+        )?;
+                let mut save_evidence = tx.prepare(
+            "INSERT INTO main.explanation(snapshot,value) VALUES (?1,?2) ON CONFLICT(snapshot,value) DO NOTHING",
+        )?;
+                let mut evidence_ids = HashMap::new();
+                let mut lookup =
+                    tx.prepare("SELECT id FROM main.explanation WHERE snapshot=?1 AND value=?2")?;
+                let mut update = tx.prepare(
+                    "UPDATE main.directory SET attribution=?3,
+                purpose=?4,owner_level=?5,system_scope=?6,junk_class=?7,deletability=?8
+             WHERE snapshot=?1 AND id=?2",
+                )?;
+                let mut candidate = tx.prepare(SAVE_CANDIDATE)?;
+                let (mut last, mut done) = (0, 0);
+                loop {
+                    progress(done)?;
+                    let rows = read
+                        .query_map(params![id, last], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    if evidence_ids.len() >= 16_384 {
+                        evidence_ids.clear();
+                    }
+                    for (node, native, attrs) in rows {
+                        let out = rules.explain(&decode(&native), attrs);
+                        let value = wire(&out)?;
+                        let evidence = if let Some(&cached) = evidence_ids.get(&value) {
+                            cached
+                        } else {
+                            save_evidence.execute(params![id, value])?;
+                            let key: i64 =
+                                lookup.query_row(params![id, value], |row| row.get(0))?;
+                            for item in &out.candidates {
+                                candidate.execute(params![id, key, item.id, item.name])?;
+                            }
+                            evidence_ids.insert(value, key);
+                            key
+                        };
+                        update.execute(params![
+                            id,
+                            node,
+                            evidence,
+                            enum_tag(&out.purpose)?,
+                            enum_tag(&out.owner_level)?,
+                            enum_tag(&out.classification.system_scope)?,
+                            enum_tag(&out.classification.junk_class)?,
+                            enum_tag(&out.classification.deletability)?,
+                        ])?;
+                        last = node;
+                        done += 1;
+                    }
+                }
+            }
+            tx.execute(
+                "DELETE FROM main.explanation WHERE snapshot=?1 AND id NOT IN
+             (SELECT attribution FROM main.directory WHERE snapshot=?1)",
+                [id],
+            )?;
+            if detached {
+                capture::Counts::read(tx, "main")?.save(tx, "main")?;
+            }
+            Ok(())
+        },
+        |tx, ()| {
+            tx.execute("DELETE FROM candidate WHERE snapshot=?1", [id])?;
+            tx.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [id])?;
+            search_blocks::advance(tx, id, info.revision)?;
+            publish()
+        },
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct View {
+    pub parent: Option<i64>,
+    pub search: String,
+    pub sort: Sort,
+    pub mode: Mode,
+    pub purpose: Option<Purpose>,
+    pub software: Option<String>,
+    pub missing_size: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_scope: Option<SystemScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub junk_class: Option<JunkClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletability: Option<Deletability>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    Name,
+    Largest,
+    Smallest,
+    NameDesc,
+    Deletability,
+    Newest,
+    Oldest,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Branch,
+    All,
+    Development,
+    Junk,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Cursor {
+    pub snapshot_id: i64,
+    pub revision: u32,
+    pub view: View,
+    pub offset: u32,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub snapshot: Snapshot,
+    pub rows: Vec<Directory>,
+    pub next: Option<Cursor>,
+}
+
+fn native(conn: &Connection, id: i64, node: i64) -> Result<Vec<u8>> {
+    files::bind(conn, id)?;
+    conn.query_row(
+        "SELECT native FROM directory WHERE id=?1 AND snapshot=?2",
+        params![node, id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Error::new("node_missing", "目录不属于这个快照"))
+}
+pub fn directory_path(
+    conn: &Connection,
+    id: i64,
+    node: Option<i64>,
+) -> Result<(Snapshot, PathBuf)> {
+    let info = snapshot(conn, id)?;
+    // 文件来自实时索引，历史快照没有保存当时的文件列表。
+    info.require_current()?;
+    let scope = checked_scope(&info.scope)?;
+    crate::service::verify_volume(&info)?;
+    let path = match node {
+        Some(node) => decode(&native(conn, id, node)?),
+        None => PathBuf::from(&scope),
+    };
+    if !in_scope(&scope, &path) {
+        return Err(Error::new("scope", "目录路径超出快照范围"));
+    }
+    Ok((info, path))
+}
+pub(crate) fn display_limit(text: String) -> String {
+    let mut chars = text.chars();
+    let mut shortened: String = chars.by_ref().take(640).collect();
+    if chars.next().is_some() {
+        shortened.push('…');
+    }
+    shortened
+}
+fn read_directory_row(row: &Row<'_>, detailed: bool) -> Result<Directory> {
+    let bytes = row.get::<_, Option<i64>>(3)?.map(|n| n.to_string());
+    let size_state = match (row.get::<_, String>(8)?.as_str(), &bytes) {
+        ("indexed", Some(_)) => "indexed",
+        ("rolled_up", Some(_)) => "rolled_up",
+        ("partial", Some(_)) => "partial",
+        _ => "not_indexed",
+    };
+    let mut attribution: Attribution = parse(row.get(5)?)?;
+    if attribution.classification.summary.is_empty() {
+        attribution.classification.summary =
+            "此快照尚无结构化分类，请重新采集以应用当前规则。".into();
+        attribution.classification.impact = "删除影响待评估。".into();
+        attribution.classification.risk_level = RiskLevel::Medium;
+    }
+    let path_evidence = attribution
+        .evidence
+        .iter()
+        .any(|item| item.kind == "path_software");
+    if !detailed {
+        attribution.evidence.clear();
+        attribution.candidates.truncate(3);
+        for candidate in &mut attribution.candidates {
+            candidate.name = display_limit(std::mem::take(&mut candidate.name));
+        }
+    }
+    let display = |text: String| if detailed { text } else { display_limit(text) };
+    let native: Vec<u8> = row.get(2)?;
+    Ok(Directory {
+        path_evidence,
+        id: row.get(0)?,
+        parent_id: row.get(7)?,
+        parent_bytes: row.get::<_, Option<i64>>(9)?.map(|value| value.to_string()),
+        name: display(row.get(1)?),
+        path: display(decode(&native).to_string_lossy().into_owned()),
+        bytes,
+        size_state,
+        attributes: row.get(4)?,
+        modified: row.get(10)?,
+        attribution,
+        has_children: row.get(6)?,
+    })
+}
+const FIELDS: &str = "d.id,d.name,d.native,d.bytes,d.attrs,(SELECT value FROM explanation e WHERE e.id=d.attribution AND e.snapshot=d.snapshot),d.has_children,d.parent_id,d.size_state,
+    (SELECT p.bytes FROM directory p WHERE p.id=d.parent_id AND p.snapshot=d.snapshot AND p.size_state<>'partial'),d.modified";
+
+type FilterParams = Vec<(&'static str, rusqlite::types::Value)>;
+fn directory_filter(
+    conn: &Connection,
+    info: &Snapshot,
+    view: &View,
+) -> Result<(String, FilterParams)> {
+    if view.search.encode_utf16().count() > 256
+        || view.software.as_ref().is_some_and(|s| s.len() > 1024)
+    {
+        return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
+    }
+    let id = info.id;
+    let purpose = view.purpose.map(|p| enum_tag(&p)).transpose()?;
+    let system_scope = view
+        .system_scope
+        .map(|value| enum_tag(&value))
+        .transpose()?;
+    let junk_class = view.junk_class.map(|value| enum_tag(&value)).transpose()?;
+    let deletability = view
+        .deletability
+        .map(|value| enum_tag(&value))
+        .transpose()?;
+    let mut sql = String::from(" WHERE d.snapshot=:id");
+    let mut args = vec![(":id", id.into())];
+    if let Some(parent) = &view.parent {
+        let exists = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directory WHERE id=?1 AND snapshot=?2)",
+            params![parent, id],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Err(Error::new("node_missing", "目录不属于这个快照"));
+        }
+        sql.push_str(" AND d.parent_id=:parent");
+        args.push((":parent", (*parent).into()));
+    } else if view.mode == Mode::Branch {
+        // 索引可能没有收录父路径。未能挂接的目录也需要从树根进入。
+        sql.push_str(" AND d.parent_id IS NULL");
+    }
+    if let Some(purpose) = &purpose {
+        sql.push_str(" AND d.purpose=:purpose");
+        args.push((":purpose", purpose.clone().into()));
+    }
+    for (filter, fragment, parameter) in [
+        (
+            &system_scope,
+            " AND d.system_scope=:system_scope",
+            ":system_scope",
+        ),
+        (&junk_class, " AND d.junk_class=:junk_class", ":junk_class"),
+        (
+            &deletability,
+            " AND d.deletability=:deletability",
+            ":deletability",
+        ),
+    ] {
+        if let Some(value) = filter {
+            sql.push_str(fragment);
+            args.push((parameter, value.clone().into()));
+        }
+    }
+    if let Some(software) = &view.software {
+        prepare_owners(conn, info)?;
+        sql.push_str(" AND d.id IN (SELECT node FROM software_owner WHERE product=:software)");
+        args.push((":software", software.clone().into()));
+    }
+    if view.mode == Mode::Development {
+        // 先筛选快照内去重的解释，避免逐目录解析 JSON。
+        sql.push_str(
+            " AND (d.purpose IN ('build_output','dependency_store') OR d.attribution IN
+             (SELECT e.id FROM explanation e WHERE e.snapshot=:id AND e.value->>'softwareCategory'='development'))",
+        );
+    }
+    if view.mode == Mode::Junk {
+        sql.push_str(
+            " AND d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')",
+        );
+    }
+    if view.system_only {
+        sql.push_str(" AND d.system_scope IN ('system_core','system_component')");
+    }
+    if view.missing_size {
+        sql.push_str(" AND (d.bytes IS NULL OR d.size_state='partial')");
+    }
+    Ok((sql, args))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUsage {
+    path: String,
+    node: i64,
+    count: usize,
+    incomplete: bool,
+    bytes: Option<String>,
+}
+
+pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<ProjectUsage>> {
+    files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    if info.revision != revision || info.state != "complete" {
+        return Err(Error::new("snapshot_stale", "请重新选择完整快照"));
+    }
+    // 只使用快照中的原始路径，不探测项目文件。按前缀排序后跳过已覆盖的子树。
+    let mut stmt = conn.prepare(
+        "SELECT id,native,bytes,size_state FROM directory
+         WHERE snapshot=?1 AND purpose IN ('dependency_store','build_output')
+         ORDER BY CAST(native||X'5C00' AS BLOB),id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut projects = HashMap::<PathBuf, (i64, usize, bool, Option<u128>)>::new();
+    let mut covered = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut native: Vec<u8> = row.get(1)?;
+        if !covered.is_empty() && native.starts_with(&covered) {
+            continue;
+        }
+        let path = decode(&native);
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let entry = projects
+            .entry(parent.to_owned())
+            .or_insert((row.get(0)?, 0, false, None));
+        entry.1 += 1;
+        let bytes = row.get::<_, Option<u64>>(2)?;
+        entry.2 |= bytes.is_none() || row.get::<_, String>(3)? == "partial";
+        if let Some(bytes) = bytes {
+            *entry.3.get_or_insert(0) += u128::from(bytes);
+        }
+        native.extend_from_slice(&[92, 0]);
+        covered = native;
+    }
+    // 已按父项目汇总，各组相互独立。限长堆只保存展示所需的前一百名。
+    let mut top = std::collections::BinaryHeap::new();
+    for (path, (node, count, incomplete, bytes)) in projects {
+        top.push((std::cmp::Reverse(bytes), path, node, count, incomplete));
+        if top.len() > 100 {
+            top.pop();
+        }
+    }
+    Ok(top
+        .into_sorted_vec()
+        .into_iter()
+        .map(
+            |(std::cmp::Reverse(bytes), path, node, count, incomplete)| ProjectUsage {
+                path: display_limit(path.to_string_lossy().into_owned()),
+                node,
+                count,
+                incomplete,
+                bytes: bytes.map(|value| value.to_string()),
+            },
+        )
+        .collect())
+}
+
+pub fn page(
+    conn: &Connection,
+    id: i64,
+    revision: u32,
+    view: View,
+    cursor: Option<Cursor>,
+    limit: u32,
+) -> Result<Page> {
+    page_from(conn, id, revision, view, cursor, limit, &mut None)
+}
+
+fn page_from(
+    conn: &Connection,
+    id: i64,
+    revision: u32,
+    view: View,
+    cursor: Option<Cursor>,
+    limit: u32,
+    position: &mut Option<search_blocks::Position>,
+) -> Result<Page> {
+    let schema = files::bind(conn, id)?;
+    if limit == 0 || limit > MAX_PAGE {
+        return Err(Error::new("limits", "分页最多 200 条"));
+    }
+    let info = snapshot(conn, id)?;
+    if info.revision != revision
+        || cursor.as_ref().is_some_and(|c| {
+            c.snapshot_id != id || c.revision != revision || c.view != view || c.offset > info.count
+        })
+    {
+        return Err(Error::new(
+            "snapshot_stale",
+            "快照代次、筛选或排序已变化，请从第一页读取",
+        ));
+    }
+    let offset = cursor.map_or(0, |c| c.offset);
+    let index = if view.parent.is_some() || view.mode == Mode::Branch {
+        match view.sort {
+            Sort::Name => " INDEXED BY directory_parent_name",
+            Sort::Largest => " INDEXED BY directory_parent_size",
+            _ => "",
+        }
+    } else if schema != "main"
+        && (view.mode != Mode::All
+            || view.purpose.is_some()
+            || view.system_scope.is_some()
+            || view.junk_class.is_some()
+            || view.deletability.is_some()
+            || view.system_only
+            || view.missing_size
+            || view.software.is_some())
+    {
+        // 罕见分类按大小逐行回表会重复读取大量页。按库内行序过滤后只排序命中的行。
+        " NOT INDEXED"
+    } else {
+        ""
+    };
+    let (filter, mut args) = directory_filter(conn, &info, &view)?;
+    let search = view.search.trim().to_lowercase();
+    let largest_search = !search.is_empty()
+        && view.mode == Mode::All
+        && view.parent.is_none()
+        && view.sort == Sort::Largest
+        && view.software.is_none()
+        && info.count > SEARCH_WINDOW;
+    // The preordered blocks contain every directory. Applying another filter after
+    // taking a page would drop matches and advance the cursor by the wrong amount.
+    let hits = if largest_search
+        && info.state == "complete"
+        && view.purpose.is_none()
+        && !view.missing_size
+        && !view.system_only
+        && view.system_scope.is_none()
+        && view.junk_class.is_none()
+        && view.deletability.is_none()
+    {
+        let started = std::time::Instant::now();
+        let ids = search_blocks::lookup(conn, &info, &search, offset, limit, position);
+        elapsed("search_blocks_us", started);
+        if let Some(ids) = &ids {
+            metric("search_block_hits", ids.len() as u64);
+        }
+        ids
+    } else {
+        None
+    };
+    let matching = if let Some(ids) = &hits {
+        args.push((":hits", wire(ids)?.into()));
+        " AND d.id IN (SELECT value FROM json_each(:hits))"
+    } else if search.is_empty() {
+        ""
+    } else {
+        args.push((":search", search.into()));
+        " AND instr(d.search,:search)>0"
+    };
+    let order = match view.sort {
+        Sort::Largest => " ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id",
+        Sort::Smallest => " ORDER BY (d.bytes IS NULL),d.bytes ASC,d.name COLLATE NOCASE,d.id",
+        Sort::Name => " ORDER BY d.name COLLATE NOCASE ASC,d.id",
+        Sort::NameDesc => " ORDER BY d.name COLLATE NOCASE DESC,d.id",
+        Sort::Deletability => {
+            " ORDER BY CASE d.deletability WHEN 'deletable' THEN 0
+            WHEN 'conditional_delete' THEN 1 WHEN 'official_tool_only' THEN 2
+            WHEN 'do_not_delete' THEN 4 ELSE 3 END,d.bytes DESC,d.id"
+        }
+        Sort::Newest => " ORDER BY (d.modified IS NULL),d.modified DESC,d.name COLLATE NOCASE,d.id",
+        Sort::Oldest => " ORDER BY (d.modified IS NULL),d.modified ASC,d.name COLLATE NOCASE,d.id",
+    };
+    let sql_offset = if hits.is_some() { 0 } else { offset };
+    args.extend([
+        (":limit", (limit + 1).into()),
+        (":offset", sql_offset.into()),
+    ]);
+    let args: Vec<_> = args
+        .iter()
+        .map(|(key, value)| (*key, value as &dyn rusqlite::ToSql))
+        .collect();
+    let query = |index: &str, predicate: &str, ids_first: bool| -> Result<_> {
+        let sql = if ids_first {
+            // 只给排序器传递 ID 和排序键。外层最多取一页加一行，避免深页重复搬运路径和解释。
+            format!("WITH hit AS MATERIALIZED (SELECT d.id FROM {schema}.directory d{index}{filter}{predicate}{order} LIMIT :limit OFFSET :offset)
+                 SELECT {FIELDS} FROM hit CROSS JOIN {schema}.directory d ON d.id=hit.id {order}")
+        } else {
+            format!(
+                "SELECT {FIELDS} FROM {schema}.directory d{index}{filter}{predicate}{order} LIMIT :limit OFFSET :offset"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let mut result = stmt.query(&*args)?;
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = result.next()? {
+            let dir = read_directory_row(row, false)?;
+            bytes += wire(&dir)?.len();
+            if items.len() >= limit as usize || (!items.is_empty() && bytes > PAGE_BYTES) {
+                more = true;
+                break;
+            }
+            items.push(dir);
+        }
+        Ok((items, more))
+    };
+    let (items, more) = if hits.is_some() {
+        query(" NOT INDEXED", matching, false)?
+    } else if largest_search {
+        // 只看大小索引头部。严格大于边界值，保证同大小的目录不会被切开。
+        // 多找到一条才能确认当前页和游标，命中不足时从完整快照重新查询。
+        let leading = if offset < SEARCH_WINDOW && info.missing_size_count < info.count {
+            Some(query(
+                " INDEXED BY directory_size",
+                &format!(
+                    " AND instr(d.search,:search)>0 AND d.bytes>coalesce((
+                    SELECT bytes FROM {schema}.directory INDEXED BY directory_size
+                    WHERE snapshot=:id ORDER BY bytes DESC LIMIT 1 OFFSET {SEARCH_WINDOW}),-1)"
+                ),
+                false,
+            )?)
+        } else {
+            None
+        };
+        match leading {
+            Some((rows, true)) => (rows, true),
+            // 浅页稀有词顺序过滤，深页利用已有大小索引并保持同大小的名称和 ID 顺序。
+            _ => query(
+                if offset >= SEARCH_WINDOW
+                    && index.is_empty()
+                    && info.missing_size_count < info.count
+                {
+                    " INDEXED BY directory_size"
+                } else {
+                    " NOT INDEXED"
+                },
+                matching,
+                true,
+            )?,
+        }
+    } else {
+        query(
+            index,
+            matching,
+            offset >= SEARCH_WINDOW
+                || (schema != "main" && view.mode != Mode::Branch && view.parent.is_none()),
+        )?
+    };
+    let next = more.then(|| Cursor {
+        snapshot_id: id,
+        revision,
+        view,
+        offset: offset + items.len() as u32,
+    });
+    Ok(Page {
+        snapshot: info,
+        rows: items,
+        next,
+    })
+}
+
+// 按卷隔离标注，避免同盘符的其他磁盘共享备注。
+fn annotation_scope(info: &Snapshot) -> String {
+    if info.volume_id.is_empty() || info.volume_id == "fixture" {
+        info.scope.clone()
+    } else {
+        format!("{}|{}", info.scope, info.volume_id)
+    }
+}
+
+pub struct Node {
+    pub info: Snapshot,
+    pub directory: Directory,
+    pub native: Vec<u8>,
+    pub saved: Option<SavedAnnotation>,
+}
+pub fn find_directory(conn: &Connection, id: i64, path: &str) -> Result<Directory> {
+    locate_directory(conn, id, path, false)
+}
+
+pub fn locate_directory(
+    conn: &Connection,
+    id: i64,
+    path: &str,
+    exact_only: bool,
+) -> Result<Directory> {
+    files::bind(conn, id)?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 32767 {
+        return Err(Error::new("scope", "请输入有效的目录路径。"));
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let normalized = normalized.trim_end_matches('\\');
+    if normalized.is_empty() {
+        return Err(Error::new("scope", "请输入有效的目录路径。"));
+    }
+    let native = encode(Path::new(normalized));
+    let exact = conn
+        .query_row(
+            "SELECT id FROM directory WHERE snapshot=?1 AND native=?2",
+            params![id, native],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let key = if let Some(key) = exact {
+        key
+    } else if exact_only {
+        return Err(Error::new("node_missing", "这份快照没有完全相同的路径"));
+    } else {
+        let mut stmt =
+            conn.prepare("SELECT id FROM directory WHERE snapshot=?1 AND search=?2 LIMIT 2")?;
+        let mut rows = stmt.query(params![id, normalized.to_lowercase()])?;
+        let key = rows
+            .next()?
+            .ok_or_else(|| Error::new("node_missing", "当前快照中找不到该目录。"))?
+            .get(0)?;
+        if rows.next()?.is_some() {
+            return Err(Error::new(
+                "ambiguous_path",
+                "目录名仅大小写不同，请输入准确路径。",
+            ));
+        }
+        key
+    };
+    Ok(node(conn, id, key)?.directory)
+}
+
+pub fn node(conn: &Connection, id: i64, node: i64) -> Result<Node> {
+    let info = snapshot(conn, id)?;
+    let native = native(conn, id, node)?;
+    let directory = read_directory_row(
+        conn.prepare(&format!(
+            "SELECT {FIELDS} FROM directory d WHERE d.id=?1 AND d.snapshot=?2"
+        ))?
+        .query(params![node, id])?
+        .next()?
+        .ok_or_else(|| Error::new("node_missing", "目录不属于这个快照"))?,
+        true,
+    )?;
+    // 兼容旧版已核验的关联。新标注只在保存时所属的快照生效。
+    let saved = conn.query_row("SELECT (a.snapshot=?3 OR EXISTS(SELECT 1 FROM annotation_link l
+        WHERE l.snapshot=?3 AND l.native=a.native AND l.identity=a.identity)),revision,observed,value
+        FROM annotation a WHERE scope=?1 AND native=?2", params![annotation_scope(&info),native,id], |row| {
+        Ok((row.get::<_,bool>(0)?, row.get::<_,u32>(1)?, row.get::<_,u64>(2)?, row.get::<_,String>(3)?))
+    }).optional()?;
+    let saved = saved
+        .map(|(confirmed, revision, observed, text)| -> Result<_> {
+            Ok(SavedAnnotation {
+                annotation: parse(text)?,
+                revision,
+                observed,
+                needs_confirmation: !confirmed,
+            })
+        })
+        .transpose()?;
+    Ok(Node {
+        info,
+        directory,
+        native,
+        saved,
+    })
+}
+
+pub fn save_annotation(
+    conn: &mut Connection,
+    id: i64,
+    node_id: i64,
+    expected: u32,
+    annotation: Annotation,
+) -> Result<SavedAnnotation> {
+    // 在写入事务中再次确认，避免保存时恰好有新快照发布。
+    let tx = conn.transaction()?;
+    let node = node(&tx, id, node_id)?;
+    node.info.require_current()?;
+    let revision = node.saved.as_ref().map_or(0, |a| a.revision);
+    if revision != expected {
+        return Err(Error::new(
+            "annotation_conflict",
+            "备注已在其他请求中修改，请重新读取",
+        ));
+    }
+    let observed = now();
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| Error::new("limits", "备注版本已达上限"))?;
+    tx.execute("INSERT INTO annotation(scope,native,snapshot,revision,observed,value) VALUES (?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(scope,native) DO UPDATE SET snapshot=excluded.snapshot,revision=excluded.revision,observed=excluded.observed,value=excluded.value,identity=NULL",
+        params![annotation_scope(&node.info),node.native,id,revision,observed,wire(&annotation)?])?;
+    // 同一卷的其他快照也会读取这份标注，需要同步失效旧的筛选、详情和导出。
+    {
+        // 同卷历史保守失效，不逐个打开历史文件。一个离线快照不能阻止当前卷写入备注。
+        let mut changed = tx.prepare(
+            "UPDATE snapshot SET revision=revision+1
+             WHERE scope=?1 AND volume_id=?2 AND state='complete'
+             RETURNING id,revision-1",
+        )?;
+        let mut rows = changed.query(params![node.info.scope, node.info.volume_id])?;
+        while let Some(row) = rows.next()? {
+            search_blocks::advance(&tx, row.get(0)?, row.get(1)?)?;
+        }
+    }
+    tx.commit()?;
+    Ok(SavedAnnotation {
+        annotation,
+        revision,
+        observed,
+        needs_confirmation: false,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub snapshot: Snapshot,
+    pub groups: Vec<(String, String, u32)>,
+    pub group_bytes: Vec<GroupBytes>,
+    pub path_only: Vec<String>,
+    pub snapshot_registered: Vec<String>,
+    pub registered: HashMap<String, Vec<String>>,
+    pub catalog_incomplete: bool,
+    pub software_purposes: HashMap<String, Vec<PurposeUsage>>,
+    pub coverage: &'static str,
+}
+pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
+    if software {
+        phase("owners_start");
+    }
+    let schema = files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    let mut group_bytes = Vec::new();
+    let mut software_purposes = HashMap::new();
+    let groups = if software {
+        prepare_owners(conn, &info)?;
+        group_bytes = software_group_bytes(conn, id, &mut software_purposes)?;
+        let mut counts: Vec<_> = group_bytes
+            .iter()
+            .map(|(key, name, n, _)| (key.clone(), name.clone(), *n))
+            .collect();
+        counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+        counts
+    } else {
+        let sql = if schema == "main" {
+            "SELECT purpose,purpose,COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY purpose ORDER BY COUNT(*) DESC,purpose".to_owned()
+        } else {
+            format!(
+                "SELECT tag,tag,n FROM {schema}.totals WHERE kind='purpose' AND ?1>0 ORDER BY n DESC,tag"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if software {
+        phase("owners_end");
+    }
+    Ok(Summary {
+        snapshot: info,
+        groups,
+        group_bytes,
+        software_purposes,
+        registered: HashMap::new(),
+        catalog_incomplete: false,
+        snapshot_registered: if software {
+            conn.prepare("SELECT DISTINCT product FROM owner_map WHERE source LIKE 'uninstall:%' OR source LIKE 'package:%'")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        },
+        path_only: if software {
+            conn.prepare(
+                "SELECT product FROM (SELECT source,product FROM owner_map UNION ALL SELECT source,product FROM scoped_owner) GROUP BY product HAVING MIN(source LIKE 'path:%')=1",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        },
+        coverage: COVERAGE,
+    })
+}
+
+type GroupBytes = (String, String, u32, Option<String>);
+
+type PurposeUsage = (String, u32, Option<String>);
+
+#[derive(Default)]
+struct SoftwareUsage {
+    title: String,
+    count: u32,
+    total: Option<u128>,
+    purposes: HashMap<String, (u32, Option<u128>)>,
+}
+
+// 按路径而非按产品维护祖先栈，跨产品嵌套时也只分配一次。
+struct UsageFrame {
+    path: Vec<u8>,
+    product: String,
+    purpose: String,
+    remaining: u128,
+}
+
+impl UsageFrame {
+    fn finish(self, groups: &mut HashMap<String, SoftwareUsage>) {
+        let group = groups.get_mut(&self.product).expect("known product");
+        *group.total.get_or_insert(0) += self.remaining;
+        let bucket = group
+            .purposes
+            .get_mut(&self.purpose)
+            .expect("known purpose");
+        *bucket.1.get_or_insert(0) += self.remaining;
+    }
+}
+
+impl SoftwareUsage {
+    fn breakdown(self) -> Vec<PurposeUsage> {
+        let mut items: Vec<_> = self.purposes.into_iter().collect();
+        items.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
+        items
+            .into_iter()
+            .map(|(purpose, (count, bytes))| (purpose, count, bytes.map(|v| v.to_string())))
+            .collect()
+    }
+}
+
+fn software_group_bytes(
+    conn: &Connection,
+    id: i64,
+    breakdown: &mut HashMap<String, Vec<PurposeUsage>>,
+) -> Result<Vec<GroupBytes>> {
+    // A trailing separator sorts each known ancestor immediately before its descendants.
+    // native 是 UTF-16LE。以原始路径和反斜杠的字节排序，避免 App 与 app 的子树交错。
+    let mut stmt = conn.prepare(
+        "SELECT m.product,m.title,CASE WHEN d.size_state<>'partial' THEN d.bytes END,CAST(d.native||X'5C00' AS BLOB) AS path,m.node,d.purpose
+         FROM software_owner m JOIN directory d ON d.id=m.node WHERE d.snapshot=?1 ORDER BY path,m.node",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut usage = HashMap::<String, SoftwareUsage>::new();
+    let mut ancestors = Vec::<UsageFrame>::new();
+    while let Some(row) = rows.next()? {
+        let product: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        let purpose: String = row.get(5)?;
+        let group = usage.entry(product.clone()).or_default();
+        if group.count == 0 || title < group.title {
+            group.title = title;
+        }
+        group.count += 1;
+        group.purposes.entry(purpose.clone()).or_default().0 += 1;
+        let Some(bytes) = row.get::<_, Option<u64>>(2)? else {
+            continue;
+        };
+        let path: Vec<u8> = row.get(3)?;
+        while ancestors
+            .last()
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+        {
+            ancestors.pop().unwrap().finish(&mut usage);
+        }
+        // 递归大小已包含子项。将子目录的份额从最近的已知父项转给子项用途。
+        // 快照大小不一致时最多分配父项余额，避免兄弟目录合计超过父目录。
+        let mut remaining = u128::from(bytes);
+        if let Some(parent) = ancestors.last_mut() {
+            remaining = remaining.min(parent.remaining);
+            parent.remaining -= remaining;
+        }
+        ancestors.push(UsageFrame {
+            path,
+            product,
+            purpose,
+            remaining,
+        });
+    }
+    for frame in ancestors {
+        frame.finish(&mut usage);
+    }
+    let mut groups = Vec::with_capacity(usage.len());
+    for (product, mut group) in usage {
+        groups.push((
+            product.clone(),
+            std::mem::take(&mut group.title),
+            group.count,
+            group.total,
+        ));
+        breakdown.insert(product, group.breakdown());
+    }
+    groups.sort_unstable_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    Ok(groups
+        .into_iter()
+        .map(|(id, name, count, total)| (id, name, count, total.map(|bytes| bytes.to_string())))
+        .collect())
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassificationSummary {
+    pub snapshot: Snapshot,
+    pub system_scope: Vec<(SystemScope, u32)>,
+    pub junk_class: Vec<(JunkClass, u32)>,
+    pub deletability: Vec<(Deletability, u32)>,
+    pub top_candidate_bytes: Option<String>,
+    pub top_candidate_count: u32,
+    pub top_candidates_missing_size: u32,
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    fn populate(name: &str, rows: &[(&str, Option<i64>)]) -> (TestDir, Connection, i64) {
+        let home = TestDir::new(name);
+        let mut conn = initialize(&home.0.join("db.sqlite3")).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let catalog = Default::default();
+        let prepared = prepare(
+            "C:\\",
+            rows.iter()
+                .map(|(path, bytes)| NativeRow {
+                    path: PathBuf::from(path),
+                    bytes: *bytes,
+                    attributes: None,
+                    modified: None,
+                })
+                .collect(),
+            &Rules::load(&catalog).unwrap(),
+            &[home.0.as_path()],
+        )
+        .unwrap();
+        insert(&mut conn, id, prepared).unwrap();
+        (home, conn, id)
+    }
+
+    #[test]
+    fn insight_tiers_keep_diagnostics_out_of_low_risk_and_ignore_unknown_outputs() {
+        let (_home, mut conn, id) = populate(
+            "insight-tier",
+            &[(r"C:\PerfLogs", Some(1000)), (r"C:\photos\dist", Some(8))],
+        );
+        let (_, candidates) = insight_candidates_meta(&conn, id).unwrap();
+        assert_eq!(candidates[1].count, 1);
+        assert_eq!(candidates[1].top[0].path, r"C:\PerfLogs");
+        assert_eq!(candidates[0].count, 0);
+        let mut catalog = crate::software::Catalog::default();
+        catalog
+            .roots
+            .insert("LocalAppData".into(), PathBuf::from(r"C:\Local"));
+        let cache = NativeRow {
+            path: PathBuf::from(r"C:\Local\Google\Chrome\User Data\Default\Code Cache"),
+            bytes: Some(25),
+            attributes: None,
+            modified: None,
+        };
+        let rows = prepare(r"C:\", vec![cache], &Rules::load(&catalog).unwrap(), &[]).unwrap();
+        insert(&mut conn, id, rows).unwrap();
+        // 模拟与已登记软件合并，替换原始 rule:chrome-code 软件候选。
+        let merged = conn.execute(
+            "UPDATE explanation SET value=json_set(value,'$.candidates[0].id','registered:chrome')
+             WHERE value LIKE '%/Code Cache%'",
+            [],
+        ).unwrap();
+        assert_eq!(merged, 1);
+        let inputs = crate::insights::load_snapshot_insight_inputs(&conn, id, &catalog).unwrap();
+        let report = crate::insights::build_storage_insights(
+            inputs,
+            &Default::default(),
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(report.regret_tiers[0].item_count, 1);
+        assert_eq!(report.regret_tiers[0].items[0].name, "Code Cache");
+        assert_eq!(report.regret_tiers[1].item_count, 1);
+        let log = &report.regret_tiers[1].items[0];
+        assert_eq!(log.risk_level, RiskLevel::Medium);
+        assert!(log.precondition.is_some());
+        assert!(log.commands.iter().all(|cmd| cmd.readonly));
+    }
+
+    #[test]
+    fn development_filters_by_saved_purpose_and_path() {
+        let (_home, mut conn, id) = populate(
+            "development",
+            &[
+                (r"C:\work\node_modules", Some(60)),
+                (r"C:\work\target", Some(40)),
+                (r"C:\work\photos", Some(90)),
+                (r"C:\other\.venv", Some(30)),
+            ],
+        );
+        let info = finish(&mut conn, id, "complete").unwrap();
+        let mut view = View {
+            mode: Mode::Development,
+            search: "work".into(),
+            sort: Sort::Largest,
+            ..Default::default()
+        };
+        let results = page(&conn, id, info.revision, view.clone(), None, 10).unwrap();
+        assert_eq!(results.rows.len(), 2);
+        assert_eq!(results.rows[0].name, "node_modules");
+        view.purpose = Some(Purpose::BuildOutput);
+        let filtered = page(&conn, id, info.revision, view, None, 10).unwrap();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0].name, "target");
+        let groups = project_usage(&conn, id, info.revision).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].bytes.as_deref(), Some("100"));
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[1].bytes.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn reader_keeps_one_revision_during_wal_publish() {
+        let home = TestDir::new("wal-reader");
+        let db = Db::open(home.0.clone()).unwrap();
+        let id = db.call(|conn| {
+            let id = begin(conn, r"C:\", SOURCE, true, false, None)?;
+            let catalog = Default::default();
+            let rows = [(r"C:\App",100),(r"C:\app",500),(r"C:\App\Data",40)]
+                .into_iter().map(|(path,bytes)| NativeRow {
+                    path: path.into(), bytes: Some(bytes), attributes: None, modified: None,
+                }).collect();
+            insert(conn,id,prepare(r"C:\",rows,&Rules::load(&catalog)?,&[Path::new(r"D:\Test")])?)?;
+            finish(conn,id,"complete")?;
+            conn.execute("INSERT INTO candidate SELECT snapshot,id,name,name FROM directory WHERE snapshot=?1",[id])?;
+            Ok(id)
+        }).unwrap();
+        let file = db.home.join("inventory.sqlite3");
+        let revision = db
+            .read(move |conn| {
+                let before = snapshot(conn, id)?;
+                // 两次读取之间在真实的独立连接上发布，避免依赖线程调度时机。
+                let mut writer = Connection::open(file)?;
+                let catalog = Default::default();
+                reclassify(
+                    &mut writer,
+                    id,
+                    &Rules::load(&catalog)?,
+                    |_| Ok(()),
+                    || Ok(()),
+                )?;
+                let totals = summary(conn, id, true)?;
+                assert_eq!(totals.snapshot.revision, before.revision);
+                for (key, expected) in [("App", "60"), ("app", "500"), ("Data", "40")] {
+                    let group = totals.group_bytes.iter().find(|row| row.0 == key).unwrap();
+                    assert_eq!(group.3.as_deref(), Some(expected));
+                }
+                Ok(before.revision)
+            })
+            .unwrap();
+        db.read(move |conn| {
+            assert_eq!(snapshot(conn, id)?.revision, revision + 1);
+            assert!(summary(conn, id, true)?.group_bytes.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn busy_queue_still_finishes_capture() {
+        let home = TestDir::new("queue");
+        let db = Db::open(home.0.clone()).unwrap();
+        let id = db
+            .call(|conn| begin(conn, r"C:\", SOURCE, false, false, None))
+            .unwrap();
+        let (release, wait) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        db.tx
+            .send(Box::new(move |_| {
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+            }))
+            .unwrap();
+        started.recv().unwrap();
+        while db.tx.try_send(Box::new(|_| {})).is_ok() {}
+        assert_eq!(db.call(|_| Ok(())).unwrap_err().code, "database_busy");
+        let worker = db.clone();
+        let thread = std::thread::spawn(move || {
+            worker.write_task(move |conn| finish(conn, id, "cancelled"))
+        });
+        release.send(()).unwrap();
+        assert_eq!(thread.join().unwrap().unwrap().state, "cancelled");
+        db.call(clear).unwrap();
+    }
+
+    #[test]
+    fn annotation_requires_confirmation_in_new_snapshots_and_stays_on_its_volume() {
+        use crate::growth::{SnapshotRef, compare};
+        let path = PathBuf::from(r"C:\indexed-only\item");
+        let scope = r"C:\";
+        let mut conn = initialize(Path::new(":memory:")).unwrap();
+        let catalog = Default::default();
+        let rules = Rules::load(&catalog).unwrap();
+        let capture = |conn: &mut Connection, volume: &str| {
+            let id = begin(conn, scope, SOURCE, false, false, None).unwrap();
+            conn.execute(
+                "UPDATE snapshot SET volume_id=?1 WHERE id=?2",
+                params![volume, id],
+            )
+            .unwrap();
+            let rows = vec![NativeRow {
+                path: path.clone(),
+                bytes: None,
+                attributes: None,
+                modified: None,
+            }];
+            insert(conn, id, prepare(scope, rows, &rules, &[]).unwrap()).unwrap();
+            conn.execute("UPDATE directory SET purpose='unknown',junk_class='unknown',owner_level='unknown',system_scope='unknown' WHERE snapshot=?1",[id]).unwrap();
+            finish(conn, id, "complete").unwrap();
+            let node = conn
+                .query_row("SELECT id FROM directory WHERE snapshot=?1", [id], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+            (id, node)
+        };
+        let (a, n) = capture(&mut conn, "first");
+        search_blocks::build(&mut conn, a).unwrap();
+        let note = Annotation {
+            note: "test".into(),
+            owner: String::new(),
+            purpose: None,
+            ignored: true,
+        };
+        save_annotation(&mut conn, a, n, 0, note.clone()).unwrap();
+        assert!(
+            !detail(node(&conn, a, n).unwrap())
+                .annotation
+                .unwrap()
+                .needs_confirmation
+        );
+        let (b, m) = capture(&mut conn, "first");
+        search_blocks::build(&mut conn, b).unwrap();
+        let pending = detail(node(&conn, b, m).unwrap());
+        assert!(pending.annotation.unwrap().needs_confirmation);
+        assert!(
+            !pending
+                .directory
+                .attribution
+                .evidence
+                .iter()
+                .any(|e| e.kind == "user")
+        );
+        save_annotation(&mut conn, b, m, 1, note.clone()).unwrap();
+        for (id, expected) in [(a, n), (b, m)] {
+            let info = snapshot(&conn, id).unwrap();
+            assert_eq!(
+                search_blocks::lookup(&conn, &info, "item", 0, 1, &mut None),
+                Some(vec![expected])
+            );
+        }
+        assert!(
+            !detail(node(&conn, b, m).unwrap())
+                .annotation
+                .unwrap()
+                .needs_confirmation
+        );
+        let (other, k) = capture(&mut conn, "second");
+        assert!(node(&conn, other, k).unwrap().saved.is_none());
+        assert!(snapshot(&conn, b).unwrap().current);
+        let reference = |id| SnapshotRef {
+            id,
+            revision: snapshot(&conn, id).unwrap().revision,
+        };
+        assert!(compare(&conn, reference(b), reference(other)).is_err());
+        let (c, j) = capture(&mut conn, "first");
+        assert!(node(&conn, c, j).unwrap().saved.unwrap().needs_confirmation);
+        assert!(snapshot(&conn, other).unwrap().current);
+        let error = save_annotation(&mut conn, b, m, 2, note).unwrap_err();
+        assert_eq!(error.code, "snapshot_stale");
+        let (_, _) = capture(&mut conn, "first");
+    }
+
+    #[test]
+    fn empty_index_cannot_replace_nonempty_history() {
+        let (_home, mut conn, first) = populate("empty-index", &[(r"C:\App", Some(100))]);
+        let saved = finish(&mut conn, first, "complete").unwrap();
+        for _ in 0..3 {
+            let id = begin(&mut conn, &saved.scope, "test", true, false, None).unwrap();
+            let err = finish_with_retention(&mut conn, id, "complete", 2).unwrap_err();
+            assert_eq!(err.code, "inventory_empty");
+            // 与采集任务的发布失败处理一致。
+            finish(&mut conn, id, "failed").unwrap();
+        }
+        assert!(snapshot(&conn, first).unwrap().current);
+        let other = begin(&mut conn, &saved.scope, "test", true, false, None).unwrap();
+        conn.execute("UPDATE snapshot SET volume_id='other' WHERE id=?1", [other])
+            .unwrap();
+        assert!(finish(&mut conn, other, "complete").unwrap().current);
+    }
+
+    #[test]
+    fn retention_is_per_drive_and_history_cannot_receive_live_sizes() {
+        let home = TestDir::new("drive-retention");
+        let mut conn = initialize(&home.0.join("db.sqlite3")).unwrap();
+        let capture = |conn: &mut Connection, scope, state, retain| {
+            let id = begin(conn, scope, SOURCE, false, false, None).unwrap();
+            finish_with_retention(conn, id, state, retain).unwrap()
+        };
+        let first = capture(&mut conn, "C:\\", "complete", 3);
+        let d = capture(&mut conn, "D:\\", "complete", 3);
+        let e = capture(&mut conn, "E:\\", "complete", 3);
+        let second = capture(&mut conn, "C:\\", "complete", 3);
+        assert!(second.can_rollup());
+        let old = snapshot(&conn, first.id).unwrap();
+        assert!(!old.current && !old.can_rollup());
+        assert!(directory_path(&conn, first.id, None).is_err());
+        assert!(publish_rollup(&mut conn, first.id, old.revision, RollupSizes::default()).is_err());
+        assert_eq!(snapshot(&conn, first.id).unwrap().revision, old.revision);
+
+        capture(&mut conn, "C:\\", "complete", 3);
+        capture(&mut conn, "C:\\", "cancelled", 2);
+        assert!(snapshot(&conn, first.id).is_ok());
+        let newest = capture(&mut conn, "C:\\", "complete", 2);
+        let saved = snapshots(&conn, "C:\\").unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].id, newest.id);
+        assert!(!saved[1].current);
+        assert!(remove_snapshot(&mut conn, newest.id, newest.revision).is_err());
+        assert!(remove_snapshot(&mut conn, saved[1].id, saved[1].revision + 1).is_err());
+        remove_snapshot(&mut conn, saved[1].id, saved[1].revision).unwrap();
+        assert!(snapshot(&conn, saved[1].id).is_err());
+        assert!(snapshot(&conn, newest.id).unwrap().current);
+        for other in [d, e] {
+            assert!(snapshot(&conn, other.id).unwrap().current);
+        }
+    }
+
+    #[test]
+    fn growth_ranks_non_overlapping_changes_and_stable_software() {
+        use crate::growth::{SnapshotRef, compare};
+
+        let (home, mut conn, old_id) = populate(
+            "growth-history",
+            &[
+                (r"C:\Suite", Some(1000)),
+                (r"C:\Suite\SameOwner", Some(300)),
+                (r"C:\Suite\MissingParent\OtherOwner", Some(100)),
+                (r"C:\Suite\ChangedOwner", Some(70)),
+                (r"C:\Suite-Backup", Some(200)),
+                (r"C:\Detached", Some(100)),
+                (r"C:\Compensated", Some(1000)),
+                (r"C:\Compensated\Growing", Some(100)),
+                (r"C:\Gone", Some(250)),
+                (r"C:\Unmeasured", None),
+                (r"C:\Different", Some(50)),
+                (r"C:\CaseFold", Some(100)),
+                (r"C:\casefold", Some(200)),
+            ],
+        );
+        let before = finish(&mut conn, old_id, "complete").unwrap();
+        let new_id = begin(&mut conn, r"C:\", "test", true, false, None).unwrap();
+        let catalog = Default::default();
+        let rules = Rules::load(&catalog).unwrap();
+        let later = [
+            (r"C:\suite", 1700),
+            (r"C:\Suite\SameOwner", 500),
+            (r"C:\Suite\MissingParent\OtherOwner", 600),
+            (r"C:\Suite\ChangedOwner", 170),
+            (r"C:\Suite\NewForSameOwner", 50),
+            (r"C:\Suite-Backup", 330),
+            (r"C:\Detached", 60),
+            (r"C:\Compensated", 1100),
+            (r"C:\Compensated\Growing", 600),
+            (r"C:\Appeared", 400),
+            (r"C:\Appeared\Nested", 200),
+            (r"C:\Unmeasured", 10),
+            (r"C:\Different", 60),
+            (r"C:\CaseFold", 300),
+        ];
+        let rows = prepare(
+            r"C:\",
+            later
+                .into_iter()
+                .map(|(path, bytes)| NativeRow {
+                    path: path.into(),
+                    bytes: Some(bytes),
+                    attributes: None,
+                    modified: None,
+                })
+                .collect(),
+            &rules,
+            &[home.0.as_path()],
+        )
+        .unwrap();
+        insert(&mut conn, new_id, rows).unwrap();
+        let after = finish(&mut conn, new_id, "complete").unwrap();
+        for (id, lookup, name) in [
+            (old_id, "suite", "App A"),
+            (new_id, "suite", "app a"),
+            (old_id, "sameowner", "App A"),
+            (new_id, "sameowner", "App A"),
+            (old_id, "otherowner", "App B"),
+            (new_id, "otherowner", "App B"),
+            (old_id, "changedowner", "App A"),
+            (new_id, "changedowner", "App B"),
+            // 单侧新增的无归属目录已计入父级大小，不能使父级增长失效。
+            (old_id, "detached", "App A"),
+            (new_id, "detached", "App A"),
+        ] {
+            conn.execute(
+                "UPDATE directory SET owner_level='supported' WHERE snapshot=?1 AND lower(name)=?2",
+                params![id, lookup],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO candidate(snapshot,node,software,name)
+                SELECT snapshot,id,'rule:'||id,?3 FROM directory WHERE snapshot=?1 AND lower(name)=?2",
+                params![id, lookup, name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE directory SET size_state='rolled_up' WHERE snapshot=?1 AND name='Different'",
+            [new_id],
+        )
+        .unwrap();
+        let snapshot_ref = |snapshot: &Snapshot| SnapshotRef {
+            id: snapshot.id,
+            revision: snapshot.revision,
+        };
+        let get_comparison =
+            || compare(&conn, snapshot_ref(&before), snapshot_ref(&after)).unwrap();
+        let comparison = get_comparison();
+        let searched = crate::growth::search_changes(
+            &conn,
+            snapshot_ref(&before),
+            snapshot_ref(&after),
+            "SUITE-backup",
+        )
+        .unwrap();
+        assert_eq!(searched.directory_net_bytes, comparison.directory_net_bytes);
+        assert_eq!(searched.directory_growth.len(), 1);
+        assert_eq!(
+            searched.directory_growth[0].delta_bytes.as_deref(),
+            Some("130")
+        );
+        // Suite +700、Suite-Backup +130、Detached -40、Compensated +100。
+        assert_eq!(comparison.directory_net_bytes.as_deref(), Some("890"));
+        let pairs = |rows: &[crate::growth::Change]| {
+            rows.iter()
+                .map(|row| (row.name.to_lowercase(), row.delta_bytes.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(&comparison.directory_growth),
+            [
+                (r"c:\suite".into(), Some("700".into())),
+                (r"c:\compensated\growing".into(), Some("500".into())),
+                (r"c:\suite-backup".into(), Some("130".into())),
+            ]
+        );
+        assert_eq!(
+            pairs(&comparison.directory_decline),
+            [(r"c:\detached".into(), Some("-40".into()))]
+        );
+        assert_eq!(
+            pairs(&comparison.software_growth),
+            [
+                ("app b".into(), Some("500".into())),
+                ("app a".into(), Some("60".into())),
+            ]
+        );
+        assert_eq!(
+            comparison.software_growth[1].before_bytes.as_deref(),
+            Some("930")
+        );
+        assert_eq!(
+            comparison.software_growth[1].after_bytes.as_deref(),
+            Some("990")
+        );
+        assert_eq!(
+            comparison
+                .visible_once
+                .iter()
+                .map(|r| (r.name.as_str(), r.state))
+                .collect::<Vec<_>>(),
+            [
+                (r"C:\Appeared", "only_after"),
+                (r"C:\Gone", "only_before"),
+                (r"C:\Suite\NewForSameOwner", "only_after"),
+            ]
+        );
+        assert!(
+            comparison
+                .visible_once
+                .iter()
+                .all(|r| r.delta_bytes.is_none())
+        );
+        let coverage = serde_json::to_value(comparison.coverage).unwrap();
+        assert_eq!(
+            coverage,
+            serde_json::json!({
+                "onlyBefore":1,"onlyAfter":3,"missingSize":1,"differentSizeBasis":1,"ownerChanged":1,"ambiguousPath":1,
+            })
+        );
+        conn.execute(
+            "UPDATE directory SET size_state='partial' WHERE lower(name)='suite-backup'",
+            [],
+        )
+        .unwrap();
+        let partial = get_comparison();
+        assert_eq!(partial.directory_growth.len(), 2);
+        assert_eq!(
+            serde_json::to_value(partial.coverage).unwrap()["missingSize"],
+            2
+        );
+        conn.execute(
+            "UPDATE snapshot SET size_source='everything_file_rollup' WHERE id=?1",
+            [new_id],
+        )
+        .unwrap();
+        let mixed = get_comparison();
+        assert!(mixed.directory_net_bytes.is_none());
+        assert!(mixed.directory_growth.is_empty() && mixed.software_growth.is_empty());
+        assert!(!mixed.visible_once.is_empty());
+    }
+
+    #[test]
+    fn net_growth_counts_parent_once_and_inherits_unassigned_children() {
+        use crate::growth::{SnapshotRef, compare};
+        let (home, mut conn, first) = populate(
+            "growth-net",
+            &[
+                (r"C:\One", Some(100)),
+                (r"C:\One\Child", Some(90)),
+                (r"C:\Other", Some(100)),
+                (r"C:\Other\NoOwner", Some(20)),
+            ],
+        );
+        let before = finish(&mut conn, first, "complete").unwrap();
+        let second = begin(&mut conn, r"C:\", "test", true, false, None).unwrap();
+        let catalog = Default::default();
+        let rows = [
+            (r"C:\One", 150),
+            (r"C:\One\Child", 10),
+            (r"C:\Other", 160),
+            (r"C:\Other\NoOwner", 80),
+        ]
+        .into_iter()
+        .map(|(path, bytes)| NativeRow {
+            path: path.into(),
+            bytes: Some(bytes),
+            attributes: None,
+            modified: None,
+        })
+        .collect();
+        insert(
+            &mut conn,
+            second,
+            prepare(
+                r"C:\",
+                rows,
+                &Rules::load(&catalog).unwrap(),
+                &[home.0.as_path()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let after = finish(&mut conn, second, "complete").unwrap();
+        conn.execute("INSERT INTO candidate SELECT snapshot,id,'rule:other','Product' FROM directory WHERE name='Other'", []).unwrap();
+        let reference = |info: Snapshot| SnapshotRef {
+            id: info.id,
+            revision: info.revision,
+        };
+        let result = compare(&conn, reference(before), reference(after)).unwrap();
+        assert_eq!(result.directory_net_bytes.as_deref(), Some("110"));
+        assert_eq!(
+            result.directory_decline[0].delta_bytes.as_deref(),
+            Some("-80")
+        );
+        assert_eq!(result.software_growth[0].delta_bytes.as_deref(), Some("60"));
+    }
+
+    #[test]
+    fn growth_requires_two_complete_versions_of_the_same_volume() {
+        use crate::growth::{SnapshotRef, compare};
+        let (_home, mut conn, id) = populate("growth-boundary", &[]);
+        let before = finish(&mut conn, id, "complete").unwrap();
+        let old = || SnapshotRef {
+            id,
+            revision: before.revision,
+        };
+        let new_id = begin(&mut conn, r"C:\", "test", true, false, None).unwrap();
+        let new = |revision| SnapshotRef {
+            id: new_id,
+            revision,
+        };
+        assert_eq!(
+            compare(&conn, old(), new(0)).err().unwrap().code,
+            "growth_selection"
+        );
+        let after = finish(&mut conn, new_id, "complete").unwrap();
+        assert_eq!(
+            compare(&conn, old(), new(0)).err().unwrap().code,
+            "snapshot_stale"
+        );
+        assert_eq!(
+            compare(&conn, new(after.revision), old())
+                .err()
+                .unwrap()
+                .code,
+            "growth_selection"
+        );
+        assert_eq!(
+            compare(&conn, old(), old()).err().unwrap().code,
+            "growth_selection"
+        );
+        conn.execute(
+            "UPDATE snapshot SET scope=?1 WHERE id=?2",
+            params![r"D:\", new_id],
+        )
+        .unwrap();
+        assert_eq!(
+            compare(&conn, old(), new(after.revision))
+                .err()
+                .unwrap()
+                .code,
+            "growth_selection"
+        );
+    }
+
+    #[test]
+    fn completes_missing_parents_bottom_up_and_publishes_file_gaps() {
+        let (_home, mut conn, id) = populate(
+            "size-rollup",
+            &[
+                (r"C:\Parent\Intermediate\Known", Some(17)),
+                (r"C:\Parent\Intermediate", None),
+                (r"C:\Parent\Unindexed", None),
+                (r"C:\Parent\Indexed\Known", Some(40)),
+                (r"C:\Parent", None),
+                (r"C:\Parent\Indexed", Some(23)),
+                (r"C:\Empty\Unknown", None),
+                (r"C:\Empty", None),
+            ],
+        );
+        let complete = finish(&mut conn, id, "complete").unwrap();
+        assert_eq!(complete.missing_size_count, 5);
+        let read = |conn: &Connection, name: &str| -> (Option<i64>, String) {
+            conn.query_row(
+                "SELECT bytes,size_state FROM directory WHERE snapshot=?1 AND name=?2",
+                params![id, name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&conn, "Parent"), (Some(40), "partial".into()));
+        assert_eq!(read(&conn, "Intermediate"), (Some(17), "partial".into()));
+        assert_eq!(read(&conn, "Indexed"), (Some(23), "indexed".into()));
+        assert_eq!(read(&conn, "Empty"), (None, "not_indexed".into()));
+        search_blocks::build(&mut conn, id).unwrap();
+        let old_order =
+            search_blocks::lookup(&conn, &complete, "parent", 0, 10, &mut None).unwrap();
+        let empty = rollup_targets(&conn, id).unwrap();
+        assert_eq!(
+            publish_rollup(&mut conn, id, complete.revision, empty)
+                .unwrap_err()
+                .code,
+            "rollup_empty"
+        );
+        assert_eq!(read(&conn, "Parent"), (Some(40), "partial".into()));
+        assert_eq!(snapshot(&conn, id).unwrap().revision, complete.revision);
+        let mut sizes = rollup_targets(&conn, id).unwrap();
+        for (path, sum, known, unknown) in [
+            (r"C:\Parent", 82, 2, 1),
+            (r"C:\Parent\Indexed", 11, 1, 0),
+            (r"C:\Parent\Intermediate", 20, 1, 0),
+            (r"C:\Parent\Intermediate\Known", 20, 1, 0),
+            (r"C:\Parent\Unindexed", 9, 1, 1),
+            (r"C:\Empty", 0, 0, 1),
+            (r"C:\Empty\Unknown", 0, 0, 1),
+        ] {
+            let size = sizes.get_mut(Path::new(path)).unwrap();
+            (size.known_sum, size.known_files, size.unknown_files) = (sum, known, unknown);
+        }
+        publish_rollup(&mut conn, id, complete.revision, sizes).unwrap();
+        let after = snapshot(&conn, id).unwrap();
+        assert!(search_blocks::lookup(&conn, &after, "parent", 0, 10, &mut None).is_none());
+        search_blocks::build(&mut conn, id).unwrap();
+        assert_ne!(
+            search_blocks::lookup(&conn, &after, "parent", 0, 10, &mut None).unwrap(),
+            old_order
+        );
+        assert_eq!(after.missing_size_count, 4);
+        assert_eq!(after.revision, complete.revision + 1);
+        assert_eq!(after.size_source, "everything_folder_index");
+        assert_eq!(read(&conn, "Parent"), (Some(82), "partial".into()));
+        assert_eq!(read(&conn, "Unindexed"), (Some(9), "partial".into()));
+        assert_eq!(read(&conn, "Indexed"), (Some(23), "indexed".into()));
+        assert_eq!(
+            conn.query_row(
+                "SELECT bytes,size_state FROM directory WHERE native=?1",
+                [encode(Path::new(r"C:\Parent\Intermediate\Known"))],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (20, "rolled_up".into())
+        );
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE directory SET bytes=3,size_state='indexed' WHERE name='Unknown'",
+            [],
+        )
+        .unwrap();
+        tx.execute("UPDATE snapshot SET missing_size_count=3 WHERE id=?1", [id])
+            .unwrap();
+        rollup_missing_parents(&tx, id).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(read(&conn, "Empty"), (Some(3), "partial".into()));
+        let partial = snapshot(&conn, id).unwrap();
+        assert_eq!(partial.missing_size_count, 3);
+        assert!(partial.can_rollup());
+        assert_eq!(partial.revision, after.revision + 1);
+        let mut sizes = rollup_targets(&conn, id).unwrap();
+        let parent = sizes.get_mut(Path::new(r"C:\Parent")).unwrap();
+        parent.known_sum = 982;
+        parent.known_files = 3;
+        for (path, sum) in [(r"C:\Empty", 3), (r"C:\Parent\Unindexed", 9)] {
+            let size = sizes.get_mut(Path::new(path)).unwrap();
+            size.known_sum = sum;
+            size.known_files = 1;
+        }
+        publish_rollup(&mut conn, id, partial.revision, sizes).unwrap();
+        assert_eq!(read(&conn, "Parent"), (Some(982), "rolled_up".into()));
+        assert!(!snapshot(&conn, id).unwrap().can_rollup());
+    }
+
+    #[test]
+    fn largest_search_matches_full_order_across_ties_missing_sizes_and_pages() {
+        // 让相同大小的一组跨过索引前缀边界，少见词还需覆盖边界外与大小未知的行。
+        let data = (0..1350)
+            .map(|i| {
+                let bytes = match i {
+                    0..900 => Some(2000 - i),
+                    900..1200 => Some(100),
+                    1200..1300 => Some(0),
+                    _ => None,
+                };
+                let suffix = if i % 101 == 0 { "少见" } else { "" };
+                (format!(r"C:\Windows\item-{:04}{suffix}", 1350 - i), bytes)
+            })
+            .collect::<Vec<_>>();
+        let rows = data
+            .iter()
+            .map(|(path, size)| (path.as_str(), *size))
+            .collect::<Vec<_>>();
+        let (home, mut conn, id) = populate("search-order", &rows);
+        let info = finish(&mut conn, id, "complete").unwrap();
+        let view = View {
+            mode: Mode::All,
+            sort: Sort::Largest,
+            search: " wInDoWs ".into(),
+            ..View::default()
+        };
+        let first = |view| wire(&page(&conn, id, info.revision, view, None, 17).unwrap()).unwrap();
+        let missing = View {
+            missing_size: true,
+            ..view.clone()
+        };
+        let original = first(view.clone());
+        let filtered = first(missing.clone());
+        search_blocks::refresh(&home.0.join("db.sqlite3")).unwrap();
+        assert_eq!(first(view.clone()), original);
+        assert_eq!(first(missing), filtered);
+        for term in [" wInDoWs ", "少见", "not-present", "item-03"] {
+            let view = View {
+                mode: Mode::All,
+                sort: Sort::Largest,
+                search: term.into(),
+                ..View::default()
+            };
+            let expected = conn
+                .prepare(
+                    "SELECT id FROM directory WHERE snapshot=?1 AND instr(search,?2)>0
+                ORDER BY bytes DESC,name COLLATE NOCASE,id",
+                )
+                .unwrap()
+                .query_map(params![id, term.trim().to_lowercase()], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut actual = Vec::new();
+            let mut cursor = None;
+            let mut position = None;
+            loop {
+                let offset = actual.len();
+                let ids = search_blocks::lookup(
+                    &conn,
+                    &info,
+                    &term.trim().to_lowercase(),
+                    offset as u32,
+                    100,
+                    &mut None,
+                )
+                .unwrap();
+                assert_eq!(ids, expected[offset..expected.len().min(offset + 101)]);
+                let result = page_from(
+                    &conn,
+                    id,
+                    info.revision,
+                    view.clone(),
+                    cursor,
+                    100,
+                    &mut position,
+                )
+                .unwrap();
+                actual.extend(result.rows.iter().map(|row| row.id));
+                assert!(actual.len() <= expected.len());
+                cursor = result.next;
+                assert_eq!(position.is_some(), cursor.is_some());
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(!result.rows.is_empty());
+            }
+            assert_eq!(actual, expected, "{term}");
+        }
+        // A missing first block must fall back to SQL, never skip to later matches.
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM directory_search_block WHERE snapshot=?1 AND part=0",
+                [id]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(search_blocks::lookup(&conn, &info, "windows", 0, 17, &mut None).is_none());
+        assert_eq!(first(view), original);
+        clear(&mut conn).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM directory_search_block", [], |row| row
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn directory_orders_and_software_totals_use_sizes_and_stable_ties() {
+        let (_home, mut conn, id) = populate(
+            "size-sorts",
+            &[
+                (r"C:\zeta", Some(30)),
+                (r"C:\Beta", Some(20)),
+                (r"C:\alpha", Some(20)),
+                (r"C:\missing", None),
+                (r"C:\delta", Some(10)),
+                (r"C:\zeta\child", Some(15)),
+                (r"C:\zeta-shadow", Some(10)),
+                (r"C:\zeta\child\unknown", None),
+            ],
+        );
+        let complete = finish(&mut conn, id, "complete").unwrap();
+        for (name, status) in [
+            ("zeta", "do_not_delete"),
+            ("Beta", "official_tool_only"),
+            ("alpha", "deletable"),
+            ("missing", "unknown"),
+            ("delta", "conditional_delete"),
+            ("zeta-shadow", "unknown"),
+        ] {
+            conn.execute(
+                "UPDATE directory SET deletability=?1 WHERE name=?2",
+                params![status, name],
+            )
+            .unwrap();
+        }
+        for (sort, expected) in [
+            (
+                Sort::Largest,
+                ["zeta", "alpha", "Beta", "delta", "zeta-shadow", "missing"],
+            ),
+            (
+                Sort::Smallest,
+                ["delta", "zeta-shadow", "alpha", "Beta", "zeta", "missing"],
+            ),
+            (
+                Sort::Name,
+                ["alpha", "Beta", "delta", "missing", "zeta", "zeta-shadow"],
+            ),
+            (
+                Sort::NameDesc,
+                ["zeta-shadow", "zeta", "missing", "delta", "Beta", "alpha"],
+            ),
+            (
+                Sort::Deletability,
+                ["alpha", "delta", "Beta", "zeta-shadow", "missing", "zeta"],
+            ),
+        ] {
+            let page = page(
+                &conn,
+                id,
+                complete.revision,
+                View {
+                    sort,
+                    ..Default::default()
+                },
+                None,
+                20,
+            )
+            .unwrap();
+            assert_eq!(
+                page.rows
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for (modified, name) in [
+            (Some(2000), "alpha"),
+            (Some(4000), "Beta"),
+            (Some(1000), "delta"),
+            (Some(3000), "zeta"),
+        ] {
+            conn.execute(
+                "UPDATE directory SET modified=?1 WHERE name=?2",
+                params![modified, name],
+            )
+            .unwrap();
+        }
+        for (sort, expected) in [
+            (
+                Sort::Newest,
+                ["Beta", "zeta", "alpha", "delta", "missing", "zeta-shadow"],
+            ),
+            (
+                Sort::Oldest,
+                ["delta", "alpha", "zeta", "Beta", "missing", "zeta-shadow"],
+            ),
+        ] {
+            let page = page(
+                &conn,
+                id,
+                complete.revision,
+                View {
+                    sort,
+                    ..Default::default()
+                },
+                None,
+                20,
+            )
+            .unwrap();
+            assert_eq!(
+                page.rows
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for (software, name) in [
+            ("a", "zeta"),
+            ("a", "zeta-shadow"),
+            ("a", "child"),
+            ("b", "Beta"),
+            ("c", "missing"),
+            ("d", "missing"),
+            ("d", "unknown"),
+        ] {
+            conn.execute(
+                "INSERT INTO candidate SELECT snapshot,id,?1,?1 FROM directory WHERE name=?2",
+                params![software, name],
+            )
+            .unwrap();
+        }
+        let totals = summary(&conn, id, true).unwrap();
+        assert_eq!(totals.groups[0], ("a".into(), "a".into(), 3));
+        assert_eq!(
+            totals.group_bytes,
+            [
+                ("a".into(), "a".into(), 3, Some("40".into())),
+                ("b".into(), "b".into(), 1, Some("20".into())),
+                ("d".into(), "d".into(), 1, None),
+                ("shared:review".into(), "归属待核对".into(), 1, None),
+            ]
+        );
+    }
+    #[test]
+    fn nested_products_and_tied_candidates_share_one_byte_budget() {
+        let (_home, mut db, id) = populate(
+            "nested-ownership",
+            &[
+                (r"C:\Suite", Some(100)),
+                (r"C:\Suite\App", Some(70)),
+                (r"C:\Suite\App\Data", Some(20)),
+                (r"C:\Suite\App\Shared", Some(10)),
+                (r"C:\Suite\AppExtra", Some(5)),
+                (r"C:\Users", Some(800)),
+            ],
+        );
+        let info = finish(&mut db, id, "complete").unwrap();
+        for (owner, leaf) in [
+            ("A", "Suite"),
+            ("B", "App"),
+            ("A", "Data"),
+            ("A", "Shared"),
+            ("B", "Shared"),
+            ("C", "AppExtra"),
+            ("rule:win-users-root", "Users"),
+        ] {
+            db.execute("INSERT OR IGNORE INTO candidate SELECT snapshot,id,?1,?1 FROM directory WHERE name=?2",params![owner,leaf]).unwrap();
+        }
+        let summary = summary(&db, id, true).unwrap();
+        assert_eq!(summary.group_bytes.len(), 4);
+        for (key, expected, count) in [
+            ("A", 45, 2),
+            ("B", 40, 1),
+            ("C", 5, 1),
+            ("shared:review", 10, 1),
+        ] {
+            let group = summary.group_bytes.iter().find(|g| g.0 == key).unwrap();
+            assert_eq!(group.3, Some(expected.to_string()));
+            assert_eq!(group.2, count);
+            let view = View {
+                mode: Mode::All,
+                software: Some(key.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                page(&db, id, info.revision, view, None, 20)
+                    .unwrap()
+                    .rows
+                    .len(),
+                count as usize
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_paths_use_product_boundaries_in_both_summary_and_pages() {
+        let (_home, mut conn, id) = populate(
+            "vendor-paths",
+            &[
+                (r"C:\Blackmagic Design", Some(500)),
+                (r"C:\Blackmagic Design\DaVinci Resolve", Some(100)),
+                (r"C:\Blackmagic Design\DaVinci Resolve Welcome", Some(400)),
+            ],
+        );
+        let info = finish(&mut conn, id, "complete").unwrap();
+        conn.execute("INSERT INTO candidate SELECT snapshot,id,'path:blackmagicdesign','Blackmagic Design' FROM directory",[]).unwrap();
+        let totals = summary(&conn, id, true).unwrap();
+        let product = "app:blackmagic.resolve".to_owned();
+        assert_eq!(
+            totals.group_bytes,
+            [(
+                product.clone(),
+                "DaVinci Resolve".into(),
+                1,
+                Some("100".into())
+            )]
+        );
+        assert_eq!(totals.path_only, std::slice::from_ref(&product));
+        let view = View {
+            mode: Mode::All,
+            software: Some(product),
+            ..Default::default()
+        };
+        assert_eq!(
+            page(&conn, id, info.revision, view, None, 20)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_owners_share_one_filter_and_do_not_double_count() {
+        let (_home, mut conn, id) = populate(
+            "owner-alias",
+            &[
+                (r"C:\Editor", Some(100)),
+                (r"C:\Editor\Cache", Some(30)),
+                (r"C:\Extensions", Some(25)),
+                (r"C:\local", Some(50)),
+            ],
+        );
+        let info = finish(&mut conn, id, "complete").unwrap();
+        for (source, label, directory) in [
+            ("rule:vscode-data", "Visual Studio Code", "Editor"),
+            (
+                "uninstall:12",
+                "Microsoft Visual Studio Code (User)",
+                "Editor",
+            ),
+            ("rule:vscode-cache", "Visual Studio Code", "Cache"),
+            ("custom:vscode", "VSCode", "Extensions"),
+            ("path:local", "local", "local"),
+        ] {
+            conn.execute(
+                "INSERT INTO candidate SELECT snapshot,id,?1,?2 FROM directory WHERE name=?3",
+                params![source, label, directory],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE directory SET purpose=CASE name WHEN 'Editor' THEN 'program' WHEN 'Cache' THEN 'cache' ELSE 'unknown' END", []).unwrap();
+        let totals = summary(&conn, id, true).unwrap();
+        let product = "app:microsoft.vscode".to_owned();
+        assert_eq!(
+            totals.group_bytes,
+            [(
+                product.clone(),
+                "Visual Studio Code".into(),
+                3,
+                Some("125".into())
+            )]
+        );
+        assert_eq!(
+            totals.software_purposes[&product],
+            [
+                ("program".into(), 1, Some("70".into())),
+                ("cache".into(), 1, Some("30".into())),
+                ("unknown".into(), 1, Some("25".into())),
+            ]
+        );
+        let view = View {
+            mode: Mode::All,
+            software: Some(product),
+            ..Default::default()
+        };
+        assert_eq!(
+            page(&conn, id, info.revision, view, None, 20)
+                .unwrap()
+                .rows
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn find_directory_validates_normalizes_and_detects_case_ambiguity() {
+        let (_home, conn, id) = populate(
+            "find-directory",
+            &[
+                (r"C:\Tools", Some(10)),
+                (r"C:\App", Some(20)),
+                (r"C:\app", Some(30)),
+            ],
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\Tools").unwrap().path,
+            r"C:\Tools"
+        );
+        assert_eq!(
+            find_directory(&conn, id, " c:/tools/ ").unwrap().path,
+            r"C:\Tools"
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\app").unwrap().path,
+            r"C:\app"
+        );
+        assert_eq!(
+            find_directory(&conn, id, r"C:\APP").unwrap_err().code,
+            "ambiguous_path"
+        );
+        for invalid in ["", "   ", r"\\\", &"x".repeat(32768)] {
+            assert_eq!(
+                find_directory(&conn, id, invalid).unwrap_err().code,
+                "scope"
+            );
+        }
+    }
+}
+
+fn classification_counts<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    id: i64,
+    column: &str,
+    schema: &str,
+) -> Result<Vec<(T, u32)>> {
+    let sql = if schema == "main" {
+        format!(
+            "SELECT {column},COUNT(*) FROM directory WHERE snapshot=?1 GROUP BY {column} ORDER BY {column}"
+        )
+    } else {
+        format!("SELECT tag,n FROM {schema}.totals WHERE kind='{column}' AND ?1>0 ORDER BY tag")
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let groups = stmt.query_map([id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+    })?;
+    groups
+        .map(|row| {
+            let (tag, count) = row?;
+            Ok((
+                serde_json::from_value(serde_json::Value::String(tag))?,
+                count,
+            ))
+        })
+        .collect()
+}
+
+pub fn software_group_ids(conn: &Connection, id: i64) -> Result<(Snapshot, HashSet<String>)> {
+    let info = snapshot(conn, id)?;
+    info.require_current()?;
+    prepare_owners(conn, &info)?;
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT product FROM software_owner WHERE product<>'shared:review'")?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok((info, ids))
+}
+
+pub fn classification_summary(conn: &Connection, id: i64) -> Result<ClassificationSummary> {
+    phase("classification_start");
+    let schema = files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    // 文件名随内容变更，备注不影响分类。只留最近一份汇总数字。
+    let generation = files::file(conn, id)?;
+    let cached = conn
+        .query_row(
+            "SELECT count,bytes,missing FROM class_totals WHERE slot=1 AND name=?1",
+            [&generation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (count, bytes, missing) = if let Some(totals) = cached {
+        totals
+    } else {
+        let totals = class_totals(conn, id)?;
+        if let Some(name) = generation {
+            conn.execute(
+                "INSERT OR REPLACE INTO class_totals VALUES(1,?1,?2,?3,?4)",
+                params![name, totals.0, totals.1, totals.2],
+            )?;
+        }
+        totals
+    };
+    let result = ClassificationSummary {
+        snapshot: info,
+        system_scope: classification_counts(conn, id, "system_scope", &schema)?,
+        junk_class: classification_counts(conn, id, "junk_class", &schema)?,
+        deletability: classification_counts(conn, id, "deletability", &schema)?,
+        top_candidate_bytes: bytes,
+        top_candidate_count: count,
+        top_candidates_missing_size: missing,
+    };
+    phase("classification_end");
+    Ok(result)
+}
+
+fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)> {
+    struct Frame {
+        path: Vec<u8>,
+        bytes: Option<u64>,
+        excluded: bool,
+        child_count: u32,
+        child_sum: u128,
+        child_missing: u32,
+    }
+    // 按附加结尾分隔符的 UTF-16LE 路径排序，在 O(树深度) 栈内存中流式排除含受保护子目录的候选。
+    let mut stmt = conn.prepare(
+        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                deletability='do_not_delete' AS is_prot,
+                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes
+         FROM directory WHERE snapshot=?1 AND (deletability='do_not_delete' OR (system_scope<>'system_core'
+           AND junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')))
+         ORDER BY p ASC, is_prot DESC",
+    )?;
+    let mut stack = Vec::<Frame>::new();
+    let mut sum = 0_u128;
+    let (mut count, mut missing) = (0_u32, 0_u32);
+    let pop_frame = |frame: Frame,
+                     stack: &mut Vec<Frame>,
+                     count: &mut u32,
+                     sum: &mut u128,
+                     missing: &mut u32| {
+        let (c, s, m) = if !frame.excluded {
+            (
+                1,
+                frame.bytes.map_or(0, u128::from),
+                u32::from(frame.bytes.is_none()),
+            )
+        } else {
+            (frame.child_count, frame.child_sum, frame.child_missing)
+        };
+        if let Some(parent) = stack.last_mut() {
+            parent.child_count += c;
+            parent.child_sum += s;
+            parent.child_missing += m;
+        } else {
+            *count += c;
+            *sum += s;
+            *missing += m;
+        }
+    };
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path: Vec<u8> = row.get(0)?;
+        let is_prot: i64 = row.get(1)?;
+        while stack
+            .last()
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+        {
+            let frame = stack.pop().unwrap();
+            pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
+        }
+        if is_prot != 0 {
+            for frame in stack.iter_mut().rev() {
+                if frame.excluded {
+                    break;
+                }
+                frame.excluded = true;
+            }
+        } else {
+            stack.push(Frame {
+                path,
+                bytes: row.get(2)?,
+                excluded: false,
+                child_count: 0,
+                child_sum: 0,
+                child_missing: 0,
+            });
+        }
+    }
+    while let Some(frame) = stack.pop() {
+        pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
+    }
+    Ok((
+        count,
+        (count == 0 || missing < count).then(|| sum.to_string()),
+        missing,
+    ))
+}
+#[derive(Clone, Debug)]
+pub struct InsightCandidateMeta {
+    pub id: i64,
+    pub path: String,
+    pub bytes: Option<u64>,
+}
+#[derive(Default)]
+pub struct InsightTier {
+    pub count: u32,
+    pub missing: u32,
+    pub bytes: u128,
+    pub top: Vec<InsightCandidateMeta>,
+}
+impl InsightTier {
+    fn keep(&mut self, item: InsightCandidateMeta) {
+        let at = self.top.partition_point(|m| {
+            m.bytes > item.bytes || (m.bytes == item.bytes && m.path <= item.path)
+        });
+        if at < 25 {
+            self.top.insert(at, item);
+            self.top.truncate(25);
+        }
+    }
+    fn add(&mut self, item: InsightCandidateMeta) {
+        self.count += 1;
+        self.missing += u32::from(item.bytes.is_none());
+        self.bytes += u128::from(item.bytes.unwrap_or_default());
+        self.keep(item);
+    }
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.missing += other.missing;
+        self.bytes += other.bytes;
+        for m in other.top {
+            self.keep(m)
+        }
+    }
+}
+
+/// Streams non-overlapping candidate directories (excluding ancestors of do_not_delete items)
+/// for regret-tiered Storage Insights without double-counting nested subdirectories.
+pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, [InsightTier; 2])> {
+    files::bind(conn, id)?;
+    struct Frame {
+        id: i64,
+        path: Vec<u8>,
+        text_path: String,
+        bytes: Option<u64>,
+        low_risk_cache: bool,
+        excluded: bool,
+        children: [InsightTier; 2],
+    }
+    let info = snapshot(conn, id)?;
+    // 同名软件合并可替换候选 ID，快照里的内置规则作用域仍会保留。
+    // 只有明确命中的本地代码与 GPU 缓存进入低风险层。按去重后的解释记录核验，避免逐目录解析 JSON。
+    let mut stmt = conn.prepare(
+        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                1 AS is_prot, id, native, NULL AS bytes, 0 AS low_risk_cache
+         FROM directory WHERE snapshot=?1 AND deletability='do_not_delete'
+         UNION ALL
+         SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
+                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+                0 AS is_prot, id, native,
+                CASE WHEN size_state<>'partial' THEN bytes END AS bytes,
+                (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable'
+                 AND attribution IN (
+                    SELECT e.id FROM explanation e
+                    WHERE e.snapshot=?1 AND e.value->>'riskLevel'='low'
+                    AND json_array_length(e.value,'$.conflicts')=0
+                    AND e.value->>'purposeLevel'='supported'
+                    AND length(trim(e.value->>'precondition'))>0
+                    AND NOT EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                        WHERE j.value->>'kind'='custom_rule')
+                    AND EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                        WHERE j.value->>'kind'='rule' AND j.value->>'scope' IN (
+                            'LocalAppData/Google/Chrome/User Data/*/Code Cache',
+                            'LocalAppData/Google/Chrome/User Data/*/GPUCache',
+                            'LocalAppData/Microsoft/Edge/User Data/*/Code Cache',
+                            'LocalAppData/Microsoft/Edge/User Data/*/GPUCache',
+                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/Code Cache',
+                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/GPUCache',
+                            'LocalAppData/Opera Software/Opera Stable/GPUCache'))
+                 )) AS low_risk_cache
+         FROM directory WHERE snapshot=?1 AND system_scope<>'system_core'
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')
+           AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                OR purpose IN ('dependency_store','build_output'))
+         ORDER BY p ASC, is_prot DESC",
+    )?;
+    let mut stack = Vec::<Frame>::new();
+    let mut out = Default::default();
+    let pop_frame = |frame: Frame, stack: &mut Vec<Frame>, out: &mut [InsightTier; 2]| {
+        let target = stack.last_mut().map(|p| &mut p.children).unwrap_or(out);
+        if frame.excluded {
+            for (tier, children) in target.iter_mut().zip(frame.children) {
+                tier.merge(children);
+            }
+        } else {
+            target[usize::from(!frame.low_risk_cache)].add(InsightCandidateMeta {
+                id: frame.id,
+                path: frame.text_path,
+                bytes: frame.bytes,
+            });
+        }
+    };
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path: Vec<u8> = row.get(0)?;
+        let is_prot: i64 = row.get(1)?;
+        while stack
+            .last()
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+        {
+            let frame = stack.pop().unwrap();
+            pop_frame(frame, &mut stack, &mut out);
+        }
+        if is_prot != 0 {
+            for frame in stack.iter_mut().rev() {
+                if frame.excluded {
+                    break;
+                }
+                frame.excluded = true;
+            }
+        } else {
+            let native: Vec<u8> = row.get(3)?;
+            let text_path = decode(&native).to_string_lossy().into_owned();
+            let bytes = row
+                .get::<_, Option<i64>>(4)?
+                .and_then(|v| u64::try_from(v).ok());
+            stack.push(Frame {
+                id: row.get(2)?,
+                path,
+                text_path,
+                bytes,
+                low_risk_cache: row.get(5)?,
+                excluded: false,
+                children: Default::default(),
+            });
+        }
+    }
+    while let Some(frame) = stack.pop() {
+        pop_frame(frame, &mut stack, &mut out);
+    }
+    Ok((info, out))
+}
+
+pub fn directories_by_ids(
+    conn: &Connection,
+    snapshot_id: i64,
+    ids: &[i64],
+) -> Result<Vec<Directory>> {
+    files::bind(conn, snapshot_id)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FIELDS} FROM directory d WHERE d.snapshot=?1 AND d.id=?2"
+    ))?;
+    let mut out = Vec::with_capacity(ids.len());
+    for &node_id in ids {
+        if let Some(row) = stmt.query(params![snapshot_id, node_id])?.next()? {
+            out.push(read_directory_row(row, true)?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn find_directories_by_searches(
+    conn: &Connection,
+    snapshot_id: i64,
+    searches: &[String],
+) -> Result<Vec<Directory>> {
+    let schema = files::bind(conn, snapshot_id)?;
+    if searches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if schema != "main" {
+        // 无路径二级索引时将全部热点合成一次查询，避免每个未命中项读一遍快照。
+        let found = conn
+            .prepare(&format!(
+                "SELECT search,min(id) FROM {schema}.directory NOT INDEXED
+             WHERE snapshot=?1 AND search IN (SELECT value FROM json_each(?2)) GROUP BY search"
+            ))?
+            .query_map(params![snapshot_id, wire(&searches)?], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let ids = searches
+            .iter()
+            .filter_map(|term| found.get(term).copied())
+            .collect::<Vec<_>>();
+        return directories_by_ids(conn, snapshot_id, &ids);
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FIELDS} FROM directory d WHERE d.snapshot=?1 AND d.search=?2 LIMIT 1"
+    ))?;
+    let mut out = Vec::new();
+    for term in searches {
+        if let Some(row) = stmt.query(params![snapshot_id, term])?.next()? {
+            out.push(read_directory_row(row, true)?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn remove_snapshot(conn: &mut Connection, id: i64, revision: u32) -> Result<()> {
+    // 允许在无法写入下一份快照时释放空间，不依赖采集成功后的自动淘汰。
+    // 标注独立于快照保存，只级联移除本次采集的分析数据。
+    let removed = conn.execute(
+        "DELETE FROM snapshot WHERE id=?1 AND revision=?2 AND current=0 AND state<>'collecting'",
+        params![id, revision],
+    )?;
+    if removed == 0 {
+        return Err(Error::new(
+            "snapshot_stale",
+            "记录已变化或属于当前快照，请刷新后再选择历史记录",
+        ));
+    }
+    let _ = files::reap(conn);
+    // 删除已提交，压缩失败时空闲页仍可用于后续采集。
+    let _ = reclaim_free_pages(conn);
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    Ok(())
+}
+
+pub fn clear(conn: &mut Connection) -> Result<()> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM snapshot WHERE state='collecting')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::new("job_busy", "采集中无法清除缓存"));
+    }
+    conn.execute("DELETE FROM snapshot", [])?;
+    files::reap(conn)?;
+    reclaim_free_pages(conn)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+pub fn detail(mut node: Node) -> Detail {
+    if let Some(saved) = &node.saved
+        && !saved.needs_confirmation
+    {
+        let value = &saved.annotation;
+        if !value.owner.is_empty()
+            || value.purpose.is_some()
+            || !value.note.is_empty()
+            || value.ignored
+        {
+            node.directory.attribution.evidence.push(Evidence {
+                kind: "user".into(),
+                source: "本机标注".into(),
+                version: Some(saved.revision.to_string()),
+                observed: saved.observed,
+                explanation: value.note.clone(),
+                scope: node.directory.path.clone(),
+            });
+        }
+    }
+    Detail {
+        directory: node.directory,
+        annotation: node.saved,
+        observed: node.info.finished.unwrap_or(node.info.started),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::software::Catalog;
+
+    #[test]
+    fn v2_migration_filters_classes_and_counts_non_overlapping_sizes() {
+        let temp = TestDir::new("db-classification");
+        let path = temp.0.join("cache.sqlite3");
+        let mut conn = initialize(&path).unwrap();
+        let catalog = Catalog::default();
+        let rules = Rules::load(&catalog).unwrap();
+        let root = "C:\\";
+        let id = begin(&mut conn, root, SOURCE, true, false, None).unwrap();
+        let paths = [
+            (r"C:\Candidate", Some(100)),
+            (r"C:\Candidate\missing\Nested", Some(40)),
+            (r"C:\CandidateLike", Some(35)),
+            (r"C:\UnknownSize", None),
+            (r"C:\Excluded", Some(1000)),
+            (r"C:\Excluded\protected", Some(800)),
+            (r"C:\Excluded\Sibling", Some(25)),
+            (r"C:\Windows\System32\Cache", Some(5)),
+        ];
+        let rows = paths
+            .into_iter()
+            .map(|(p, bytes)| NativeRow {
+                path: p.into(),
+                bytes,
+                attributes: None,
+                modified: None,
+            })
+            .collect();
+        insert(
+            &mut conn,
+            id,
+            prepare(root, rows, &rules, &[temp.0.as_path()]).unwrap(),
+        )
+        .unwrap();
+        let info = finish(&mut conn, id, "complete").unwrap();
+        let mut primary = page(&conn, id, info.revision, View::default(), None, 1).unwrap();
+        let node_id = primary.rows.remove(0).id;
+        let cursor = serde_json::to_value(primary.next.unwrap()).unwrap();
+        assert!(cursor["view"].get("systemScope").is_none());
+        conn.execute_batch("DROP INDEX directory_system_scope;
+            DROP INDEX directory_junk_class;
+            DROP INDEX directory_deletability;
+            DROP INDEX directory_search;
+            ALTER TABLE directory DROP COLUMN system_scope;
+            ALTER TABLE directory DROP COLUMN junk_class;
+            ALTER TABLE directory DROP COLUMN deletability;
+            ALTER TABLE directory DROP COLUMN modified;
+            DROP INDEX current_volume;
+             DROP TABLE annotation_link;
+             ALTER TABLE snapshot DROP COLUMN volume_id;
+             ALTER TABLE snapshot DROP COLUMN missing_size_count;
+            UPDATE explanation SET value=json_remove(value,'$.systemScope','$.junkClass','$.deletability',
+                '$.riskLevel','$.softwareCategory','$.summary','$.impact','$.precondition');
+            PRAGMA user_version=2;").unwrap();
+        drop(conn);
+        let mut conn = initialize(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            10
+        );
+        assert_eq!(snapshot(&conn, id).unwrap().missing_size_count, 1);
+        let migrated = classification_summary(&conn, id).unwrap();
+        assert_eq!(migrated.junk_class, [(JunkClass::Unknown, 8)]);
+        assert_eq!(
+            node(&conn, id, node_id)
+                .unwrap()
+                .directory
+                .attribution
+                .classification
+                .deletability,
+            Deletability::Unknown
+        );
+        conn.execute_batch("UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete',system_scope='third_party'
+            WHERE name NOT IN ('protected','Cache');
+            UPDATE directory SET junk_class='core_data',deletability='do_not_delete',system_scope='system_core'
+            WHERE name IN ('protected','Cache');").unwrap();
+        let filtered = page(
+            &conn,
+            id,
+            info.revision,
+            View {
+                mode: Mode::All,
+                system_scope: Some(SystemScope::ThirdParty),
+                junk_class: Some(JunkClass::RebuildableCache),
+                deletability: Some(Deletability::ConditionalDelete),
+                ..Default::default()
+            },
+            None,
+            6,
+        )
+        .unwrap();
+        assert_eq!(filtered.rows.len(), 6);
+        assert!(
+            !filtered
+                .rows
+                .iter()
+                .any(|dir| dir.name == "protected" || dir.name == "Cache")
+        );
+        let summary = classification_summary(&conn, id).unwrap();
+        assert_eq!(summary.top_candidate_bytes.as_deref(), Some("160"));
+        assert_eq!(summary.top_candidate_count, 4);
+        assert_eq!(summary.top_candidates_missing_size, 1);
+        let system = page(
+            &conn,
+            id,
+            info.revision,
+            View {
+                mode: Mode::All,
+                system_only: true,
+                ..Default::default()
+            },
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(system.rows.len(), 2);
+        let junk = page(
+            &conn,
+            id,
+            info.revision,
+            View {
+                mode: Mode::Junk,
+                ..Default::default()
+            },
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(junk.rows.len(), 6);
+
+        let fresh = begin(&mut conn, root, SOURCE, false, false, None).unwrap();
+        let rows = vec![NativeRow {
+            path: r"C:\Windows\System32".into(),
+            bytes: None,
+            attributes: None,
+            modified: None,
+        }];
+        insert(
+            &mut conn,
+            fresh,
+            prepare(root, rows, &rules, &[temp.0.as_path()]).unwrap(),
+        )
+        .unwrap();
+        let info = finish(&mut conn, fresh, "complete").unwrap();
+        let filtered = page(
+            &conn,
+            fresh,
+            info.revision,
+            View {
+                mode: Mode::All,
+                system_scope: Some(SystemScope::SystemCore),
+                ..Default::default()
+            },
+            None,
+            2,
+        )
+        .unwrap();
+        let node_id = filtered.rows[0].id;
+        let annotation = Annotation {
+            note: "待清理".into(),
+            owner: String::new(),
+            purpose: Some(Purpose::Temporary),
+            ignored: true,
+        };
+        save_annotation(&mut conn, fresh, node_id, 0, annotation).unwrap();
+        let saved = node(&conn, fresh, node_id).unwrap();
+        assert_eq!(
+            saved.directory.attribution.classification.deletability,
+            Deletability::DoNotDelete
+        );
+        assert_eq!(saved.directory.attribution.strategy, Strategy::Protected);
+    }
+
+    #[test]
+    fn mark_parents_uses_bounded_work_for_many_siblings() {
+        let mut conn = initialize(Path::new(":memory:")).unwrap();
+        let id = begin(&mut conn, "C:\\", SOURCE, false, false, None).unwrap();
+        let rules = Rules::load(&Catalog::default()).unwrap();
+        let rows = (0..1024)
+            .flat_map(|i| {
+                [format!(r"C:\p{i}"), format!(r"C:\p{i}\leaf")].map(|path| NativeRow {
+                    path: path.into(),
+                    bytes: None,
+                    attributes: None,
+                    modified: None,
+                })
+            })
+            .collect();
+        insert(&mut conn, id, prepare("C:\\", rows, &rules, &[]).unwrap()).unwrap();
+        conn.execute("UPDATE directory SET has_children=0", [])
+            .unwrap();
+        let mut mark = conn.prepare(MARK_PARENTS).unwrap();
+        assert_eq!(mark.execute(params![id, 1]).unwrap(), 1024);
+        // 不依赖机器速度，给执行计划留出余量，同时挡住逐父项重复范围查找的退化。
+        let steps = mark.get_status(rusqlite::StatementStatus::VmStep);
+        assert!((1..1_000_000).contains(&steps), "{steps} VM steps");
+    }
+
+    #[test]
+    fn branch_links_late_parents_and_paginates_both_sorts() {
+        let mut conn = initialize(Path::new(":memory:")).unwrap();
+        let catalog = Catalog::default();
+        let rules = Rules::load(&catalog).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let mut insert_batch = |rows: &[(&str, Option<i64>)]| {
+            let rows = rows
+                .iter()
+                .map(|(path, bytes)| NativeRow {
+                    path: PathBuf::from(path),
+                    bytes: *bytes,
+                    attributes: None,
+                    modified: None,
+                })
+                .collect();
+            insert(
+                &mut conn,
+                id,
+                prepare("C:\\", rows, &rules, &[Path::new("E:\\test")]).unwrap(),
+            )
+            .unwrap();
+        };
+        insert_batch(&[("C:\\root\\Zebra", Some(10)), ("C:\\missing\\orphan", None)]);
+        insert_batch(&[("C:\\root", Some(20)), ("C:\\root\\alpha", Some(10))]);
+        insert_batch(&[("C:\\root\\Beta", None), (r"C:\root\Zebra\child", Some(1))]);
+        let info = finish(&mut conn, id, "complete").unwrap();
+        let root = page(&conn, id, info.revision, View::default(), None, 10).unwrap();
+        assert_eq!(root.rows.len(), 2);
+        assert_eq!(root.rows[0].path, r"C:\missing\orphan");
+        assert!(root.rows[1].has_children);
+        let parent_id = root.rows[1].id;
+        for (sort, names) in [
+            (Sort::Name, ["alpha", "Beta", "Zebra"]),
+            (Sort::Largest, ["alpha", "Zebra", "Beta"]),
+        ] {
+            let view = View {
+                parent: Some(parent_id),
+                sort,
+                ..Default::default()
+            };
+            let mut cursor = None;
+            for name in names {
+                let result = page(&conn, id, info.revision, view.clone(), cursor, 1).unwrap();
+                assert_eq!(result.rows[0].name, name);
+                assert_eq!(result.rows[0].has_children, name == "Zebra");
+                assert_eq!(result.rows[0].parent_id, Some(parent_id));
+                assert_eq!(result.rows[0].parent_bytes.as_deref(), Some("20"));
+                cursor = result.next;
+            }
+            assert!(cursor.is_none());
+        }
+    }
+
+    #[test]
+    fn published_snapshot_isolation_survives_failed_import_and_restart() {
+        let temporary = TestDir::new("db");
+        let path = temporary.0.clone();
+        let location = path.join("test.sqlite3");
+        let mut conn = initialize(&location).unwrap();
+        let catalog = Catalog::default();
+        let rules = Rules::load(&catalog).unwrap();
+        let rows = [("C:\\项目", Some(1024)), ("C:\\项目\\数据 📁", None)]
+            .into_iter()
+            .map(|(path, bytes)| NativeRow {
+                path: path.into(),
+                bytes,
+                attributes: None,
+                modified: None,
+            })
+            .collect();
+        let a = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        insert(
+            &mut conn,
+            a,
+            prepare("C:\\", rows, &rules, &[path.as_path()]).unwrap(),
+        )
+        .unwrap();
+        let first = finish(&mut conn, a, "complete").unwrap();
+        let page_a = page(
+            &conn,
+            a,
+            first.revision,
+            View {
+                mode: Mode::All,
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .unwrap();
+        let node_id = page(&conn, a, first.revision, View::default(), None, 1)
+            .unwrap()
+            .rows[0]
+            .id;
+        let b = begin(&mut conn, "D:\\", "test", false, false, None).unwrap();
+        assert_eq!(
+            page(&conn, b, 0, View::default(), page_a.next, 1)
+                .err()
+                .unwrap()
+                .code,
+            "snapshot_stale"
+        );
+        assert_eq!(node(&conn, b, node_id).err().unwrap().code, "node_missing");
+        let c = begin(&mut conn, "C:\\", "test", false, false, None).unwrap();
+        finish(&mut conn, c, "cancelled").unwrap();
+        let no_annotation = Annotation {
+            note: "只读备注".into(),
+            owner: String::new(),
+            purpose: None,
+            ignored: false,
+        };
+        save_annotation(&mut conn, a, node_id, 0, no_annotation.clone()).unwrap();
+        assert_eq!(
+            save_annotation(&mut conn, a, node_id, 0, no_annotation)
+                .err()
+                .unwrap()
+                .code,
+            "annotation_conflict"
+        );
+        conn.execute_batch(
+            "ALTER TABLE directory ADD COLUMN display TEXT NOT NULL DEFAULT '';
+             UPDATE directory SET parent=(SELECT native FROM directory p WHERE p.id=directory.parent_id) WHERE parent_id IS NOT NULL;
+             DROP INDEX directory_system_scope;
+             DROP INDEX directory_junk_class;
+             DROP INDEX directory_deletability;
+             DROP INDEX directory_search;
+             ALTER TABLE directory DROP COLUMN system_scope;
+             ALTER TABLE directory DROP COLUMN junk_class;
+             ALTER TABLE directory DROP COLUMN deletability;
+             ALTER TABLE directory DROP COLUMN modified;
+             DROP INDEX directory_parent_size;
+             DROP INDEX directory_parent_name;
+             DROP INDEX directory_unlinked;
+             ALTER TABLE directory DROP COLUMN parent_id;
+             ALTER TABLE directory DROP COLUMN has_children;
+             ALTER TABLE directory DROP COLUMN size_state;
+             ALTER TABLE snapshot DROP COLUMN volume_total_bytes;
+             ALTER TABLE snapshot DROP COLUMN volume_used_bytes;
+             ALTER TABLE snapshot DROP COLUMN size_source;
+             DROP INDEX current_volume;
+             DROP TABLE annotation_link;
+             ALTER TABLE snapshot DROP COLUMN volume_id;
+             ALTER TABLE snapshot DROP COLUMN missing_size_count;
+             UPDATE directory SET attribution=(SELECT value FROM explanation WHERE id=directory.attribution);
+             DELETE FROM explanation;
+             PRAGMA user_version=0;",
+        )
+        .unwrap();
+        drop(conn);
+        let mut conn = initialize(&location).unwrap();
+        assert!(!snapshot(&conn, a).unwrap().current);
+        assert!(snapshot(&conn, a).unwrap().volume_id.is_empty());
+        assert_eq!(snapshot(&conn, b).unwrap().state, "interrupted");
+        assert_eq!(snapshot(&conn, c).unwrap().state, "cancelled");
+        let parent = node(&conn, a, node_id).unwrap();
+        assert!(parent.saved.is_some());
+        assert!(parent.directory.has_children);
+        assert_eq!(parent.info.size_source, "everything_folder_index");
+        assert_eq!(parent.directory.size_state, "indexed");
+        let branch = page(
+            &conn,
+            a,
+            parent.info.revision,
+            View {
+                parent: Some(node_id),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(branch.rows[0].parent_id, Some(node_id));
+        assert_eq!(branch.rows[0].size_state, "not_indexed");
+        clear(&mut conn).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "freelist_count", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM annotation", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn file_revision_pins_old_readers_and_never_unlinks_a_replacement() -> Result<()> {
+        let home = TestDir::new("generations");
+        let file = home.0.join("inventory.sqlite3");
+        let mut writer = initialize(&file)?;
+        let rules = Rules::load(&Default::default())?;
+        let scope = r"C:\";
+        let capture = |c: &mut Connection| -> Result<_> {
+            let id = begin(c, scope, SOURCE, true, false, None)?;
+            let batch = |path: &str| {
+                prepare(
+                    scope,
+                    vec![NativeRow {
+                        path: path.into(),
+                        bytes: None,
+                        attributes: None,
+                        modified: None,
+                    }],
+                    &rules,
+                    &[],
+                )
+            };
+            insert(c, id, batch(r"C:\Parent")?)?;
+            let mut stage = Capture::open(&home.0, id, 1)?;
+            stage.append(batch(r"C:\Parent\Child")?)?;
+            stage.publish("complete", 3, |_| Ok(()))
+        };
+        let old = capture(&mut writer)?;
+        let id = old.id;
+        // 原 v9 登记没有文件 ID，升级后仍能读、补算并安全回收。
+        writer.execute_batch("ALTER TABLE snapshot_file RENAME TO modern;
+            CREATE TABLE snapshot_file(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO snapshot_file SELECT id,name,ready FROM modern;
+            DROP TABLE modern; PRAGMA user_version=9;")?;
+        drop(writer);
+        let mut writer = initialize(&file)?;
+        assert!(
+            writer
+                .prepare("SELECT 1 FROM snapshot_file WHERE id=?1 AND identity IS NOT NULL")?
+                .exists([id])?
+        );
+        let before = files::file(&writer, id)?.unwrap();
+        let mut sizes = rollup_targets(&writer, id)?;
+        sizes.build_parent_links();
+        sizes.add_file_at(
+            sizes
+                .find_exact(Path::new(r"C:\Parent\Child"), &mut String::new())
+                .unwrap(),
+            Some(456),
+        )?;
+        sizes.propagate_to_ancestors()?;
+        let mut reader = open_readonly(&home.0)?;
+        let tx = reader.transaction()?;
+        assert_eq!(snapshot(&tx, id)?.missing_size_count, 2);
+        publish_rollup(&mut writer, id, old.revision, sizes)?;
+        assert_eq!(
+            page(&tx, id, old.revision, View::default(), None, 10)?.rows[0].bytes,
+            None
+        );
+        assert_eq!(
+            tx.query_row(&format!("PRAGMA dl{id}.max_page_count"), [], |r| r
+                .get::<_, u64>(0))?,
+            MAX_DB_BYTES / u64::from(NEW_PAGE_BYTES)
+        );
+        tx.commit()?;
+        drop(reader);
+        let latest = snapshot(&writer, id)?;
+        assert_eq!(latest.missing_size_count, 0);
+        assert_eq!(
+            find_directory(&writer, id, r"C:\Parent")?.bytes.as_deref(),
+            Some("456")
+        );
+        let current = files::file(&writer, id)?.unwrap();
+        assert_ne!(current, before);
+        let cancel = reclassify(
+            &mut writer,
+            id,
+            &rules,
+            |_| Ok(()),
+            || Err(Error::new("cancelled", "test")),
+        );
+        assert!(cancel.is_err());
+        assert_eq!(files::file(&writer, id)?.unwrap(), current);
+        assert_eq!(snapshot(&writer, id)?.revision, latest.revision);
+        let second = capture(&mut writer)?;
+        let node = find_directory(&writer, second.id, r"C:\Parent")?.id;
+        files::release(&writer)?;
+        let p = home.0.join(current);
+        fs::rename(&p, home.0.join("held.data"))?;
+        save_annotation(
+            &mut writer,
+            second.id,
+            node,
+            0,
+            Annotation {
+                note: "test".into(),
+                owner: String::new(),
+                ignored: false,
+                purpose: None,
+            },
+        )?;
+        files::release(&writer)?;
+        fs::write(&p, b"external")?;
+        let rev = snapshot(&writer, id)?.revision;
+        remove_snapshot(&mut writer, id, rev)?;
+        drop(writer);
+        drop(initialize(&file)?);
+        assert_eq!(fs::read(&p)?, b"external");
+        assert!(files::registered(&file, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_works_while_main_queue_is_occupied_and_another_volume_is_unavailable() -> Result<()> {
+        let home = TestDir::new("isolated-reader");
+        let db = Db::open(home.0.clone())?;
+        let good=db.call(|c|{
+            let id=begin(c,r"C:\",SOURCE,true,false,None)?;
+            let rows=(0..1350).map(|n|NativeRow{
+                path:format!(r"C:\Demo-{n:04}").into(),bytes:(n<1200).then_some(n%9),attributes:None,modified:None
+            }).collect();
+            insert(c,id,prepare(r"C:\",rows,&Rules::load(&Default::default())?,&[])?)?;
+            let good=finish(c,id,"complete")?;
+            let bad=begin(c,r"D:\",SOURCE,true,false,None)?;
+            c.execute("UPDATE snapshot SET count=2000,state='complete',current=1 WHERE id=?1",[bad])?;
+            c.execute("INSERT INTO snapshot_file(id,name,ready) VALUES(?1,'snapshot-00000000000000000000000000000001.sqlite3',1)",[bad])?;
+            Ok(good)
+        })?;
+        let view = View {
+            mode: Mode::All,
+            sort: Sort::Largest,
+            search: "demo".into(),
+            ..Default::default()
+        };
+        let cur = Cursor {
+            snapshot_id: good.id,
+            revision: good.revision,
+            offset: 1100,
+            view: view.clone(),
+        };
+        let (started, ready) = mpsc::channel();
+        let (stop, waiting) = mpsc::channel();
+        let hold = db.dispatch(
+            move |_| {
+                let _ = started.send(());
+                if waiting
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    return Err(Error::new("test", "搜索被汇总队列阻塞"));
+                }
+                Ok(())
+            },
+            true,
+        )?;
+        ready.recv().unwrap();
+        let fallback =
+            db.directory_page(good.id, good.revision, view.clone(), Some(cur.clone()), 100)?;
+        let _ = stop.send(());
+        hold.wait()?;
+        assert!(search_blocks::refresh(&home.0.join("inventory.sqlite3")).is_err());
+        let id = good.id;
+        assert!(db.read(move |c| {
+            Ok(
+                c.prepare("SELECT 1 FROM directory_search_index WHERE snapshot=?1 AND blocks>0")?
+                    .exists([id])?,
+            )
+        })?);
+        let fast = db.directory_page(good.id, good.revision, view, Some(cur), 100)?;
+        assert_eq!(wire(&fallback)?, wire(&fast)?);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_snapshot_stays_isolated_and_reopens_with_shared_evidence() -> Result<()> {
+        let home = TestDir::new("staged-publish");
+        let file = home.0.join("inventory.sqlite3");
+        let mut conn = initialize(&file)?;
+        let scope = r"C:\";
+        let rules = Rules::load(&Default::default())?;
+        let batch = |paths: &[&str]| {
+            prepare(
+                scope,
+                paths
+                    .iter()
+                    .map(|path| NativeRow {
+                        path: PathBuf::from(path),
+                        bytes: Some(11),
+                        attributes: None,
+                        modified: Some(7),
+                    })
+                    .collect(),
+                &rules,
+                &[],
+            )
+        };
+        let old = begin(&mut conn, scope, SOURCE, true, false, None)?;
+        insert(&mut conn, old, batch(&[r"C:\keep"])?)?;
+        finish(&mut conn, old, "complete")?;
+        let start = |conn: &mut Connection, expected: i64| -> Result<_> {
+            let id = begin(conn, scope, SOURCE, true, false, None)?;
+            insert(conn, id, batch(&[r"C:\late\child"])?)?;
+            let mut stage = Capture::open(&home.0, id, 1)?;
+            let mut rows = batch(&[
+                r"C:\late\child",
+                r"C:\late",
+                r"C:\keep",
+                r"C:\keep\a",
+                r"C:\keep\b",
+            ])?;
+            assert!(Arc::ptr_eq(&rows[3].evidence, &rows[4].evidence));
+            let mut value: Attribution = serde_json::from_str(&rows[3].evidence.explain)?;
+            value.candidates = vec![Candidate {
+                id: "rule:demo".into(),
+                name: "Demo".into(),
+                level: Level::Supported,
+            }];
+            let shared = Arc::new(PreparedEvidence {
+                explain: wire(&value)?.into(),
+                candidates: value.candidates,
+                purpose: "unknown".into(),
+                level: "supported".into(),
+                system_scope: "unknown".into(),
+                junk_class: "unknown".into(),
+                deletability: "unknown".into(),
+            });
+            rows[3].evidence = shared.clone();
+            rows[4].evidence = shared;
+            assert_eq!(stage.append(rows)?, 4);
+            assert_eq!(stage.append(batch(&[r"C:\keep", r"C:\late"])?)?, 0);
+            assert_eq!(snapshot(conn, id)?.count, 1);
+            assert!(snapshot(conn, expected)?.current);
+            Ok((id, stage))
+        };
+        let (cancelled, stage) = start(&mut conn, old)?;
+        let result = stage.publish("complete", 2, |_| Err(Error::new("cancelled", "test")));
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert_eq!(snapshot(&conn, cancelled)?.count, 1);
+        assert!(snapshot(&conn, old)?.current);
+        finish(&mut conn, cancelled, "cancelled")?;
+        let (id, stage) = start(&mut conn, old)?;
+        // 暂存期间允许用户继续标注旧快照。发布不能用一份过期的整库副本覆盖它。
+        let key = find_directory(&conn, old, r"C:\keep")?.id;
+        save_annotation(
+            &mut conn,
+            old,
+            key,
+            0,
+            Annotation {
+                note: "保留".into(),
+                owner: String::new(),
+                purpose: None,
+                ignored: false,
+            },
+        )?;
+        let current = stage.publish("complete", 2, |_| Ok(()))?;
+        assert!(current.current && current.count == 5);
+        drop(conn);
+        let reader = open_readonly(&home.0)?;
+        assert!(!snapshot(&reader, old)?.current);
+        let late = find_directory(&reader, id, r"C:\late")?;
+        assert!(late.has_children);
+        assert_eq!(
+            find_directory(&reader, id, r"C:\late\child")?.parent_id,
+            Some(late.id)
+        );
+        let keep = find_directory(&reader, id, r"C:\keep")?;
+        let saved = node(&reader, id, keep.id)?.saved.unwrap();
+        assert!(saved.needs_confirmation && saved.annotation.note == "保留");
+        assert_eq!(
+            reader.query_row(
+                "SELECT count(*) FROM evidence_candidate WHERE software='rule:demo'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        assert!(
+            summary(&reader, id, true)?
+                .groups
+                .iter()
+                .any(|(k, label, n)| k == "name:demo" && label == "Demo" && *n == 2)
+        );
+        assert!(!reader.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        assert_eq!(
+            summary(&reader, id, false)?
+                .groups
+                .iter()
+                .map(|row| row.2)
+                .sum::<u32>(),
+            5
+        );
+        assert_eq!(
+            classification_summary(&reader, id)?
+                .system_scope
+                .iter()
+                .map(|row| row.1)
+                .sum::<u32>(),
+            5
+        );
+        let reference = |s: Snapshot| crate::growth::SnapshotRef {
+            id: s.id,
+            revision: s.revision,
+        };
+        crate::growth::compare(
+            &reader,
+            reference(snapshot(&reader, old)?),
+            reference(current),
+        )?;
+        drop(reader);
+
+        // 文件间比较必须保留两个快照的节点，重新识别和标注仍从管理库校验代次。
+        let mut conn = initialize(&file)?;
+        let (second, stage) = start(&mut conn, id)?;
+        stage.publish("complete", 2, |_| Ok(()))?;
+        assert!(snapshot(&conn, old).is_err());
+        reclassify(&mut conn, second, &rules, |_| Ok(()), || Ok(()))?;
+        let row = find_directory(&conn, second, r"C:\keep")?;
+        save_annotation(
+            &mut conn,
+            second,
+            row.id,
+            1,
+            Annotation {
+                note: "新代次".into(),
+                owner: String::new(),
+                purpose: None,
+                ignored: false,
+            },
+        )?;
+        let earlier = snapshot(&conn, id)?;
+        let latest = snapshot(&conn, second)?;
+        assert!(node(&conn, id, keep.id)?.saved.unwrap().needs_confirmation);
+        crate::growth::compare(&conn, reference(earlier), reference(latest))?;
+        files::release(&conn)?;
+        let abandoned = begin(&mut conn, scope, SOURCE, true, false, None)?;
+        insert(&mut conn, abandoned, batch(&[r"C:\test"])?)?;
+        drop(Capture::open(&home.0, abandoned, 1)?);
+        let other = home
+            .0
+            .join("snapshot-11111111111111111111111111111111.sqlite3");
+        fs::write(&other, b"unregistered")?;
+        drop(conn);
+        let mut conn = initialize(&file)?;
+        assert_eq!(snapshot(&conn, abandoned)?.state, "interrupted");
+        assert_eq!(files::registered(&file, false)?.len(), 2);
+        clear(&mut conn)?;
+        assert!(files::registered(&file, false)?.is_empty());
+        assert_eq!(fs::read(other)?, b"unregistered");
+        Ok(())
+    }
+
+    #[test]
+    fn old_page_budget_and_legacy_owners_survive_upgrade() -> Result<()> {
+        let home = TestDir::new("legacy-page-budget");
+        let file = home.0.join("inventory.sqlite3");
+        Connection::open(&file)?
+            .execute_batch("PRAGMA page_size=4096; CREATE TABLE legacy_marker(x);")?;
+        let mut conn = initialize(&file)?;
+        let id = begin(&mut conn, r"C:\", SOURCE, true, false, None)?;
+        let row = NativeRow {
+            path: r"C:\Demo".into(),
+            bytes: Some(12),
+            attributes: None,
+            modified: None,
+        };
+        insert(
+            &mut conn,
+            id,
+            prepare(r"C:\", vec![row], &Rules::load(&Default::default())?, &[])?,
+        )?;
+        finish(&mut conn, id, "complete")?;
+        conn.execute_batch(
+            "INSERT INTO candidate SELECT snapshot,id,'rule:legacy','Legacy' FROM directory;
+            DROP TABLE evidence_candidate; PRAGMA user_version=7;",
+        )?;
+        drop(conn);
+        let legacy = open_readonly(&home.0)?;
+        let expected = summary(&legacy, id, true)?.group_bytes;
+        assert_eq!(expected.len(), 1);
+        drop(legacy);
+        let conn = initialize(&file)?;
+        assert_eq!(summary(&conn, id, true)?.group_bytes, expected);
+        for (pragma, expected) in [
+            ("page_size", 4096),
+            ("max_page_count", 2_097_152),
+            ("wal_autocheckpoint", 8192),
+        ] {
+            assert_eq!(
+                conn.pragma_query_value(None, pragma, |r| r.get::<_, u32>(0))?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v6_upgrades_with_search_index_and_byte_budget() {
+        let temp = TestDir::new("v6-upgrade");
+        let path = temp.0.join("upgrade.sqlite3");
+        let conn = initialize(&path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX directory_search;
+             PRAGMA user_version=6;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = initialize(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            10
+        );
+        let has_search_index: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='directory_search')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_search_index);
+        let max_pages: u32 = conn
+            .pragma_query_value(None, "max_page_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            u64::from(max_pages) * u64::from(NEW_PAGE_BYTES),
+            MAX_DB_BYTES
+        );
+    }
+
+    #[test]
+    fn newer_database_version_is_rejected_without_creating_v7_index() {
+        let temp = TestDir::new("future-db");
+        let path = temp.0.join("inventory.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (id INTEGER PRIMARY KEY, state TEXT, finished INTEGER, revision INTEGER);
+             INSERT INTO snapshot VALUES (1, 'collecting', NULL, 14);
+             PRAGMA user_version=11;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = fs::read(&path).unwrap();
+        let err = match initialize(&path) {
+            Ok(_) => panic!("expected future database version to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "database_version");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(open_readonly(&temp.0).unwrap_err().code, "database_version");
+
+        let check = Connection::open(&path).unwrap();
+        let has_search_index: bool = check
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='directory_search')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_search_index);
+    }
+}

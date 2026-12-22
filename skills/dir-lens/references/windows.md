@@ -42,11 +42,8 @@ dir-lens-cli explain "C:\Users\Me\.local\share\claude\versions" [--file] --json
 Works even without a snapshot DB. Returns:
 - `attribution`: rule match, software candidates, `systemScope`, `junkClass`, `deletability`, `riskLevel`, `summary`, `impact`, `precondition`, `evidence`.
 - `runtime`: `{ attributes, allocatedBytes, msiVerified, cacheDirTag, activeProcesses, processCheckIncomplete, commands }`.
-  - `attributes.cloudPlaceholder` is `true` when `RECALL_ON_OPEN` (`0x40000`) or `RECALL_ON_DATA_ACCESS | OFFLINE` (`0x401000`) is set.
-  - `allocatedBytes` is available only for a selected sparse or compressed file with a verified allocation. Unknown, cloud and reparse-point cases return `null`.
-  - `msiVerified` records an optional header check for the selected `.msi` file. A verified header does not establish safety.
+  - `existsOnDisk`, `runtime.allocatedBytes`, `runtime.msiVerified` and `runtime.cacheDirTag` are `null`. The command never opens the target or its ancestors. Without indexed attributes, `attributes.raw` is `null` and no flags can be confirmed.
   - `processCheckIncomplete` means absence of an active process cannot be confirmed.
-  - `cacheDirTag` checks `CACHEDIR.TAG` signature `8a477f597d28d172789f06886806bc55` without following symlinks.
 
 ### `insights`
 ```powershell

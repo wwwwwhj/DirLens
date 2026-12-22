@@ -25,31 +25,6 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DirLensDesktop"
-!define WEBVIEW2_KEY "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-!define WEBVIEW2_CU_KEY "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-
-Function CheckWebView2
-    SetRegView 32
-    ReadRegStr $1 HKLM "${WEBVIEW2_KEY}" "pv"
-    StrCmp $1 "" check_64
-    StrCmp $1 "0.0.0.0" check_64 wv_ok
-check_64:
-    ${If} ${RunningX64}
-        SetRegView 64
-        ReadRegStr $1 HKLM "${WEBVIEW2_KEY}" "pv"
-        SetRegView 32
-        StrCmp $1 "" check_cu
-        StrCmp $1 "0.0.0.0" check_cu wv_ok
-    ${EndIf}
-check_cu:
-    ReadRegStr $1 HKCU "${WEBVIEW2_CU_KEY}" "pv"
-    StrCmp $1 "" wv_missing
-    StrCmp $1 "0.0.0.0" wv_missing wv_ok
-wv_missing:
-    MessageBox MB_OK|MB_ICONSTOP "未检测到 Microsoft Edge WebView2 Runtime。请先安装 x64 WebView2 Runtime 后再安装 DirLens 目录镜。" /SD IDOK
-    Abort
-wv_ok:
-FunctionEnd
 
 Function VerifyInstallDir
     ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
@@ -65,7 +40,6 @@ dir_ok:
 FunctionEnd
 
 Function .onInit
-    Call CheckWebView2
     ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
     StrCmp $0 "" done
     StrCmp $INSTDIR "$LOCALAPPDATA\Programs\DirLens" 0 done

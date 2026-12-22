@@ -1,0 +1,555 @@
+#![windows_subsystem = "windows"]
+
+mod admin;
+mod analysis;
+mod browse;
+mod catalog;
+mod charts;
+mod history;
+mod inspector;
+mod maintenance;
+mod preferences;
+mod space;
+use dir_lens::settings::AppSettings;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Tree,
+    Junk,
+    Software,
+    Dev,
+    Residue,
+    Space,
+    History,
+    Settings,
+}
+
+mod tree;
+mod view;
+mod worker;
+mod zh;
+
+use cpui::{App, Appearance, Color, Locale, Options, Theme, Ui};
+use dir_lens::{model::*, service::Job};
+use inspector::Editor;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
+use tree::{Item, Load, Tree};
+use worker::{Event, Inspection, Task, Work};
+
+struct Lens {
+    start: Option<(PathBuf, bool, Receiver<Work>, Sender<Event>)>,
+    tx: Sender<Work>,
+    rx: Receiver<Event>,
+    scope: String,
+    drives: Vec<DriveInfo>,
+    provider: Option<ProviderStatus>,
+    snap: Option<Snapshot>,
+    job: Option<Job>,
+    tree: Tree,
+    pending: bool,
+    refresh_after_read: bool,
+    failed: bool,
+    notice: String,
+    search: String,
+    focus: Option<String>,
+    tab: Tab,
+    browse: browse::Browse,
+    drafts: Vec<maintenance::Draft>,
+    admin: admin::Admin,
+    analysis: analysis::Analysis,
+    space: space::Space,
+    history: history::History,
+    prefs: AppSettings,
+    dirty: bool,
+    appearance: Option<Appearance>,
+    reveal: bool,
+    panel: bool,
+    picked: bool,
+    token: u64,
+    inspect_at: Option<Instant>,
+    inspection: Option<Result<Box<Inspection>>>,
+    editor: Option<Editor>,
+}
+
+impl Lens {
+    fn new(home: PathBuf, fixture: bool) -> Self {
+        let (tx, incoming) = mpsc::channel();
+        let (out, rx) = mpsc::channel();
+        Self {
+            start: Some((home, fixture, incoming, out)),
+            tx,
+            rx,
+            scope: "C:\\".into(),
+            drives: vec![],
+            provider: None,
+            snap: None,
+            job: None,
+            tree: Tree::default(),
+            pending: false,
+            refresh_after_read: false,
+            failed: false,
+            notice: String::new(),
+            search: String::new(),
+            focus: None,
+            tab: Tab::Tree,
+            browse: Default::default(),
+            drafts: vec![],
+            admin: Default::default(),
+            analysis: Default::default(),
+            space: Default::default(),
+            history: Default::default(),
+            prefs: Default::default(),
+            dirty: false,
+            appearance: None,
+            reveal: false,
+            panel: true,
+            picked: false,
+            token: 0,
+            inspect_at: None,
+            inspection: None,
+            editor: None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.pending
+            || self.job.is_some()
+            || self.editor.is_some()
+            || self.admin.confirm.is_some()
+            || self.failed
+            || self.dirty
+    }
+    fn ready(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|p| matches!(p.state, "ready" | "fixture"))
+    }
+    fn current(&self) -> bool {
+        self.snap
+            .as_ref()
+            .is_some_and(|s| s.require_current().is_ok())
+    }
+
+    fn send(&mut self, work: Work) {
+        self.pending = true;
+        if self.tx.send(work).is_err() {
+            self.failed = true;
+            self.pending = false;
+            self.notice = "后台服务已退出，请重启。".into();
+        }
+    }
+
+    fn selected(&mut self, picked: bool) {
+        self.token += 1;
+        self.picked = picked && !self.tree.rows.is_empty();
+        self.inspection = None;
+        // 连续按键时只检测停留的条目，迟到的旧响应由 token 丢弃。
+        self.inspect_at = (self.picked && self.panel && self.tree.entry().is_some())
+            .then(|| Instant::now() + Duration::from_millis(110));
+        self.reveal = true;
+    }
+
+    fn inspect_selection(&mut self, check_processes: bool) {
+        self.inspect_at = None;
+        if let Some(entry) = self.tree.entry() {
+            self.token += 1;
+            self.inspection = None;
+            let _ = self.tx.send(Work::Inspect(
+                self.token,
+                Box::new(entry.clone()),
+                check_processes,
+            ));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.browse.address = false;
+        self.tree.filter.quick = Default::default();
+        self.tree.filter.exact = None;
+        self.tree.filter.mode = Default::default();
+        self.tree.filter.purpose = None;
+        self.tree.filter.junk = None;
+        self.tree.filter.software = None;
+        self.tree.filter.query.clear();
+        self.tree.filter.root = None;
+        self.focus = None;
+        self.search.clear();
+    }
+
+    fn refresh(&mut self, preview: Option<i64>) {
+        self.tab = Tab::Tree;
+        self.space = Default::default();
+        self.analysis = Default::default();
+        self.history = Default::default();
+        self.browse.clear_trail();
+        self.reset();
+        self.selected(false);
+        self.snap = None;
+        self.tree.rows.clear();
+        self.tree.files = 0;
+        self.tree.selected = 0;
+        self.send(Work::Refresh(
+            self.scope.clone(),
+            preview,
+            self.tree.filter.clone(),
+        ));
+    }
+
+    fn load(&mut self, load: Load) {
+        if matches!(load, Load::Root) {
+            self.selected(false);
+            self.tree.rows.clear();
+            self.tree.files = 0;
+            self.tree.selected = 0;
+        }
+        let mut filter = self.tree.filter.clone();
+        if self.job.is_some() {
+            filter.files = false;
+        }
+        self.send(Work::Page(load, filter));
+    }
+
+    fn activate(&mut self) {
+        if self.job.is_some()
+            && matches!(
+                self.tree.rows.get(self.tree.selected).map(|r| &r.item),
+                Some(Item::More(Load::Files(..), _))
+            )
+        {
+            return;
+        }
+        self.selected(true);
+        if let Some(load) = self.tree.activate() {
+            self.load(load);
+        }
+        self.reveal = true;
+    }
+
+    fn task(&mut self, kind: Task) {
+        if self.busy() {
+            return;
+        }
+        if matches!(kind, Task::Inventory) && self.drafts.iter().any(|d| d.scope == self.scope) {
+            self.show_maintenance();
+            self.notice = "请先保存或放弃此卷的标注草稿，再采集。".into();
+            return;
+        }
+        self.notice.clear();
+        self.tab = Tab::Tree;
+        self.send(Work::Start(kind, self.scope.clone()));
+    }
+
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Migration(message) => self.notice = message,
+            Event::Admin(reply) => {
+                self.pending = false;
+                self.admin_reply(reply);
+            }
+            Event::Classified(summary) => {
+                self.pending = false;
+                self.analysis.summary = Some(summary);
+            }
+            Event::Summary(summary) => self.analysis.summary = Some(summary),
+            Event::Projects(rows) => {
+                self.pending = false;
+                self.analysis.projects = Some(rows);
+            }
+            Event::Residue(r) => {
+                self.pending = false;
+                self.analysis.report = Some(r);
+            }
+            Event::Preferences(p) => {
+                if self.dirty {
+                    self.notice = "设置已更新".into();
+                }
+                self.dirty = false;
+                self.appearance = Some(match p.theme {
+                    dir_lens::settings::Theme::Light => Appearance::Light,
+                    dir_lens::settings::Theme::Dark => Appearance::Dark,
+                    dir_lens::settings::Theme::System => Appearance::System,
+                });
+                self.panel = p.inspector_open;
+                self.tree.filter.files = p.show_files;
+                self.tree.filter.sort = p.default_sort.clone();
+                self.prefs = p;
+                self.refresh(None);
+            }
+            Event::History(all) => {
+                self.admin.snapshots = all.clone();
+                self.history.set(all);
+            }
+            Event::PathTrend(path, points) => {
+                self.pending = false;
+                self.space.trend = Some((path, points));
+            }
+            Event::Compared(c) => {
+                self.pending = false;
+                self.history.accept(c);
+            }
+            Event::Map(p) => {
+                self.pending = false;
+                self.space.map = Some(p);
+            }
+            Event::Insights(r) => {
+                self.pending = false;
+                self.space.insights = Some(r);
+            }
+            Event::Large(f) => {
+                self.pending = false;
+                self.space.large = Some(f);
+            }
+            Event::Software(g) => {
+                self.pending = false;
+                self.space.groups = Some(g);
+            }
+            Event::Connection(p, drives) => {
+                if self.tab == Tab::Settings {
+                    self.pending = false;
+                }
+                self.provider = Some(p);
+                self.drives = drives;
+            }
+            Event::Rows(s, load, rows) => {
+                let more = matches!(load, Load::Files(..) | Load::Directories(_));
+                self.snap = s;
+                self.pending = false;
+                if !matches!(load, Load::Root) {
+                    self.notice.clear();
+                }
+                let root = matches!(load, Load::Root);
+                self.tree.apply(load, rows);
+                if root
+                    && self.tree.filter.exact.is_some()
+                    && self.tree.rows.first().and_then(|r| r.entry()).is_some()
+                {
+                    self.panel = true;
+                    self.selected(true);
+                    self.restore_draft();
+                }
+                if more {
+                    self.selected(true);
+                }
+                self.reveal = true;
+            }
+            Event::Progress(job) => {
+                if job.finished.is_some() {
+                    self.notice = if job.state == "cancelled" {
+                        "已取消，保留上一份完整快照".into()
+                    } else if let Some(e) = job.error {
+                        e.to_string()
+                    } else {
+                        format!(
+                            "任务完成 · {:.2} 秒",
+                            (job.finished.unwrap_or(job.started) - job.started) as f64 / 1000.
+                        )
+                    };
+                    self.job = None;
+                    // 发布可能与正在读取的子页并发。先消费旧响应，避免用旧行号更新新的根列表。
+                    if self.pending {
+                        self.refresh_after_read = true;
+                    } else {
+                        self.refresh(None);
+                    }
+                } else {
+                    if self.job.is_none() {
+                        self.pending = false;
+                    }
+                    if self.snap.is_none()
+                        && !self.pending
+                        && job.kind == "inventory"
+                        && job.first_batch_ms.is_some()
+                        && job.snapshot_id.is_some()
+                    {
+                        self.refresh(job.snapshot_id);
+                    }
+                    self.job = Some(job);
+                }
+            }
+            Event::Inspection(token, r) => {
+                if token == self.token {
+                    self.inspection = Some(r);
+                }
+            }
+            Event::Saved(s, d) => {
+                self.pending = false;
+                self.editor = None;
+                self.drafts
+                    .retain(|draft| draft.snap != s.id || draft.node != d.directory.id);
+                // 标注更新快照代次，但名称、父子关系及本页排序不变。
+                for row in &mut self.tree.rows {
+                    if let Item::More(Load::Directories(c), _) = &mut row.item {
+                        c.revision = s.revision;
+                    }
+                    if let Item::Entry(e) = &mut row.item
+                        && e.id == Some(d.directory.id)
+                    {
+                        e.info = d.directory.attribution.clone();
+                    }
+                }
+                self.space = Default::default();
+                self.analysis = Default::default();
+                self.history.revise(&s);
+                if let Some(old) = self.admin.snapshots.iter_mut().find(|old| old.id == s.id) {
+                    *old = s.clone();
+                }
+                self.snap = Some(s);
+                self.selected(true);
+                self.notice = "本地标注已保存".into();
+            }
+            Event::RuleSaved => {
+                self.admin.rules = None;
+                self.editor = None;
+                self.pending = false;
+                if self.tab == Tab::Settings {
+                    self.send(Work::Admin(admin::Request::List));
+                } else {
+                    self.selected(true);
+                }
+                self.notice = "解释已保存，可点「重新识别」更新快照".into();
+            }
+            Event::Opened => {
+                self.pending = false;
+                self.notice.clear();
+            }
+            Event::Error(e) => {
+                self.pending = false;
+                self.notice = e.to_string();
+            }
+            Event::Fatal(e) => {
+                self.pending = false;
+                self.failed = true;
+                self.notice = e.to_string();
+            }
+        }
+        if self.refresh_after_read && !self.pending && !self.failed {
+            self.refresh_after_read = false;
+            self.refresh(None);
+        }
+    }
+}
+
+impl App for Lens {
+    fn close_requested(&mut self, _: cpui::Window) -> bool {
+        if !self.failed && !self.drafts.is_empty() && !self.busy() {
+            self.show_maintenance();
+            self.notice = "仍有未保存的标注草稿。请先保存或放弃，再关闭窗口。".into();
+            return false;
+        }
+        if !self.failed
+            && (self.editor.is_some() || self.job.is_some() || self.pending || self.dirty)
+        {
+            self.notice = "请先完成或取消当前任务和编辑，再关闭窗口。".into();
+            false
+        } else {
+            true
+        }
+    }
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some((home, fixture, rx, tx)) = self.start.take() {
+            let wake = ui.waker();
+            std::thread::spawn(move || worker::run(home, fixture, rx, tx, wake));
+            self.send(Work::Preferences(None));
+        }
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => self.receive(event),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !self.failed {
+                        self.receive(Event::Fatal(Error::new("worker", "后台服务已退出，请重启")));
+                    }
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if let Some(a) = self.appearance.take() {
+            ui.set_appearance(a);
+        }
+        self.draw(ui);
+        if let Some(t) = self.inspect_at {
+            if t > Instant::now() {
+                ui.request_repaint_after(t.saturating_duration_since(Instant::now()));
+            } else {
+                self.inspect_selection(false);
+            }
+        }
+    }
+}
+
+fn style(t: Theme) -> Theme {
+    t.with_font_size(13.)
+        .with_radius(8.)
+        .with_accent(Color::hex(0x125FBD))
+}
+
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("启动目录镜失败：{error}");
+        if std::env::var_os("DIR_LENS_ACCEPTANCE_DIR").is_none() {
+            rfd::MessageDialog::new()
+                .set_title("DirLens 目录镜 · 启动失败")
+                .set_description(error.to_string())
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let mut source = None;
+    let mut custom = None;
+    if let Some(option) = args.next() {
+        let path = PathBuf::from(args.next().ok_or("请指定数据指引目录的绝对路径")?);
+        if !path.is_absolute() || !path.is_dir() || args.next().is_some() {
+            return Err("请指定一个已存在的绝对目录路径".into());
+        }
+        if option == "--import-from" {
+            source = Some(path);
+        } else if option == "--data-dir" {
+            custom = Some(path);
+        } else {
+            return Err("支持的参数为 --data-dir 或 --import-from".into());
+        }
+    }
+    // 常规启动只使用独立目录。正式版沿用原有指引，额外数据源必须显式指定。
+    let home = match std::env::var_os("DIR_LENS_ACCEPTANCE_DIR") {
+        Some(p) if PathBuf::from(&p).is_absolute() && PathBuf::from(&p).is_dir() => {
+            PathBuf::from(p)
+        }
+        Some(_) => return Err("验收目录必须是已存在的绝对路径".into()),
+        None => match &custom {
+            Some(p) => p.clone(),
+            None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or("无法定位用户目录")?)
+                .join(".dir-lens"),
+        },
+    };
+    if let Some(source) = source {
+        dir_lens::storage::import_original(&source, &home)?;
+    }
+    let options = Options::new("DirLens 目录镜")
+        .size(1400, 880)
+        .min_size(760, 580)
+        .locale(Locale::zh_cn())
+        .themes(style(Theme::light()), style(Theme::dark()))
+        .appearance(Appearance::Light);
+    cpui::run(options, Lens::new(home, false))?;
+    if RESTART.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut restart = std::process::Command::new(std::env::current_exe()?);
+        if let Some(path) = custom {
+            restart.arg("--data-dir").arg(path);
+        }
+        restart.spawn()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,7 +6,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
-$version = (Get-Content -Raw -Encoding utf8 src-tauri/tauri.conf.json | ConvertFrom-Json).version
+$version = & (Join-Path $PSScriptRoot 'release-version.ps1')
 $name = "dir-lens-$version-windows-x64"
 if (-not $Installer) {
     $Installer = "artifacts/dir-lens-$version-windows-x64-setup.exe"
@@ -52,7 +52,8 @@ try {
     if ((& (Join-Path $install 'dir-lens-cli.exe') --version) -cne "dir-lens-cli $version") {
         throw '安装后的 CLI 版本不符。'
     }
-    node scripts/windows-flow.mjs $desktopExe (Join-Path $folder 'flow') real
+    python -B -X utf8 scripts/verify_windows.py --exe $desktopExe
+    if ($LASTEXITCODE) { throw '安装版窗口验收失败' }
     $flowPassed = $true
 } finally {
     if (Test-Path -LiteralPath $uninstall) {
@@ -69,8 +70,7 @@ try {
             !(Test-Path -LiteralPath $uninstall) -and
             !(Test-Path -LiteralPath $key) -and
             !(Test-Path -LiteralPath $shortcut) -and
-            (Test-Path -LiteralPath $marker) -and
-            (!$flowPassed -or (Test-Path -LiteralPath (Join-Path $folder 'flow/app-data')))
+            (Test-Path -LiteralPath $marker)
         if (!$uninstallOk) {
             $cleanupFailed = $true
             if ($flowPassed) {

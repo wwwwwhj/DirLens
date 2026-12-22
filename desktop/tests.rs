@@ -1,0 +1,767 @@
+use super::*;
+use cpui::{Context, Key, Offscreen};
+use dir_lens::db::Sort;
+
+fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
+    let mut ctx = Context::new(style(Theme::light()));
+    ctx.set_themes(style(Theme::light()), style(Theme::dark()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    move |app: &mut Lens, key: Option<Key>, capture: &str| {
+        if let Some(k) = key {
+            ctx.input.push_key(k);
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            ctx.frame(&mut surface, app);
+            assert!(!app.failed, "{}", app.notice);
+            if !app.pending
+                && app.job.is_none()
+                && (!app.picked || app.tree.entry().is_none() || app.inspection.is_some())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}", app.notice);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        ctx.frame(&mut surface, app);
+        if !capture.is_empty()
+            && let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR")
+        {
+            let pixels: Vec<_> = surface
+                .snapshot()
+                .pixels
+                .iter()
+                .flat_map(|p| p.to_le_bytes())
+                .collect();
+            std::fs::write(PathBuf::from(out).join(format!("{capture}.bgrx")), pixels).unwrap();
+        }
+    }
+}
+
+#[test]
+fn mixed_pages_annotation_and_cancel() {
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name("dir-lens-fixture");
+    let mut app = Lens::new(home, true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    app.tree.filter.sort = Sort::Name;
+    step(&mut app, Some(Key::F5), "");
+    assert_eq!(
+        app.snap.as_ref().map(|s| s.count),
+        Some(100_000),
+        "{}",
+        app.notice
+    );
+    let id = app.snap.as_ref().unwrap().id;
+    let find = |app: &Lens, name: &str| {
+        app.tree
+            .rows
+            .iter()
+            .position(|r| r.entry().is_some_and(|e| e.name == name))
+            .expect("缺少测试行")
+    };
+    assert_eq!(find(&app, "b.bin"), 102);
+    app.tree.selected = 100;
+    app.selected(true);
+    step(&mut app, Some(Key::Down), "mixed");
+    assert_eq!(app.tree.selected, 101);
+    assert!(app.tree.entry().unwrap().id.is_none());
+    step(&mut app, Some(Key::Home), "");
+    step(&mut app, Some(Key::Right), "");
+    app.tree.selected = 101;
+    step(&mut app, Some(Key::Enter), "");
+    app.tree.selected = find(&app, "子目录 128");
+    app.selected(true);
+    step(&mut app, None, "directory");
+    let node = app.tree.entry().unwrap().id.unwrap();
+    let d = app
+        .inspection
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .detail
+        .as_ref()
+        .unwrap();
+    let rev = d.annotation.as_ref().map_or(0, |a| a.revision);
+    app.send(Work::Save(
+        node,
+        rev,
+        Annotation {
+            note: "第二页 · 复核".into(),
+            owner: "测试".into(),
+            purpose: Some(Purpose::Cache),
+            ignored: false,
+        },
+    ));
+    step(&mut app, None, "");
+    assert_eq!(app.tree.entry().unwrap().id, Some(node));
+    assert_eq!(
+        app.inspection
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .annotation
+            .as_ref()
+            .unwrap()
+            .annotation
+            .note,
+        "第二页 · 复核"
+    );
+    step(&mut app, Some(Key::Left), "");
+    step(&mut app, Some(Key::Left), "");
+    app.tree.selected = find(&app, "合成测试目录 000002");
+    step(&mut app, Some(Key::Right), "");
+    app.tree.selected = app
+        .tree
+        .rows
+        .iter()
+        .position(|r| matches!(r.item, Item::More(Load::Files(_, 100), _)))
+        .unwrap();
+    step(&mut app, Some(Key::Enter), "");
+    app.tree.selected = find(&app, "历史记录 104.log");
+    app.selected(true);
+    step(&mut app, None, "file");
+    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    assert!(file.detail.is_none() && file.runtime.is_none());
+    assert_eq!(app.tree.entry().unwrap().bytes.as_deref(), Some("107520"));
+    app.tree.selected = app
+        .tree
+        .rows
+        .iter()
+        .position(|r| matches!(r.item, Item::More(Load::Directories(_), _)))
+        .unwrap();
+    step(&mut app, Some(Key::Enter), "");
+    assert_eq!(app.tree.entry().unwrap().name, "合成测试目录 000100");
+    app.task(Task::Inventory);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.job.is_none() {
+        app.receive(
+            app.rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap(),
+        );
+    }
+    app.tx
+        .send(Work::Cancel(app.job.as_ref().unwrap().id))
+        .unwrap();
+    step(&mut app, None, "");
+    assert_eq!(app.snap.as_ref().unwrap().id, id);
+    assert!(app.notice.contains("已取消"), "{}", app.notice);
+    step(&mut app, Some(Key::F4), "settings");
+    assert!(app.tab == Tab::Settings);
+    app.prefs.default_sort = Sort::Name;
+    app.prefs.snapshots_per_drive = 2;
+    app.prefs.show_files = false;
+    app.dirty = true;
+    app.save_preferences();
+    step(&mut app, None, "");
+    assert!(!app.dirty && !app.tree.filter.files && app.tree.files == 0);
+    app.send(Work::Preferences(None));
+    step(&mut app, None, "");
+    assert_eq!(app.prefs.snapshots_per_drive, 2);
+    assert!(!app.prefs.show_files);
+    app.task(Task::Rollup);
+    step(&mut app, None, "");
+    step(&mut app, Some(Key::F2), "");
+    assert!(
+        app.tab == Tab::Space && app.space.map.as_ref().is_some_and(|p| !p.rows.is_empty()),
+        "{}",
+        app.notice
+    );
+    for mode in 1..=3 {
+        app.space.mode = mode;
+        app.space_request(false);
+        step(&mut app, None, "");
+        assert!(app.notice.is_empty(), "{}", app.notice);
+    }
+    assert!(app.space.large.as_ref().is_some_and(|v| !v.is_empty()));
+    app.space.mode = 1;
+    dpi(&mut app, 1400, 880, 1., "large");
+    assert!(app.space.groups.is_some() && app.space.insights.is_some());
+    step(&mut app, Some(Key::F5), "");
+    app.task(Task::Rollup);
+    step(&mut app, None, "");
+    step(&mut app, Some(Key::F3), "");
+    assert!(
+        app.tab == Tab::History && app.history.result.is_some(),
+        "{}",
+        app.notice
+    );
+    assert_eq!(app.history.snapshots.len(), 2);
+    let r = app.history.result.as_ref().unwrap();
+    assert!(r.directory_growth.is_empty() && r.directory_decline.is_empty());
+    app.prefs = AppSettings::default();
+    app.dirty = true;
+    app.save_preferences();
+    step(&mut app, None, "");
+}
+
+#[test]
+#[ignore = "需要运行中的 Everything、已索引的 Windows 目录和独立空目录"]
+fn real_inventory_and_analysis() {
+    use dir_lens::db;
+    let home = PathBuf::from(std::env::var_os("DIR_LENS_REAL_DIR").unwrap());
+    assert!(home.is_absolute() && home.read_dir().unwrap().next().is_none());
+    let config = home.join("default");
+    let target = home.join("迁移验收");
+    std::fs::create_dir(&target).unwrap();
+    let mut app = Lens::new(config.clone(), false);
+    let mut step = driver();
+    step(&mut app, None, "");
+    assert!(app.ready());
+    step(&mut app, Some(Key::F5), "");
+    assert!(app.current(), "{}", app.notice);
+    app.tree.selected = app
+        .tree
+        .rows
+        .iter()
+        .position(|r| {
+            r.entry()
+                .is_some_and(|e| e.path.eq_ignore_ascii_case(r"C:\Windows"))
+        })
+        .expect("未在首屏目录页找到 Windows");
+    step(&mut app, Some(Key::Right), "");
+    let dir = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    assert!(dir.detail.is_some() && dir.runtime.is_none());
+    let parent = app.tree.entry().unwrap().id;
+    let mut children = app
+        .tree
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.depth == 1);
+    assert!(children.any(|(_, r)| {
+        r.entry()
+            .is_some_and(|e| e.parent == parent && e.id.is_some())
+    }));
+    app.tree.selected = children
+        .find(|(_, r)| {
+            r.entry()
+                .is_some_and(|e| e.parent == parent && e.id.is_none())
+        })
+        .expect("缺少直属文件")
+        .0;
+    app.selected(true);
+    step(&mut app, None, "");
+    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    assert!(file.detail.is_none() && file.runtime.is_none());
+    app.inspect_selection(true);
+    step(&mut app, None, "");
+    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    assert!(
+        file.runtime
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .attributes
+            .raw
+            .is_some()
+    );
+    step(&mut app, Some(Key::F2), "");
+    assert!(app.space.map.as_ref().is_some_and(|p| !p.rows.is_empty()));
+    for mode in 1..=3 {
+        app.space.mode = mode;
+        app.space_request(false);
+        step(&mut app, None, "");
+        assert!(app.notice.is_empty(), "分析分区 {mode} 读取失败");
+    }
+    assert!(app.space.large.is_some() && app.space.groups.is_some());
+    assert_eq!(
+        app.space.insights.as_ref().unwrap().snapshot_id,
+        app.snap.as_ref().unwrap().id
+    );
+    step(&mut app, Some(Key::F5), "");
+    step(&mut app, Some(Key::F3), "");
+    assert_eq!(app.history.snapshots.len(), 2);
+    assert!(app.history.result.is_some(), "真实快照对比失败");
+    step(&mut app, Some(Key::F7), "");
+    assert!(app.analysis.summary.is_some() && !app.tree.rows.is_empty());
+    step(&mut app, Some(Key::F8), "");
+    assert!(app.tree.filter.mode == dir_lens::db::Mode::Development);
+    app.send(Work::Projects);
+    step(&mut app, None, "");
+    assert!(app.analysis.projects.is_some());
+    step(&mut app, Some(Key::F9), "");
+    assert!(app.analysis.report.is_some(), "疑似残留查询失败");
+    step(&mut app, Some(Key::F10), "");
+    assert!(
+        app.space
+            .groups
+            .as_ref()
+            .is_some_and(|g| !g.groups.is_empty())
+    );
+    let id = app.snap.as_ref().unwrap().id;
+    app.locate(r"C:\Windows".into());
+    step(&mut app, None, "");
+    let node = app.tree.entry().unwrap().id.unwrap();
+    app.editor = Some(Editor::Note(
+        node,
+        0,
+        Annotation {
+            note: "中文迁移验收".into(),
+            owner: String::new(),
+            purpose: None,
+            ignored: false,
+        },
+    ));
+    app.keep_draft();
+    app.task(Task::Inventory);
+    assert!(app.job.is_none() && app.admin.section == 3);
+    app.locate(r"C:\Windows".into());
+    step(&mut app, None, "");
+    let Some(Editor::Note(_, rev, note)) = app.editor.take() else {
+        panic!("未恢复标注草稿")
+    };
+    app.send(Work::Save(node, rev, note));
+    step(&mut app, None, "");
+    assert!(
+        app.drafts.is_empty() && app.notice.contains("保存"),
+        "{}",
+        app.notice
+    );
+    drop(app);
+    let open = || worker::prepare(config.clone(), false, std::sync::Arc::new(|_| {})).unwrap();
+    let svc = open();
+    let rule = svc.preferences.save_rule(sample_rule()).unwrap();
+    svc.preferences
+        .save_settings(AppSettings {
+            snapshots_per_drive: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    let to = svc.propose_data_dir(target.clone()).unwrap().target_path;
+    assert!(
+        svc.schedule_data_dir_migration(Some(config.to_string_lossy().into_owned()), true)
+            .is_err()
+    );
+    admin::handle(&svc, admin::Request::Schedule(Some(to.clone()))).unwrap();
+    admin::handle(&svc, admin::Request::Cancel).unwrap();
+    assert!(svc.data_status().pending_data_dir.is_none());
+    let to = svc.propose_data_dir(target).unwrap().target_path;
+    admin::handle(&svc, admin::Request::Schedule(Some(to.clone()))).unwrap();
+    drop(svc);
+    for restored in [false, true] {
+        let svc = open();
+        let d = svc.data_status();
+        assert!(
+            d.migration_error.is_none() && d.pending_data_dir.is_none(),
+            "数据迁移未完成"
+        );
+        assert_eq!(d.is_default_data_dir, restored);
+        if !restored {
+            assert!(d.path.eq_ignore_ascii_case(&to));
+        }
+        assert_eq!(svc.preferences.settings().unwrap().snapshots_per_drive, 5);
+        assert_eq!(svc.preferences.custom_rules().unwrap()[0].id, rule.id);
+        let snapshots = svc.snapshots(r"C:\".into()).unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.iter().any(|s| s.current && s.id == id));
+        svc.db
+            .read(move |c| dir_lens::db::find_directory(c, id, r"C:\Windows"))
+            .unwrap();
+        let note = svc
+            .db
+            .read(move |c| Ok(db::node(c, id, node)?.saved))
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.annotation.note, "中文迁移验收");
+        assert_eq!(
+            svc.db
+                .read(|c| Ok(c.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))?))
+                .unwrap(),
+            "ok"
+        );
+        if !restored {
+            let dest = home.join("导入副本");
+            assert!(dir_lens::storage::import_original(&config, &dest).is_err());
+            drop(svc);
+            dir_lens::storage::import_original(&config, &dest).unwrap();
+            assert!(dir_lens::storage::import_original(&config, &dest).is_err());
+            let imported =
+                worker::prepare(dest.clone(), false, std::sync::Arc::new(|_| {})).unwrap();
+            assert!(imported.data_status().is_default_data_dir);
+            assert_eq!(imported.snapshots("C:\\".into()).unwrap().len(), 2);
+            assert_eq!(imported.preferences.custom_rules().unwrap()[0].id, rule.id);
+            assert_eq!(
+                imported
+                    .db
+                    .read(move |c| Ok(db::node(c, id, node)?.saved))
+                    .unwrap()
+                    .unwrap()
+                    .annotation
+                    .note,
+                "中文迁移验收"
+            );
+            let svc = open();
+            admin::handle(&svc, admin::Request::DefaultFolder).unwrap();
+            admin::handle(&svc, admin::Request::Schedule(None)).unwrap();
+            continue;
+        }
+        if restored {
+            let current = snapshots.iter().find(|s| s.current).unwrap();
+            let old = snapshots.iter().find(|s| !s.current).unwrap();
+            assert!(
+                admin::handle(&svc, admin::Request::Remove(current.id, current.revision)).is_err()
+            );
+            assert!(admin::handle(&svc, admin::Request::Remove(old.id, old.revision + 1)).is_err());
+            admin::handle(&svc, admin::Request::Remove(old.id, old.revision)).unwrap();
+            assert_eq!(svc.snapshots("C:\\".into()).unwrap().len(), 1);
+            admin::handle(&svc, admin::Request::Clear).unwrap();
+            assert!(svc.snapshots("C:\\".into()).unwrap().is_empty());
+            assert_eq!(svc.preferences.custom_rules().unwrap()[0].id, rule.id);
+            assert_eq!(
+                svc.db
+                    .read(|c| Ok(c
+                        .query_row("SELECT count(*) FROM annotation", [], |row| row
+                            .get::<_, u32>(0))?))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn changes_count_parents_once_and_separate_unmatched_paths() {
+    use dir_lens::{db, rules::Rules, software::Catalog};
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name("dir-lens-changes");
+    let svc = worker::prepare(home.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
+    let rules =
+        Rules::with_custom(std::sync::Arc::new(Catalog::default()), Vec::new(), true).unwrap();
+    let gib = 1_i64 << 30;
+    // 源文件增长包含在父目录内，新建素材只出现一次，两者都不应重复计入净增长。
+    let entries = [
+        ("设计素材", [56, 68]),
+        (r"设计素材\源文件", [40, 50]),
+        ("本地备份", [43, 47]),
+        ("项目代码", [18, 24]),
+        ("离线视频", [44, 27]),
+        ("虚拟机", [19, 22]),
+        ("构建缓存", [11, 16]),
+        ("应用数据", [14, 15]),
+        ("下载", [12, 13]),
+        ("文档", [9, 11]),
+        ("日志", [6, 4]),
+        ("归档", [3, 4]),
+        ("新建素材", [0, 2]),
+    ];
+    for n in 0..2 {
+        let mut drive = svc.drives().remove(0);
+        drive.used_bytes = Some(([235, 253][n] * gib).to_string());
+        let rows = entries
+            .iter()
+            .filter(|(_, size)| size[n] > 0)
+            .map(|(path, size)| NativeRow {
+                path: PathBuf::from(r"C:\").join(path),
+                bytes: Some(size[n] * gib),
+                attributes: None,
+                modified: None,
+            })
+            .collect();
+        let batch = db::prepare(r"C:\", rows, &rules, &[]).unwrap();
+        svc.db
+            .call(move |conn| {
+                let id = db::begin(conn, r"C:\", "fixture", true, false, Some(&drive))?;
+                db::insert(conn, id, batch)?;
+                db::finish(conn, id, "complete")
+            })
+            .unwrap();
+    }
+    drop(svc);
+    let mut app = Lens::new(home, true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    step(&mut app, Some(Key::F2), "space");
+    assert_eq!(app.space.map.as_ref().unwrap().rows.len(), 12);
+    app.send(Work::PathTrend(r"C:\设计素材".into()));
+    step(&mut app, None, "");
+    let points = &app.space.trend.as_ref().unwrap().1;
+    assert_eq!(points.last().unwrap().1, Some((68 * gib).to_string()));
+    assert_eq!(points[points.len() - 2].1, Some((56 * gib).to_string()));
+    step(&mut app, Some(Key::F3), "history");
+    app.history.map = true;
+    app.history.trend = true;
+    step(&mut app, None, "changes");
+    let result = app.history.result.as_ref().unwrap();
+    assert_eq!(result.directory_net_bytes, Some((16 * gib).to_string()));
+    assert_eq!(result.visible_once.len(), 1);
+    assert_eq!(result.directory_decline.len(), 2);
+    assert_eq!(
+        result.directory_growth[0].delta_bytes,
+        Some((12 * gib).to_string())
+    );
+}
+
+fn sample_rule() -> dir_lens::settings::CustomRule {
+    let mut r = admin::blank();
+    r.software_name = "示例开发工作区".into();
+    r.pattern = r"C:\合成工程".into();
+    r.software_category = SoftwareCategory::Development;
+    r.purpose = Purpose::BuildOutput;
+    r.junk_class = JunkClass::RebuildableCache;
+    r.deletability = Deletability::ConditionalDelete;
+    r.summary = "由本地构建工具生成的中间文件。".into();
+    r.impact = "移除后需要重新构建。".into();
+    r
+}
+
+#[test]
+fn categories_rules_and_dpi() {
+    use dir_lens::{db, rules::Rules, software::Catalog};
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name("dir-lens-categories");
+    let svc = worker::prepare(home.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
+    let store = &svc.preferences;
+    let saved = store.save_rule(sample_rule()).unwrap();
+    let path = r"C:\合成工程\桌面客户端\构建产物";
+    let info = svc.test_path_explanation(path, false).unwrap();
+    assert_eq!(info.purpose, Purpose::BuildOutput);
+    let json = store.export_rules().unwrap();
+    admin::handle(&svc, admin::Request::Delete(saved.id.clone())).unwrap();
+    admin::handle(&svc, admin::Request::Import(json, true)).unwrap();
+    assert!(store.import_rules("[{}]", true).is_err());
+    assert!(
+        store
+            .custom_rules()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == saved.id)
+    );
+    let rules = Rules::with_custom(
+        std::sync::Arc::new(Catalog::default()),
+        store.custom_rules().unwrap(),
+        true,
+    )
+    .unwrap();
+    let drive = svc.drives().remove(0);
+    let entries = [
+        "桌面客户端",
+        "数据服务",
+        "调试工具",
+        "页面编辑器",
+        "内容管理",
+        "设计系统",
+        "日志中心",
+        "应用网关",
+        "项目文档",
+        "资源打包",
+        "缓存服务",
+        "多语言模块",
+        "图形组件",
+        "桌面更新",
+        "离线索引",
+        "采集工具",
+        "数据看板",
+        "渲染引擎",
+    ];
+    let rows: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, name)| NativeRow {
+            path: PathBuf::from(r"C:\合成工程").join(name).join("构建产物"),
+            bytes: Some((19 - i as i64) * 210_000_000),
+            attributes: None,
+            modified: Some(1_735_689_600_000 + i as i64 * 86400000),
+        })
+        .collect();
+    // 旧快照有安装登记，新快照只剩同名解释和目录，合成环境的当前清单为空。
+    let mut catalog = Catalog::default();
+    catalog.records.push(dir_lens::software::SoftwareRecord {
+        id: "uninstall:dir-lens-fixture".into(),
+        name: saved.software_name.clone(),
+        publisher: None,
+        version: None,
+        sources: vec!["uninstall".into()],
+        installation: None,
+        location: Some(saved.pattern.clone().into()),
+    });
+    let old = Rules::with_custom(std::sync::Arc::new(catalog), vec![], true).unwrap();
+    for classifier in [&old, &rules] {
+        let prepared = db::prepare(r"C:\", rows.clone(), classifier, &[]).unwrap();
+        let drive = drive.clone();
+        svc.db
+            .call(move |c| {
+                let id = db::begin(c, r"C:\", "fixture", true, false, Some(&drive))?;
+                db::insert(c, id, prepared)?;
+                db::finish(c, id, "complete")
+            })
+            .unwrap();
+    }
+    drop(svc);
+    let mut app = Lens::new(home, true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    step(&mut app, Some(Key::F7), "");
+    assert_eq!(app.tree.rows.len(), entries.len());
+    assert_eq!(app.tree.files, 0);
+    app.tree.selected = 2;
+    app.selected(true);
+    step(&mut app, None, "junk");
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    // 实际点击左上角，确保侧栏不会只在程序调用时可用。
+    ctx.input.pointer = Some((31., 31.));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.pointer = Some((31., 31.));
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut surface, &mut app);
+    for _ in 0..18 {
+        std::thread::sleep(Duration::from_millis(16));
+        ctx.frame(&mut surface, &mut app);
+    }
+    if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
+        let pixels: Vec<_> = surface
+            .snapshot()
+            .pixels
+            .iter()
+            .flat_map(|p| p.to_le_bytes())
+            .collect();
+        std::fs::write(PathBuf::from(out).join("sidebar.bgrx"), pixels).unwrap();
+    }
+    dpi(&mut app, 760, 580, 1.25, "compact125");
+    continuous_dpi(&mut app);
+    step(&mut app, Some(Key::F10), "software");
+    let group = &app.space.groups.as_ref().unwrap().groups[0];
+    app.open_group(group.0.clone(), group.1.clone(), Some(Purpose::BuildOutput));
+    step(&mut app, None, "");
+    assert_eq!(app.tree.rows.len(), entries.len());
+    app.locate(path.into());
+    step(&mut app, None, "");
+    assert_eq!(app.tree.entry().unwrap().path, path);
+    step(&mut app, Some(Key::Enter), "");
+    assert!(app.tree.filter.root.is_some());
+    app.go_history(false);
+    step(&mut app, None, "");
+    assert_eq!(app.tree.entry().unwrap().path, path);
+    app.go_history(false);
+    step(&mut app, None, "");
+    assert_eq!(app.tree.rows.len(), entries.len());
+    app.go_history(true);
+    step(&mut app, None, "");
+    assert_eq!(app.tree.entry().unwrap().path, path);
+    app.editor = Some(Editor::Note(
+        app.tree.entry().unwrap().id.unwrap(),
+        0,
+        Annotation {
+            owner: "示例".into(),
+            purpose: None,
+            note: "待核对构建缓存".into(),
+            ignored: false,
+        },
+    ));
+    app.keep_draft();
+    app.task(Task::Inventory);
+    step(&mut app, None, "drafts");
+    assert!(app.tab == Tab::Settings && app.drafts.len() == 1);
+    app.drafts.clear();
+    step(&mut app, Some(Key::F7), "");
+    app.tree.filter.junk = Some(JunkClass::LogTemp);
+    app.load(Load::Root);
+    step(&mut app, None, "");
+    assert!(app.notice.is_empty() && app.tree.rows.is_empty());
+    step(&mut app, Some(Key::F8), "dev");
+    assert_eq!(app.tree.rows.len(), entries.len());
+    app.send(Work::Projects);
+    step(&mut app, None, "projects");
+    let projects = app.analysis.projects.as_ref().unwrap();
+    assert_eq!(projects.len(), entries.len());
+    assert_eq!(projects[0]["bytes"], "3990000000");
+    step(&mut app, Some(Key::F9), "residue");
+    let matches = &app.analysis.report.as_ref().unwrap().rows;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].1, saved.software_name);
+    app.send(Work::Residue(app.snap.as_ref().unwrap().id, false));
+    step(&mut app, None, "");
+    assert!(app.analysis.report.as_ref().unwrap().rows.is_empty());
+    step(&mut app, Some(Key::F4), "");
+    app.admin.section = 1;
+    app.send(Work::Admin(admin::Request::List));
+    step(&mut app, None, "");
+    app.admin.path = path.into();
+    app.send(Work::Admin(admin::Request::Test(path.into(), false)));
+    step(&mut app, None, "rules");
+    assert!(app.admin.rules.is_some());
+    dpi(&mut app, 1040, 700, 1.5, "rules150");
+    app.admin.section = 2;
+    app.admin_reply(admin::Reply::Status(Box::new(dir_lens::service::AppData {
+        settings_backup: None,
+        config_path: r"C:\合成数据\目录镜".into(),
+        path: r"C:\合成数据\目录镜".into(),
+        is_default_data_dir: true,
+        is_fallback: false,
+        pending_data_dir: None,
+        migration_notice: None,
+        migration_error: None,
+        cache_bytes: "208000000".into(),
+        log_bytes: "53100".into(),
+    })));
+    dpi(&mut app, 920, 640, 2., "storage200");
+    app.admin.section = 1;
+    app.send(Work::Admin(admin::Request::Delete(saved.id)));
+    step(&mut app, None, "");
+}
+
+fn dpi(app: &mut Lens, w: u32, h: u32, scale: f32, name: &str) {
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(w as f32, h as f32, scale).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut surface, app);
+    }
+    let snap = surface.snapshot();
+    assert_eq!(snap.width as u32, (w as f32 * scale) as u32);
+    assert_eq!(snap.height as u32, (h as f32 * scale) as u32);
+    if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
+        let pixels: Vec<_> = snap.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        std::fs::write(PathBuf::from(out).join(format!("{name}.bgrx")), pixels).unwrap();
+    }
+}
+fn continuous_dpi(app: &mut Lens) {
+    // 同一窗口上下文与同一份选中状态，逐次更换不同物理像素密度的绘制目标。
+    let mut ctx = Context::new(style(Theme::light()));
+    let original = app.tree.entry().unwrap().path.clone();
+    for turn in 0..4 {
+        for (w, h, scale) in [
+            (1400., 880., 1.),
+            (904., 640., 1.5),
+            (760., 580., 2.),
+            (1120., 704., 1.25),
+            (1400., 880., 1.),
+        ] {
+            let mut surface = Offscreen::new(w, h, scale).unwrap();
+            for _ in 0..3 {
+                ctx.frame(&mut surface, app);
+            }
+            let snap = surface.snapshot();
+            assert_eq!(
+                (snap.width as u32, snap.height as u32),
+                ((w * scale) as u32, (h * scale) as u32)
+            );
+            assert!(snap.pixels.iter().filter(|&&p| (p & 255) < 140).count() > 500);
+            assert!(
+                app.tab == Tab::Junk && app.picked && app.tree.entry().unwrap().path == original
+            );
+            ctx.input.push_key(Key::Down);
+            ctx.frame(&mut surface, app);
+            assert_eq!(app.tree.selected, 3);
+            ctx.input.push_key(Key::Up);
+            ctx.frame(&mut surface, app);
+            assert_eq!(app.tree.selected, 2);
+        }
+        assert_eq!(app.tree.entry().unwrap().path, original, "DPI 轮次 {turn}");
+    }
+}

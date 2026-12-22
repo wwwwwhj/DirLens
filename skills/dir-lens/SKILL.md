@@ -32,7 +32,7 @@ Run `dir-lens-cli status --json` first (read-only; safe even while `dir-lens.exe
 | "What drives/snapshots are available?" | `dir-lens-cli status --json` | Read-only check of data dir, drive free space, and snapshot history |
 | "What can I safely clean / free up space?" | `dir-lens-cli insights --drive <C:\> --json` | Returns four review tiers, hotspots and indexed download candidates. Check both report statuses and warnings. |
 | "What is using my disk / inside folder X?" | `dir-lens-cli analyze --drive <C:\> --path "<DIR>" --json` | Sorted largest-first from snapshot with `attributeFlags` and rule attributions |
-| "What is this folder / can I delete it?" | `dir-lens-cli explain "<PATH>" [--file] --json` | Returns rule explanation, risk level, `CACHEDIR.TAG`, active owner processes, and official CLI commands |
+| "What is this folder / can I delete it?" | `dir-lens-cli explain "<PATH>" [--file] --json` | Returns rule explanation, risk level, active owner processes and maintenance suggestions without reading the target |
 | "Which dev projects use the most space?" | `dir-lens-cli dev-projects --drive <C:\> --json` | Non-overlapping parent grouping of `node_modules`, `target`, `.venv`, `dist`, etc. |
 | "What filled up my disk recently?" | `dir-lens-cli growth --drive <C:\> --json` | Compares the two latest complete same-volume snapshots |
 | "Any leftovers from uninstalled apps?" | `dir-lens-cli residue --drive <C:\> --json` | Compares registration baseline + live process/service hints (advisory only) |

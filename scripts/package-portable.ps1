@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Release = 'src-tauri/target/release',
+    [string]$Release = 'target/release',
     [string]$Output = 'artifacts',
     [string]$SupplementalRules
 )
@@ -8,8 +8,13 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
 $outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output, (Get-Location).Path)).FullName
-$version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+$version = & (Join-Path $PSScriptRoot 'release-version.ps1')
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的发布版本。' }
+foreach ($binary in 'dir-lens.exe','dir-lens-cli.exe') {
+    if ((Get-Item -LiteralPath (Join-Path $release $binary)).VersionInfo.ProductVersion -cne $version) {
+        throw "$binary 版本与 Cargo.toml 不符。"
+    }
+}
 $name = "dir-lens-$version-windows-x64"
 $zip = Join-Path $outputDir "$name.zip"
 $work = [IO.Directory]::CreateDirectory((Join-Path (Get-Location) '.work')).FullName
