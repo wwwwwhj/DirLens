@@ -9,7 +9,6 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
 $outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output, (Get-Location).Path)).FullName
 $version = & (Join-Path $PSScriptRoot 'release-version.ps1')
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '无效的发布版本。' }
 foreach ($binary in 'dir-lens.exe','dir-lens-cli.exe') {
     if ((Get-Item -LiteralPath (Join-Path $release $binary)).VersionInfo.ProductVersion -cne $version) {
         throw "$binary 版本与 Cargo.toml 不符。"
@@ -32,6 +31,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
     }
     Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.txt' -Destination $stage
+    Copy-Item -LiteralPath 'assets/readme' -Destination (Join-Path $stage 'assets/readme') -Recurse
     Copy-Item -LiteralPath llms.txt -Destination $stage
     $skill = Join-Path $stage 'skills/dir-lens'
     [IO.Directory]::CreateDirectory((Join-Path $skill 'references')) | Out-Null
@@ -41,7 +41,9 @@ try {
         Copy-Item -LiteralPath $SupplementalRules -Destination (Join-Path $stage 'supplemental-rules.json')
     }
     Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
-    Get-FileHash -LiteralPath $zip -Algorithm SHA256
+    $digest = Get-FileHash -LiteralPath $zip -Algorithm SHA256
+    "$($digest.Hash.ToLowerInvariant())  $name.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding utf8NoBOM
+    $digest
 } finally {
     $target = (Resolve-Path -LiteralPath $temporary).Path
     if ([IO.Path]::GetDirectoryName($target) -ne $work -or

@@ -6,9 +6,16 @@ fn main() {
     }
     // 两个程序的资源和 CLI 版本都取自 Cargo，避免打包时版本漂移。
     let version = env!("CARGO_PKG_VERSION");
+    // Windows 的固定版本字段只能包含整数，显示版本保留完整的预览版后缀。
+    let numbers = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .join(",");
     let source = include_str!("assets/app.rc")
         .replace("@VERSION@", version)
-        .replace("@NUMBERS@", &version.replace('.', ","));
+        .replace("@NUMBERS@", &numbers);
     let rc = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("dir-lens.rc");
     fs::write(&rc, source).unwrap();
     embed_resource::compile(&rc, embed_resource::NONE)
