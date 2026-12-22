@@ -1,5 +1,5 @@
 use super::{Client, Install, Reply, Request, portable};
-use crate::{Lens, Tab, Work};
+use crate::{Lens, Work};
 use cpui::{Tone, Ui};
 use dir_lens::model::{ProviderStatus, Result};
 use rfd::FileDialog;
@@ -53,6 +53,7 @@ impl Lens {
         match reply {
             Ok(Reply::Selected(path, start, saved)) => {
                 let installed = self.client.dialog.take().is_some();
+                self.admin.form.everything_path = saved.clone();
                 self.prefs.everything_path = saved;
                 self.client.path = Some(path.clone());
                 self.notify(
@@ -94,7 +95,7 @@ impl Lens {
         }
         let loading = status.state == "loading";
         let running = matches!(status.state, "ready" | "loading" | "unsupported");
-        let settings = self.tab == Tab::Settings;
+        let settings = self.admin.section.is_some();
         let path = self.client.path.clone();
         let locked = self.busy();
         if settings && let Some(file) = &path {

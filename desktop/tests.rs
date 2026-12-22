@@ -177,25 +177,30 @@ fn mixed_pages_annotation_and_cancel() {
                 .unwrap(),
         );
     }
+    app.open_settings(Section::General);
     app.tx
         .send(Work::Cancel(app.job.as_ref().unwrap().id))
         .unwrap();
     step(&mut app, None, "");
     assert_eq!(app.snap.as_ref().unwrap().id, id);
     assert!(app.notice.contains("已取消"), "{}", app.notice);
-    app.navigate(Tab::Settings);
-    step(&mut app, None, "settings");
+    assert!(app.admin.section == Some(Section::General));
+    let generation = app.tree_gen;
+    dpi(&mut app, 1400, 880, 1., "settings");
+    dpi(&mut app, 760, 580, 1., "settings_compact");
     dpi_dark(&mut app, 1400, 880, 1., "dark_settings");
-    assert!(app.tab == Tab::Settings);
-    app.prefs.default_sort = Sort::Name;
-    app.prefs.snapshots_per_drive = 2;
-    app.dirty = true;
+    assert!(app.admin.section.is_some());
+    app.admin.form.default_sort = Sort::Name;
+    app.admin.form.snapshots_per_drive = 2;
+    assert!(app.settings_dirty());
     app.save_preferences();
     step(&mut app, None, "");
-    assert!(!app.dirty);
+    assert!(!app.settings_dirty());
+    assert_eq!(app.tree_gen, generation, "保存偏好不应重新加载驱动器");
     app.send(Work::Preferences(None));
     step(&mut app, None, "");
     assert_eq!(app.prefs.snapshots_per_drive, 2);
+    app.admin.section = None;
     app.task(Task::Rollup);
     step(&mut app, None, "");
     app.navigate(Tab::Space);
@@ -227,10 +232,14 @@ fn mixed_pages_annotation_and_cancel() {
         app.notice
     );
     assert_eq!(app.history.snapshots.len(), 2);
+    app.history.manage = true;
+    step(&mut app, None, "snapshots");
+    app.history.manage = false;
     let r = app.history.result.as_ref().unwrap();
     assert!(r.directory_growth.is_empty() && r.directory_decline.is_empty());
-    app.prefs = AppSettings::default();
-    app.dirty = true;
+    app.open_settings(Section::General);
+    app.admin.form = AppSettings::default();
+    assert!(app.settings_dirty());
     app.save_preferences();
     step(&mut app, None, "");
 }
@@ -314,6 +323,9 @@ fn real_inventory_and_analysis() {
     app.navigate(Tab::History);
     step(&mut app, None, "");
     assert_eq!(app.history.snapshots.len(), 2);
+    app.history.manage = true;
+    step(&mut app, None, "snapshots");
+    app.history.manage = false;
     assert!(app.history.result.is_some(), "真实快照对比失败");
     app.navigate(Tab::Junk);
     step(&mut app, None, "");
@@ -351,7 +363,8 @@ fn real_inventory_and_analysis() {
     ));
     app.keep_draft();
     app.task(Task::Inventory);
-    assert!(app.job.is_none() && app.admin.section == 3);
+    assert!(app.job.is_none() && app.admin.section == Some(Section::Maintenance));
+    app.admin.section = None;
     app.locate(r"C:\Windows".into());
     step(&mut app, None, "");
     let Some(Editor::Note(_, rev, note)) = app.editor.take() else {
@@ -660,15 +673,37 @@ fn categories_rules_and_dpi() {
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     ctx.frame(&mut surface, &mut app);
+    let mut click = |app: &mut Lens, pos| {
+        // 表单变化会改变按钮的可用状态，先让命中测试使用最新布局。
+        ctx.input.pointer = Some(pos);
+        ctx.frame(&mut surface, app);
+        ctx.input.pointer = Some(pos);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, app);
+        ctx.input.pointer = Some(pos);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut surface, app);
+        ctx.frame(&mut surface, app);
+    };
+    let generation = app.tree_gen;
+    app.search = "未提交的搜索".into();
+    click(&mut app, (1370., 27.));
+    assert!(app.admin.section == Some(Section::General));
+    app.admin.form.unit = dir_lens::settings::Unit::MB;
+    click(&mut app, (44., 27.));
+    assert!(app.settings_dirty(), "未保存设置时不能离开");
+    click(&mut app, (1018., 89.));
+    assert!(!app.settings_dirty() && app.admin.form == app.prefs);
+    click(&mut app, (44., 27.));
+    assert!(app.admin.section.is_none() && app.tab == Tab::Junk);
+    assert!(app.picked && app.tree.selected == 2 && !app.pending);
+    assert_eq!(app.search, "未提交的搜索");
+    assert_eq!(app.tree_gen, generation);
+    app.search.clear();
     // 实际点击左上角，确保侧栏不会只在程序调用时可用。
-    ctx.input.pointer = Some((31., 31.));
-    ctx.input.pressed = true;
-    ctx.input.down = true;
-    ctx.frame(&mut surface, &mut app);
-    ctx.input.pointer = Some((31., 31.));
-    ctx.input.down = false;
-    ctx.input.released = true;
-    ctx.frame(&mut surface, &mut app);
+    click(&mut app, (31., 31.));
     for _ in 0..18 {
         std::thread::sleep(Duration::from_millis(16));
         ctx.frame(&mut surface, &mut app);
@@ -717,7 +752,8 @@ fn categories_rules_and_dpi() {
     app.keep_draft();
     app.task(Task::Inventory);
     step(&mut app, None, "drafts");
-    assert!(app.tab == Tab::Settings && app.drafts.len() == 1);
+    assert!(app.admin.section == Some(Section::Maintenance) && app.drafts.len() == 1);
+    app.admin.section = None;
     app.drafts.clear();
     app.navigate(Tab::Junk);
     step(&mut app, None, "");
@@ -752,9 +788,7 @@ fn categories_rules_and_dpi() {
     app.send(Work::Residue(app.snap.as_ref().unwrap().id, false));
     step(&mut app, None, "");
     assert!(app.analysis.report.as_ref().unwrap().rows.is_empty());
-    app.navigate(Tab::Settings);
-    step(&mut app, None, "");
-    app.admin.section = 1;
+    app.open_settings(Section::Rules);
     app.send(Work::Admin(admin::Request::List));
     step(&mut app, None, "");
     app.admin.path = path.into();
@@ -762,7 +796,7 @@ fn categories_rules_and_dpi() {
     step(&mut app, None, "rules");
     assert!(app.admin.rules.is_some());
     dpi(&mut app, 1040, 700, 1.5, "rules150");
-    app.admin.section = 2;
+    app.open_settings(Section::Storage);
     app.admin_reply(admin::Reply::Status(Box::new(dir_lens::service::AppData {
         settings_backup: None,
         config_path: r"C:\合成数据\目录镜".into(),
@@ -776,7 +810,7 @@ fn categories_rules_and_dpi() {
         log_bytes: "53100".into(),
     })));
     dpi(&mut app, 920, 640, 2., "storage200");
-    app.admin.section = 1;
+    app.open_settings(Section::Rules);
     app.send(Work::Admin(admin::Request::Delete(saved.id)));
     step(&mut app, None, "");
 }
@@ -892,6 +926,7 @@ fn everything_setup_and_reconnect() {
     assert_eq!(dir_lens::storage::default_home().unwrap(), exe.with_file_name("data"));
     assert_eq!(client::default_dir().unwrap(), exe.with_file_name("tools").join("Everything"));
     app.client_status(status("disconnected"));
+    app.drives.clear();
     step(&mut app, None, "everything-first-run");
     app.show_install();
     step(&mut app, None, "");
@@ -903,7 +938,7 @@ fn everything_setup_and_reconnect() {
         step(&mut app, None, "everything-install");
     }
     step(&mut app, Some(Key::Escape), "");
-    app.navigate(Tab::Settings);
+    app.open_settings(Section::Connection);
     step(&mut app, None, "");
     app.client.path = Some(PathBuf::from(r"C:\Tools\Everything\Everything.exe"));
     step(&mut app, None, "everything-options");
@@ -913,7 +948,7 @@ fn everything_setup_and_reconnect() {
     app.receive(Event::Probe(status("ready")));
     assert!(app.ready());
     assert_eq!(app.notice, "Everything 已连接");
-    assert!(app.tab == Tab::Settings);
+    assert!(app.admin.section.is_some());
 }
 
 #[test]
@@ -924,13 +959,13 @@ fn dialog_cancel_and_dismiss_do_not_reopen() {
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
-    app.navigate(Tab::Settings);
+    app.open_settings(Section::General);
     step(&mut app, None, "");
     app.admin.confirm = Some(admin::Confirm::Clear);
     step(&mut app, None, "");
     // 固定设置响应到达的时机，避免依赖启动线程和首帧绘制的先后顺序。
     app.receive(Event::Preferences(AppSettings::default()));
-    assert!(app.tab == Tab::Settings && app.admin.confirm.is_some());
+    assert!(app.admin.section.is_some() && app.admin.confirm.is_some());
     step(&mut app, Some(Key::Escape), "");
     assert!(app.admin.confirm.is_none(), "Escape 应关闭确认弹窗并清理状态");
     step(&mut app, None, "");

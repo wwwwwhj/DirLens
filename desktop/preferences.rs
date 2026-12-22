@@ -1,5 +1,5 @@
 use crate::{
-    Lens, Work,
+    Lens, Section, Work,
     theme::{self, Palette},
     view::SORTS,
     zh::*,
@@ -14,17 +14,25 @@ use windows::{
 const EVERYTHING_URL: &str = "https://www.voidtools.com/";
 
 impl Lens {
+    pub fn open_settings(&mut self, section: Section) {
+        self.admin.form = self.prefs.clone();
+        self.admin.section = Some(section);
+    }
+
+    pub fn settings_dirty(&self) -> bool {
+        self.admin.section == Some(Section::General) && self.admin.form != self.prefs
+    }
+
     pub fn save_preferences(&mut self) {
-        // 后端设置没有 Clone。保留编辑值，写入失败时仍能重试。
-        match serde_json::to_vec(&self.prefs).and_then(|v| serde_json::from_slice(&v)) {
-            Ok(p) => self.send(Work::Preferences(Some(p))),
-            Err(e) => self.notice = e.to_string(),
-        }
+        // 保留编辑值，写入失败时仍能重试。
+        self.send(Work::Preferences(Some(self.admin.form.clone())));
     }
 
     pub fn settings_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
         let p = Palette::of(&t);
+        let dirty = self.settings_dirty();
+        let locked = self.pending || !self.preferences_loaded || self.failed;
         let pad = ((w - 920.) / 2.).max(22.);
         ui.scroll()
             .fill()
@@ -34,33 +42,27 @@ impl Lens {
             .gap(14)
             .children(|ui| {
                 ui.row().w_fill().gap(10).children(|ui| {
-                    ui.heading("应用设置");
+                    ui.heading("常规设置");
                     ui.spacer();
-                    if self.dirty {
+                    if dirty {
                         theme::pill(ui, "更改尚未保存", p.suspect);
                     }
-                    if ui
-                        .button("放弃更改")
-                        .disabled(self.pending || !self.dirty)
-                        .clicked()
-                    {
-                        self.dirty = false;
-                        self.send(Work::Preferences(None));
+                    if ui.button("放弃更改").disabled(locked || !dirty).clicked() {
+                        self.admin.form = self.prefs.clone();
                     }
                     if ui
                         .button("保存并应用")
                         .primary()
-                        .disabled(self.pending || !self.dirty)
+                        .disabled(locked || !dirty)
                         .clicked()
                     {
                         self.save_preferences();
                     }
                 });
-                let prefs = &mut self.prefs;
-                let changed = &mut self.dirty;
+                let prefs = &mut self.admin.form;
                 ui.column()
                     .w_fill()
-                    .disabled(self.pending)
+                    .disabled(locked)
                     .p(20)
                     .rounded(10)
                     .bordered()
@@ -75,7 +77,7 @@ impl Lens {
                         ui.separator();
                         ui.row().w_fill().children(|ui| {
                             ui.text("主题模式").w_fill();
-                            *changed |= ui.segmented(&mut prefs.theme).children(|g| {
+                            ui.segmented(&mut prefs.theme).children(|g| {
                                 g.item(Theme::System, "跟随系统");
                                 g.item(Theme::Light, "浅色");
                                 g.item(Theme::Dark, "深色");
@@ -83,7 +85,7 @@ impl Lens {
                         });
                         ui.row().w_fill().children(|ui| {
                             ui.text("容量单位").w_fill();
-                            *changed |= ui.segmented(&mut prefs.unit).children(|g| {
+                            ui.segmented(&mut prefs.unit).children(|g| {
                                 g.item(Unit::Auto, "自动");
                                 g.item(Unit::GB, "GB");
                                 g.item(Unit::MB, "MB");
@@ -93,25 +95,23 @@ impl Lens {
                         });
                         ui.row().w_fill().children(|ui| {
                             ui.text("目录树占比").w_fill();
-                            *changed |= ui.segmented(&mut prefs.percent_basis).children(|g| {
+                            ui.segmented(&mut prefs.percent_basis).children(|g| {
                                 g.item(PercentBasis::Parent, "占父目录");
                                 g.item(PercentBasis::Volume, "占磁盘已用");
                             });
                         });
                         ui.row().w_fill().children(|ui| {
-                            ui.text("默认排序").w_fill();
-                            *changed |= ui.select(&mut prefs.default_sort, SORTS).w(180).changed();
+                            ui.text("默认排序（下次加载驱动器时生效）").w_fill();
+                            ui.select(&mut prefs.default_sort, SORTS).w(180);
                         });
                         ui.separator();
                         ui.row().w_fill().gap(32).children(|ui| {
-                            *changed |= ui
-                                .switch(&mut prefs.inspector_open, "展开详情面板")
-                                .changed();
+                            ui.switch(&mut prefs.inspector_open, "展开详情面板");
                         });
                     });
                 ui.column()
                     .w_fill()
-                    .disabled(self.pending)
+                    .disabled(locked || self.job.is_some())
                     .p(20)
                     .rounded(10)
                     .bordered()
@@ -123,23 +123,32 @@ impl Lens {
                         ui.separator();
                         ui.row().w_fill().children(|ui| {
                             ui.text("每个驱动器保留的完整快照").w_fill();
-                            *changed |=
-                                ui.segmented(&mut prefs.snapshots_per_drive).children(|g| {
-                                    for n in 2..=8 {
-                                        g.item(n, n);
-                                    }
-                                });
+                            ui.segmented(&mut prefs.snapshots_per_drive).children(|g| {
+                                for n in 2..=8 {
+                                    g.item(n, n);
+                                }
+                            });
                         });
                         ui.text("下次成功采集该盘时会移除超出上限的旧快照。")
                             .text_sm()
                             .muted();
-                        *changed |= ui
-                            .switch(&mut prefs.path_software_inference, "根据路径推断软件归属")
-                            .changed();
+                        ui.switch(&mut prefs.path_software_inference, "根据路径推断软件归属");
                         ui.text("更改后可在目录树中点「重新识别」更新当前快照。")
                             .text_sm()
                             .muted();
                     });
+            });
+    }
+
+    pub fn connection_view(&mut self, ui: &mut Ui<'_>, w: f32) {
+        let p = Palette::of(&ui.theme());
+        ui.scroll()
+            .fill()
+            .px(((w - 920.) / 2.).max(22.))
+            .py(22)
+            .gap(14)
+            .children(|ui| {
+                ui.heading("连接与诊断");
                 ui.column()
                     .w_fill()
                     .p(20)

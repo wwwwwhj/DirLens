@@ -1,5 +1,5 @@
 use crate::{
-    Editor, Lens, Tab,
+    Editor, Lens, Section,
     admin::Confirm,
     theme::{self, Palette},
     zh::*,
@@ -19,9 +19,7 @@ pub struct Draft {
 
 impl Lens {
     pub fn show_maintenance(&mut self) {
-        self.tab = Tab::Settings;
-        self.tab_at = std::time::Instant::now();
-        self.admin.section = 3;
+        self.open_settings(Section::Maintenance);
     }
 
     pub fn keep_draft(&mut self) {
@@ -41,7 +39,7 @@ impl Lens {
             note,
         });
         self.notify(
-            "已暂存至本次会话。可在设置的「快照与草稿」中找回。",
+            "已暂存至本次会话。可在设置的「数据维护」中找回。",
             Tone::Success,
         );
     }
@@ -70,7 +68,8 @@ impl Lens {
             .gap(14)
             .disabled(self.pending)
             .children(|ui| {
-                ui.heading("标注草稿");
+                ui.heading("数据维护");
+                ui.text("标注草稿 · 所有驱动器").font_semibold();
                 if self.drafts.is_empty() {
                     ui.column()
                         .w_fill()
@@ -98,6 +97,7 @@ impl Lens {
                         .shadow_sm()
                         .rounded(10)
                         .children(|ui| {
+                            theme::pill(ui, &d.scope, p.neutral);
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.text(&d.path)
                                     .font_medium()
@@ -115,8 +115,8 @@ impl Lens {
                                 .button("继续编辑")
                                 .small()
                                 .primary()
-                                .disabled(!available)
-                                .tooltip("请先切换到草稿所在的卷")
+                                .disabled(!available || self.busy())
+                                .tooltip("需返回并切换到草稿所在的驱动器，且快照仍为当前版本")
                                 .clicked()
                             {
                                 locate = Some(d.path.clone());
@@ -128,25 +128,60 @@ impl Lens {
                 }
                 ui.separator();
                 ui.row().w_fill().gap(12).children(|ui| {
-                    ui.heading(format!("{}  快照管理", self.scope));
+                    ui.text("分析缓存 · 所有驱动器").font_semibold();
                     ui.spacer();
                     if ui
                         .button("清除所有卷的分析缓存")
                         .icon(Icon::Trash)
                         .small()
                         .danger()
-                        .disabled(!self.drafts.is_empty())
+                        .disabled(self.busy() || !self.drafts.is_empty())
                         .clicked()
                     {
                         self.admin.confirm = Some(Confirm::Clear);
                     }
                 });
                 ui.text(
-                    "只能移除历史记录。清除全部缓存会移除 目录镜 所有卷的快照，保留标注、规则和设置。",
+                    "清除缓存会移除所有驱动器的快照，保留标注、规则和设置。要移除单份历史快照，请前往「历史对比」。",
                 )
                 .text_sm()
                 .muted();
-                if self.admin.snapshots.is_empty() {
+            });
+        if let Some(i) = discard {
+            self.admin.confirm = Some(Confirm::Discard(i));
+        }
+        if let Some(pr) = locate {
+            self.admin.section = None;
+            self.scroll = Default::default();
+            self.locate(pr);
+        }
+    }
+
+    pub fn snapshot_view(&mut self, ui: &mut Ui<'_>, w: f32) {
+        let p = Palette::of(&ui.theme());
+        let (_, area) = ui
+            .scroll()
+            .fill()
+            .bg(p.canvas)
+            .px(((w - 940.) / 2.).max(20.))
+            .py(20)
+            .gap(14)
+            .disabled(self.busy())
+            .children_with_response(|ui| {
+                ui.row().w_fill().gap(12).children(|ui| {
+                    ui.heading(format!("{}  快照管理", self.scope));
+                    ui.spacer();
+                    if ui.button("返回对比").icon(Icon::ArrowLeft).clicked() {
+                        self.history.manage = false;
+                        if self.history.result.is_none() {
+                            self.compare();
+                        }
+                    }
+                });
+                ui.text("只能移除历史记录，保留磁盘上的源文件和标注。")
+                    .muted()
+                    .text_sm();
+                if self.history.all.is_empty() {
                     ui.column()
                         .w_fill()
                         .bg(p.card)
@@ -157,7 +192,7 @@ impl Lens {
                             ui.text("此卷还没有快照。").text_sm().muted();
                         });
                 }
-                for s in &self.admin.snapshots {
+                for s in &self.history.all {
                     let (badge_txt, badge_col) = if s.current {
                         ("当前", (p.selected_bg, p.accent_fg))
                     } else if s.state == "complete" {
@@ -201,11 +236,6 @@ impl Lens {
                         });
                 }
             });
-        if let Some(i) = discard {
-            self.admin.confirm = Some(Confirm::Discard(i));
-        }
-        if let Some(pr) = locate {
-            self.locate(pr);
-        }
+        self.scroll.track(area);
     }
 }

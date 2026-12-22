@@ -141,7 +141,7 @@ impl Lens {
                     .rounded(10)
                     .p(8)
                     .children(|ui| {
-                        ui.list(records.len())
+                        let area = ui.list(records.len())
                             .fill()
                             .row_height(66.)
                             .scroll_smooth()
@@ -193,6 +193,7 @@ impl Lens {
                                         }
                                     });
                             });
+                        self.scroll.track(area);
                     });
                 return;
             }
@@ -257,7 +258,7 @@ impl Lens {
                     .rounded(10)
                     .p(8)
                     .children(|ui| {
-                        ui.list(rows.len())
+                        let area = ui.list(rows.len())
                             .fill()
                             .row_height(46.)
                             .scroll_smooth()
@@ -327,9 +328,10 @@ impl Lens {
                                     c.selected = idx;
                                 }
                             });
+                        self.scroll.track(area);
                     });
                 let (key, name, n, size) = &c.groups[c.selected];
-                ui.scroll()
+                let (_, area) = ui.scroll()
                     .w((w * 0.30).clamp(272., 392.))
                     .h_fill()
                     .p(18)
@@ -338,7 +340,7 @@ impl Lens {
                     .shadow_sm()
                     .bg(p.card)
                     .gap(12)
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         ui.heading(name);
                         ui.text(amount(size.as_deref(), u))
                             .text_size(24)
@@ -384,6 +386,7 @@ impl Lens {
                             }
                         }
                     });
+                self.scroll.track(area);
             });
         });
         if let Some((key, name, purpose)) = open {

@@ -51,7 +51,12 @@ fn fit_text(p: &Painter<'_>, font: Font, text: &str, max_w: f32) -> Option<Strin
     }
 }
 
-pub fn trend(ui: &mut Ui<'_>, points: &[(String, Option<String>)], unit: &Unit) {
+pub fn trend(
+    ui: &mut Ui<'_>,
+    points: &[(String, Option<String>)],
+    unit: &Unit,
+    scroll: &mut crate::view::WorkspaceScroll,
+) {
     let p = Palette::of(&ui.theme());
     let peak = points
         .iter()
@@ -66,11 +71,12 @@ pub fn trend(ui: &mut Ui<'_>, points: &[(String, Option<String>)], unit: &Unit) 
         .p(12)
         .gap(6)
         .children(|ui| {
-            ui.scroll()
+            let (_, area) = ui
+                .scroll()
                 .w_fill()
                 .h((points.len() as f32 * 28. + 8.).min(144.))
                 .gap(6)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     for (idx, (title, val)) in points.iter().enumerate() {
                         ui.row().w_fill().gap(10).h(22).children(|ui| {
                             ui.text(title).text_sm().tabular_nums(true).w(204);
@@ -94,6 +100,7 @@ pub fn trend(ui: &mut Ui<'_>, points: &[(String, Option<String>)], unit: &Unit) 
                         });
                     }
                 });
+            scroll.track(area);
         });
 }
 

@@ -234,7 +234,7 @@ impl Lens {
                     if let Some((name, points)) = &s.trend
                         && rows.get(s.selected).is_some_and(|r| &r.path == name)
                     {
-                        crate::charts::trend(ui, points, u);
+                        crate::charts::trend(ui, points, u, &mut self.scroll);
                     }
                     let sum_pos: f64 = rows
                         .iter()
@@ -297,7 +297,7 @@ impl Lens {
                             .children(|ui| {
                                 ui.text("按逻辑占用排序").font_semibold();
                                 let mut top_hover: Option<String> = None;
-                                ui.list(rows.len())
+                                let area = ui.list(rows.len())
                                     .fill()
                                     .row_height(36.)
                                     .scroll_smooth()
@@ -362,6 +362,7 @@ impl Lens {
                                             s.selected = i;
                                         }
                                     });
+                                self.scroll.track(area);
                                 if let Some(p) = top_hover {
                                     theme::cursor_tooltip(ui, &p);
                                 }
@@ -399,7 +400,7 @@ impl Lens {
                 }
                 1 => {
                     if let Some(files) = &s.large {
-                        path = s.files.show(ui, files, u);
+                        path = s.files.show(ui, files, u, &mut self.scroll);
                     }
                 }
                 2 => {
@@ -443,7 +444,7 @@ impl Lens {
                                 .rounded(10)
                                 .p(10)
                                 .children(|ui| {
-                                    ui.list(groups.len())
+                                    let area = ui.list(groups.len())
                                         .fill()
                                         .row_height(46.)
                                         .scroll_smooth()
@@ -485,6 +486,7 @@ impl Lens {
                                                     }
                                                 });
                                         });
+                                    self.scroll.track(area);
                                 });
                         }
                     }
@@ -492,7 +494,7 @@ impl Lens {
                 _ => {
                     if let Some(report) = &s.insights {
                         let now = now_ms();
-                        ui.scroll().fill().gap(12).children(|ui| {
+                        let (_, area) = ui.scroll().fill().gap(12).children_with_response(|ui| {
                             for warning in &report.warnings {
                                 ui.alert(warning).warning();
                             }
@@ -695,6 +697,7 @@ impl Lens {
                                     });
                             }
                         });
+                        self.scroll.track(area);
                     }
                 }
             }
@@ -754,7 +757,13 @@ fn kind(path: &str) -> usize {
 }
 
 impl FileFilters {
-    fn show(&mut self, ui: &mut Ui<'_>, files: &[LargeFileItem], u: &Unit) -> Option<String> {
+    fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        files: &[LargeFileItem],
+        u: &Unit,
+        scroll: &mut crate::view::WorkspaceScroll,
+    ) -> Option<String> {
         let mut counts = std::collections::BTreeMap::new();
         for f in files {
             *counts.entry(f.bytes.as_str()).or_insert(0usize) += 1;
@@ -818,7 +827,7 @@ impl FileFilters {
                 }
                 let now = now_ms();
                 let mut hover_path: Option<String> = None;
-                ui.list(rows.len())
+                let area = ui.list(rows.len())
                     .fill()
                     .row_height(64.)
                     .scroll_smooth()
@@ -900,6 +909,7 @@ impl FileFilters {
                                 }
                             });
                     });
+                scroll.track(area);
                 if let Some(p) = hover_path {
                     theme::cursor_tooltip(ui, &p);
                 }

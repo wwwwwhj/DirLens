@@ -1,5 +1,5 @@
 use crate::{
-    Lens, Tab,
+    Lens, Section, Tab,
     inspector::{self, Action},
     theme::{self, Palette},
     tree::{Item, Load},
@@ -17,6 +17,19 @@ pub const SORTS: &[(Sort, &str)] = &[
     (Sort::Newest, "最近修改"),
     (Sort::Oldest, "最早修改"),
 ];
+
+// cpui 会释放本帧未渲染的滚动区域。只保留被设置页暂时遮住的工作区位置。
+#[derive(Default)]
+pub struct WorkspaceScroll {
+    areas: Vec<cpui::Response>,
+    saved: Vec<(cpui::Response, f32)>,
+}
+
+impl WorkspaceScroll {
+    pub fn track(&mut self, area: cpui::Response) {
+        self.areas.push(area);
+    }
+}
 
 enum RowMenu {
     Open(Option<i64>),
@@ -56,6 +69,12 @@ impl Lens {
         let t = ui.theme();
         let p = Palette::of(&t);
         let locked = self.busy();
+        // 定位完成后会自动打开标注编辑器，避免在设置页接管草稿。
+        let restoring_draft = self.pending
+            && self
+                .drafts
+                .iter()
+                .any(|draft| self.tree.filter.exact.as_ref() == Some(&draft.path));
         ui.row()
             .w_fill()
             .h(54)
@@ -91,7 +110,6 @@ impl Lens {
                     (Tab::Residue, "疑似残留"),
                     (Tab::Space, "空间分析"),
                     (Tab::History, "历史对比"),
-                    (Tab::Settings, "设置"),
                 ];
                 ui.row().disabled(locked).ml(4).children(|ui| {
                     if w < 1040. {
@@ -190,6 +208,20 @@ impl Lens {
                         self.panel = !self.panel;
                         self.selected(self.picked);
                     }
+                }
+                if ui
+                    .button("全局设置")
+                    .icon(Icon::Gear)
+                    .icon_only()
+                    .ghost()
+                    .tooltip("全局设置")
+                    .disabled(
+                        self.editor.is_some() || self.admin.confirm.is_some() || restoring_draft,
+                    )
+                    .clicked()
+                {
+                    ui.clear_focus();
+                    self.open_settings(Section::General);
                 }
             });
     }
@@ -714,6 +746,7 @@ impl Lens {
                 }
                 ui.request_repaint();
             }
+            self.scroll.track(list);
             if std::mem::take(&mut self.reveal) {
                 ui.scroll_to_row(&list, self.tree.selected);
             }
@@ -754,7 +787,9 @@ impl Lens {
                         }
                         ui.spacer();
                         if self.pending
-                            || self.picked && self.tree.entry().is_some() && self.inspection.is_none()
+                            || self.picked
+                                && self.tree.entry().is_some()
+                                && self.inspection.is_none()
                         {
                             ui.spinner();
                         }
@@ -764,17 +799,24 @@ impl Lens {
                     let editing = self.editor.is_some();
                     let locked = self.pending || self.job.is_some();
                     ui.key((&e.path, editing), |ui| {
-                        ui.scroll().fill().px(14).py(12).gap(12).children(|ui| {
-                            action = inspector::show(
-                                ui,
-                                e,
-                                s,
-                                self.inspection.as_ref(),
-                                &mut self.editor,
-                                locked,
-                                &self.prefs.unit,
-                            );
-                        });
+                        let (_, area) = ui
+                            .scroll()
+                            .fill()
+                            .px(14)
+                            .py(12)
+                            .gap(12)
+                            .children_with_response(|ui| {
+                                action = inspector::show(
+                                    ui,
+                                    e,
+                                    s,
+                                    self.inspection.as_ref(),
+                                    &mut self.editor,
+                                    locked,
+                                    &self.prefs.unit,
+                                );
+                            });
+                        self.scroll.track(area);
                     });
                 } else {
                     ui.empty("未选择项目")
@@ -795,119 +837,134 @@ impl Lens {
         }
     }
 
+    fn workspace(&mut self, ui: &mut Ui<'_>, w: f32, h: f32) {
+        let p = Palette::of(&ui.theme());
+        let enter = theme::enter_progress(ui, self.tab_at, 0.14);
+        self.header(ui, w);
+        ui.separator();
+        ui.column()
+            .fill()
+            .gap(0)
+            .opacity(0.84 + 0.16 * enter)
+            .translate(0.0, (1.0 - enter) * 4.0)
+            .children(|ui| {
+                if self.tab.list() {
+                    if self.tab == Tab::Tree {
+                        self.toolbar(ui, w);
+                    } else {
+                        self.category_bar(ui, w);
+                    }
+                    if let Some(j) = &self.job {
+                        ui.row()
+                            .w_fill()
+                            .h(36)
+                            .px(16)
+                            .gap(14)
+                            .bg(p.header)
+                            .children(|ui| {
+                                let name = match j.state {
+                                    "publishing" => "正在发布快照",
+                                    "cancelling" => "取消中",
+                                    _ => match j.kind {
+                                        "software" => "刷新软件登记",
+                                        "rollup" => "补算大小",
+                                        "reclassify" => "重新识别",
+                                        _ => "正在采集",
+                                    },
+                                };
+                                ui.spinner();
+                                ui.text(name).font_semibold();
+                                ui.progress(
+                                    j.listed_total
+                                        .filter(|v| *v > 0)
+                                        .map(|q| (j.downloaded as f64 / q as f64).min(1.)),
+                                )
+                                .w_fill();
+                                ui.text(format_args!(
+                                    "{} / {}",
+                                    count(j.downloaded),
+                                    j.listed_total.map(count).unwrap_or_else(|| "--".into())
+                                ))
+                                .tabular_nums(true)
+                                .text_sm()
+                                .muted();
+                            });
+                        ui.separator();
+                    }
+                    if self.tab == Tab::Dev && self.analysis.projects.is_some() {
+                        self.projects_view(ui);
+                    } else {
+                        let two_row_bar = (self.tab == Tab::Tree && w < 1140.)
+                            || (self.tab != Tab::Tree && w < 1080.);
+                        let header_h = if two_row_bar { 240. } else { 198. };
+                        self.keys(
+                            ui,
+                            ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
+                        );
+                        let open = ui.spring_with(
+                            "inspector_panel",
+                            if self.panel { 1.0 } else { 0.0 },
+                            theme::spring_panel(),
+                        );
+                        if self.panel && open > 0.99 {
+                            let pw = self.panel_width;
+                            let mut panel_w = pw;
+                            ui.resizable(&mut panel_w)
+                                .size_second()
+                                .min(300)
+                                .max(520)
+                                .min_rest(380)
+                                .first(|ui| self.grid(ui, (w - pw).max(320.)))
+                                .second(|ui| self.details(ui, pw));
+                            self.panel_width = panel_w;
+                        } else if !self.panel && open <= 0.01 {
+                            self.grid(ui, w);
+                        } else {
+                            let pane = (self.panel_width * open).max(1.);
+                            ui.row().fill().gap(0).children(|ui| {
+                                ui.column()
+                                    .fill()
+                                    .gap(0)
+                                    .children(|ui| self.grid(ui, (w - pane).max(320.)));
+                                ui.vertical_separator();
+                                ui.column()
+                                    .w(pane)
+                                    .h_fill()
+                                    .overflow_hidden()
+                                    .opacity(open.clamp(0., 1.))
+                                    .children(|ui| self.details(ui, self.panel_width));
+                            });
+                        }
+                    }
+                } else {
+                    ui.key(self.tab as u8, |ui| match self.tab {
+                        Tab::Space => self.space_view(ui, w),
+                        Tab::History => self.history_view(ui, w),
+                        Tab::Residue => self.residue_view(ui),
+                        Tab::Software => self.catalog_view(ui, w),
+                        Tab::Tree | Tab::Dev | Tab::Junk => unreachable!(),
+                    });
+                }
+            });
+    }
+
     pub fn draw(&mut self, ui: &mut Ui<'_>) {
         let (w, h) = ui.window_size();
         let t = ui.theme();
         let p = Palette::of(&t);
-        let enter = theme::enter_progress(ui, self.tab_at, 0.14);
         ui.column().fill().gap(0).bg(p.canvas).children(|ui| {
-            self.header(ui, w);
-            ui.separator();
-            ui.column()
-                .fill()
-                .gap(0)
-                .opacity(0.84 + 0.16 * enter)
-                .translate(0.0, (1.0 - enter) * 4.0)
-                .children(|ui| {
-                    if self.tab.list() {
-                        if self.tab == Tab::Tree {
-                            self.toolbar(ui, w);
-                        } else {
-                            self.category_bar(ui, w);
-                        }
-                        if let Some(j) = &self.job {
-                            ui.row()
-                                .w_fill()
-                                .h(36)
-                                .px(16)
-                                .gap(14)
-                                .bg(p.header)
-                                .children(|ui| {
-                                    let name = match j.state {
-                                        "publishing" => "正在发布快照",
-                                        "cancelling" => "取消中",
-                                        _ => match j.kind {
-                                            "software" => "刷新软件登记",
-                                            "rollup" => "补算大小",
-                                            "reclassify" => "重新识别",
-                                            _ => "正在采集",
-                                        },
-                                    };
-                                    ui.spinner();
-                                    ui.text(name).font_semibold();
-                                    ui.progress(
-                                        j.listed_total
-                                            .filter(|v| *v > 0)
-                                            .map(|q| (j.downloaded as f64 / q as f64).min(1.)),
-                                    )
-                                    .w_fill();
-                                    ui.text(format_args!(
-                                        "{} / {}",
-                                        count(j.downloaded),
-                                        j.listed_total.map(count).unwrap_or_else(|| "--".into())
-                                    ))
-                                    .tabular_nums(true)
-                                    .text_sm()
-                                    .muted();
-                                });
-                            ui.separator();
-                        }
-                        if self.tab == Tab::Dev && self.analysis.projects.is_some() {
-                            self.projects_view(ui);
-                        } else {
-                            let two_row_bar = (self.tab == Tab::Tree && w < 1140.)
-                                || (self.tab != Tab::Tree && w < 1080.);
-                            let header_h = if two_row_bar { 240. } else { 198. };
-                            self.keys(
-                                ui,
-                                ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
-                            );
-                            let open = ui.spring_with(
-                                "inspector_panel",
-                                if self.panel { 1.0 } else { 0.0 },
-                                theme::spring_panel(),
-                            );
-                            if self.panel && open > 0.99 {
-                                let pw = self.panel_width;
-                                let mut panel_w = pw;
-                                ui.resizable(&mut panel_w)
-                                    .size_second()
-                                    .min(300)
-                                    .max(520)
-                                    .min_rest(380)
-                                    .first(|ui| self.grid(ui, (w - pw).max(320.)))
-                                    .second(|ui| self.details(ui, pw));
-                                self.panel_width = panel_w;
-                            } else if !self.panel && open <= 0.01 {
-                                self.grid(ui, w);
-                            } else {
-                                let pane = (self.panel_width * open).max(1.);
-                                ui.row().fill().gap(0).children(|ui| {
-                                    ui.column()
-                                        .fill()
-                                        .gap(0)
-                                        .children(|ui| self.grid(ui, (w - pane).max(320.)));
-                                    ui.vertical_separator();
-                                    ui.column()
-                                        .w(pane)
-                                        .h_fill()
-                                        .overflow_hidden()
-                                        .opacity(open.clamp(0., 1.))
-                                        .children(|ui| self.details(ui, self.panel_width));
-                                });
-                            }
-                        }
-                    } else {
-                        ui.key(self.tab as u8, |ui| match self.tab {
-                            Tab::Space => self.space_view(ui, w),
-                            Tab::History => self.history_view(ui, w),
-                            Tab::Settings => self.admin_view(ui, w),
-                            Tab::Residue => self.residue_view(ui),
-                            Tab::Software => self.catalog_view(ui, w),
-                            Tab::Tree | Tab::Dev | Tab::Junk => unreachable!(),
-                        });
-                    }
-                });
+            if let Some(section) = self.admin.section {
+                for area in self.scroll.areas.drain(..) {
+                    self.scroll.saved.push((area, ui.scroll_offset(&area)));
+                }
+                ui.key("settings", |ui| self.admin_view(ui, w, section));
+            } else {
+                self.scroll.areas.clear();
+                self.workspace(ui, w, h);
+                for (area, offset) in self.scroll.saved.drain(..) {
+                    ui.set_scroll_offset(&area, offset);
+                }
+            }
             ui.separator();
             ui.row()
                 .w_fill()
@@ -927,7 +984,11 @@ impl Lens {
                                 pr.version.as_deref().unwrap_or(""),
                                 provider(pr.state)
                             ))
-                            .text_color(if ready { t.foreground } else { t.danger });
+                            .text_color(if ready {
+                                t.foreground
+                            } else {
+                                t.danger
+                            });
                         });
                     }
                     if self.pending {
@@ -938,14 +999,17 @@ impl Lens {
                             .w_fill()
                             .truncate()
                             .tooltip(&self.notice);
-                    } else if let Some(e) =
-                        self.tree.entry().filter(|_| self.tab.list() && self.picked)
+                    } else if let Some(e) = self
+                        .tree
+                        .entry()
+                        .filter(|_| self.admin.section.is_none() && self.tab.list() && self.picked)
                     {
                         ui.text(&e.path).w_fill().truncate();
                     } else {
                         ui.spacer();
                     }
                     if let Some(s) = &self.snap
+                        && self.admin.section.is_none()
                         && self.tab.list()
                     {
                         let (mut dirs, mut files) = (0usize, 0usize);
@@ -976,7 +1040,10 @@ impl Lens {
                     }
                 });
         });
-        self.sidebar(ui);
+        if self.admin.section.is_none() {
+            self.sidebar(ui);
+        }
+        self.confirm_dialog(ui);
         self.install_dialog(ui);
         ui.set_toast_position(ToastPosition::BottomRight);
         ui.set_toast_insets(cpui::Edges {

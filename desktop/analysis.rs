@@ -156,7 +156,9 @@ impl Lens {
                     self.send(Work::Software)
                 }
                 Tab::Space if self.current() => self.space_request(false),
-                Tab::History if self.history.result.is_none() => self.compare(),
+                Tab::History if !self.history.manage && self.history.result.is_none() => {
+                    self.compare()
+                }
                 Tab::Residue if self.current() && self.analysis.report.is_none() => {
                     let choices = self.residue_options();
                     self.analysis.base = choices
@@ -165,7 +167,6 @@ impl Lens {
                         .map_or(0, |e| e.0);
                     self.check_residue(false);
                 }
-                Tab::Settings => self.admin.section = 0,
                 _ => {}
             }
         }
@@ -299,7 +300,7 @@ impl Lens {
                             .icon(cpui::IconName::Check)
                             .description("本次没有符合条件的软件。");
                     } else {
-                        ui.list(report.rows.len())
+                        let area = ui.list(report.rows.len())
                             .fill()
                             .row_height(46.)
                             .scroll_smooth()
@@ -339,6 +340,7 @@ impl Lens {
                                         }
                                     });
                             });
+                        self.scroll.track(area);
                     }
                 });
         });
@@ -528,7 +530,7 @@ impl Lens {
                     }
                     let size = |row: &serde_json::Value| row["bytes"].as_str()?.parse::<f64>().ok();
                     let peak = projects.first().and_then(size).unwrap_or(0.).max(1.);
-                    ui.list(projects.len())
+                    let area = ui.list(projects.len())
                         .fill()
                         .row_height(46.)
                         .scroll_smooth()
@@ -581,6 +583,7 @@ impl Lens {
                                     }
                                 });
                         });
+                    self.scroll.track(area);
                 });
         });
         if let Some(p) = path {

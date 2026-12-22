@@ -12,6 +12,7 @@ mod maintenance;
 mod preferences;
 mod space;
 mod theme;
+use admin::Section;
 use dir_lens::settings::AppSettings;
 use theme::style;
 
@@ -24,7 +25,6 @@ enum Tab {
     Residue,
     Space,
     History,
-    Settings,
 }
 
 mod tree;
@@ -73,6 +73,7 @@ struct Lens {
     search: String,
     focus: Option<String>,
     tab: Tab,
+    scroll: view::WorkspaceScroll,
     browse: browse::Browse,
     drafts: Vec<maintenance::Draft>,
     admin: admin::Admin,
@@ -80,7 +81,7 @@ struct Lens {
     space: space::Space,
     history: history::History,
     prefs: AppSettings,
-    dirty: bool,
+    preferences_loaded: bool,
     appearance: Option<Appearance>,
     reveal: bool,
     panel: bool,
@@ -120,6 +121,7 @@ impl Lens {
             search: String::new(),
             focus: None,
             tab: Tab::Tree,
+            scroll: Default::default(),
             browse: Default::default(),
             drafts: vec![],
             admin: Default::default(),
@@ -127,7 +129,7 @@ impl Lens {
             space: Default::default(),
             history: Default::default(),
             prefs: Default::default(),
-            dirty: false,
+            preferences_loaded: false,
             appearance: None,
             reveal: false,
             panel: true,
@@ -148,7 +150,7 @@ impl Lens {
             || self.editor.is_some()
             || self.admin.confirm.is_some()
             || self.failed
-            || self.dirty
+            || self.settings_dirty()
     }
     fn ready(&self) -> bool {
         self.provider
@@ -246,10 +248,10 @@ impl Lens {
     }
 
     fn refresh(&mut self, preview: Option<i64>) {
-        // 确认框由设置页处理，后台刷新切走页面会让 Esc 和取消按钮失效。
-        if self.admin.confirm.is_none() {
-            self.tab = Tab::Tree;
-        }
+        // 后台刷新只重置分析视图，不能切走设置页，否则确认框的 Esc 和取消按钮会失效。
+        self.tab = Tab::Tree;
+        self.scroll = Default::default();
+        self.tree.filter.sort = self.prefs.default_sort.clone();
         self.space = Default::default();
         self.analysis = Default::default();
         self.history = Default::default();
@@ -343,22 +345,30 @@ impl Lens {
                 self.analysis.report = Some(r);
             }
             Event::Preferences(p) => {
-                if self.dirty {
+                self.pending = false;
+                let initial = !self.preferences_loaded;
+                if !initial {
                     self.notify("设置已更新", Tone::Success);
                 }
-                self.dirty = false;
                 self.appearance = Some(match p.theme {
                     dir_lens::settings::Theme::Light => Appearance::Light,
                     dir_lens::settings::Theme::Dark => Appearance::Dark,
                     dir_lens::settings::Theme::System => Appearance::System,
                 });
-                self.panel = p.inspector_open;
-                self.tree.filter.sort = p.default_sort.clone();
+                if initial || self.prefs.inspector_open != p.inspector_open {
+                    self.panel = p.inspector_open;
+                    if self.panel && self.picked {
+                        self.inspect_selection(false);
+                    }
+                }
                 self.prefs = p;
-                self.refresh(None);
+                self.admin.form = self.prefs.clone();
+                if initial {
+                    self.preferences_loaded = true;
+                    self.refresh(None);
+                }
             }
             Event::History(all) => {
-                self.admin.snapshots = all.clone();
                 self.history.set(all);
             }
             Event::PathTrend(path, points) => {
@@ -385,8 +395,8 @@ impl Lens {
                 self.pending = false;
                 self.space.groups = Some(g);
             }
-            Event::Connection(p, drives, path) => {
-                if self.tab == Tab::Settings {
+            Event::Connection(p, drives, path, diagnosis) => {
+                if diagnosis {
                     self.pending = false;
                 }
                 self.client.path = path;
@@ -501,20 +511,17 @@ impl Lens {
                 self.space = Default::default();
                 self.analysis = Default::default();
                 self.history.revise(&s);
-                if let Some(old) = self.admin.snapshots.iter_mut().find(|old| old.id == s.id) {
-                    *old = s.clone();
-                }
                 self.snap = Some(s);
                 self.selected(true);
                 self.notify("本地标注已保存", Tone::Success);
             }
             Event::RuleSaved => {
-                self.admin.rules = None;
                 self.editor = None;
                 self.pending = false;
-                if self.tab == Tab::Settings {
-                    self.send(Work::Admin(admin::Request::List));
+                if self.admin.section.is_some() {
+                    self.reload_rules();
                 } else {
+                    self.admin.rules = None;
                     self.selected(true);
                 }
                 self.notify("解释已保存，可点「重新识别」更新快照", Tone::Success);
@@ -554,7 +561,7 @@ impl App for Lens {
                 || self.job.is_some()
                 || self.pending
                 || !self.expanding.is_empty()
-                || self.dirty)
+                || self.settings_dirty())
         {
             self.notice = "请先完成或取消当前任务和编辑，再关闭窗口。".into();
             false

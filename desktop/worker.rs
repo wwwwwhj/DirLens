@@ -72,7 +72,7 @@ pub enum Event {
     Software(Box<crate::catalog::CatalogView>),
     PathTrend(String, Vec<(String, Option<String>)>),
     Compared(growth::Comparison),
-    Connection(ProviderStatus, Vec<DriveInfo>, Option<PathBuf>),
+    Connection(ProviderStatus, Vec<DriveInfo>, Option<PathBuf>, bool),
     Probe(ProviderStatus),
     ClientProgress(u8),
     Client(Result<crate::client::Reply>),
@@ -191,14 +191,14 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
             let _ = prefetch.catalog();
         });
     }
-    let connection = || {
+    let connection = |diagnosis| {
         let provider = svc.provider();
         let path = if fixture {
             None
         } else {
             crate::client::detect(&svc)
         };
-        Event::Connection(provider, svc.drives(), path)
+        Event::Connection(provider, svc.drives(), path, diagnosis)
     };
     let mut snapshot: Option<Snapshot> = None;
     let mut summary_cache: Option<(i64, u32, db::Summary)> = None;
@@ -276,7 +276,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         fixture,
                     )?)
                 }
-                Work::Diagnose => connection(),
+                Work::Diagnose => connection(true),
                 Work::Probe => Event::Probe(svc.provider()),
                 Work::Client(request) => Event::Client(crate::client::handle(&svc, request, |n| {
                     notify(Event::ClientProgress(n));
@@ -358,7 +358,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                 Work::Insights => Event::Insights(Box::new(svc.storage_insights(current()?.id)?)),
                 Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
-                        notify(connection());
+                        notify(connection(false));
                     }
                     let all = svc.snapshots(scope)?;
                     snapshot = all

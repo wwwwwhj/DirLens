@@ -265,7 +265,7 @@ impl Lens {
                         }
                         ui.separator();
                         ui.switch(&mut self.browse.compact, "紧凑行高");
-                        settings = ui.button("显示设置与连接诊断").w_fill().clicked();
+                        settings = ui.button("全局设置").w_fill().clicked();
                         if ui.button("收起侧栏").w_fill().ghost().clicked() {
                             ui.close_dialog("navigation");
                         }
@@ -289,7 +289,7 @@ impl Lens {
             self.tree.filter.quick = q;
             self.load(Load::Root);
         } else if settings {
-            self.navigate(Tab::Settings);
+            self.open_settings(crate::Section::General);
         }
     }
 

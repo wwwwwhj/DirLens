@@ -1,5 +1,5 @@
 use crate::{
-    Editor, Lens, Task, Work, inspector,
+    AppSettings, Editor, Lens, Work, inspector,
     theme::{self, Palette},
     zh::*,
 };
@@ -55,11 +55,20 @@ pub enum Confirm {
     Import(String, usize, bool),
     Migrate(DataDirProposal),
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    General,
+    Rules,
+    Storage,
+    Connection,
+    Maintenance,
+}
+
 #[derive(Default)]
 pub struct Admin {
-    pub snapshots: Vec<Snapshot>,
+    pub form: AppSettings,
     full: Option<serde_json::Value>,
-    pub section: u8,
+    pub section: Option<Section>,
     pub confirm: Option<Confirm>,
     pub rules: Option<RuleBook>,
     builtin: bool,
@@ -189,11 +198,23 @@ fn editor(rule: CustomRule) -> Editor {
 }
 
 impl Lens {
+    pub fn reload_rules(&mut self) {
+        self.admin.rules = None;
+        if self.picked && self.panel {
+            self.inspect_selection(false);
+        }
+        self.send(Work::Admin(Request::List));
+    }
+
     pub fn admin_reply(&mut self, r: Reply) {
         match r {
             Reply::Refresh => {
                 self.notice = "快照已更新".into();
                 self.refresh(None);
+                if self.admin.section.is_none() {
+                    self.tab = crate::Tab::History;
+                    self.history.manage = true;
+                }
             }
             Reply::Status(data) => {
                 self.admin.data = Some(data);
@@ -204,19 +225,23 @@ impl Lens {
                 self.admin.outcome = None;
             }
             Reply::Changed(msg) => {
-                self.notice = format!("{msg} · 可重新识别当前快照");
-                self.admin.rules = None;
-                self.send(Work::Admin(Request::List));
+                self.notice = format!("{msg} · 可在目录树中重新识别当前快照");
+                self.reload_rules();
             }
             Reply::Message(msg) => self.notice = msg,
             Reply::Test(a) => self.admin.outcome = Some(a),
             Reply::Import(json, n) => self.admin.confirm = Some(Confirm::Import(json, n, false)),
         }
     }
-    pub fn admin_view(&mut self, ui: &mut Ui<'_>, w: f32) {
-        let t = ui.theme();
-        let p = Palette::of(&t);
-        let locked = self.busy();
+    pub fn admin_view(&mut self, ui: &mut Ui<'_>, w: f32, section: Section) {
+        let p = Palette::of(&ui.theme());
+        let locked = self.pending
+            || self.editor.is_some()
+            || self.admin.confirm.is_some()
+            || self.admin.full.is_some()
+            || ui.is_dialog_open("everything_install")
+            || self.settings_dirty();
+        let mut next = section;
         ui.row()
             .w_fill()
             .h(50)
@@ -224,44 +249,63 @@ impl Lens {
             .gap(12)
             .bg(p.toolbar)
             .children(|ui| {
+                if ui
+                    .button("返回")
+                    .icon(Icon::ArrowLeft)
+                    .ghost()
+                    .disabled(locked)
+                    .clicked()
+                    || (!locked
+                        && (ui.back_pressed()
+                            || ui.shortcut_pressed(cpui::Shortcut::new(cpui::Key::Left).alt())))
+                {
+                    ui.clear_focus();
+                    self.admin.section = None;
+                }
+                ui.text("全局设置").text_size(15).font_semibold();
                 ui.row().disabled(locked).children(|ui| {
-                    if ui.segmented(&mut self.admin.section).children(|g| {
-                        g.item(0, "常规设置");
-                        g.item(1, "软件解释");
-                        g.item(2, "数据目录");
-                        g.item(3, "快照与草稿");
-                    }) {
-                        self.notice.clear();
-                        self.admin.full = None;
-                        match self.admin.section {
-                            1 => self.send(Work::Admin(Request::List)),
-                            2 => self.send(Work::Admin(Request::Status)),
-                            _ => {}
-                        }
-                    }
+                    ui.segmented(&mut next).children(|g| {
+                        g.item(Section::General, "常规设置");
+                        g.item(Section::Rules, "软件解释");
+                        g.item(Section::Storage, "数据目录");
+                        g.item(Section::Connection, "连接与诊断");
+                        g.item(Section::Maintenance, "数据维护");
+                    });
                 });
                 ui.spacer();
-                if self.admin.section == 1
-                    && self.current()
-                    && ui
-                        .button("重新识别当前快照")
-                        .small()
-                        .disabled(locked)
-                        .clicked()
-                {
-                    self.task(Task::Reclassify);
+                if self.job.is_some() {
+                    ui.spinner();
+                    ui.text("后台任务进行中").text_sm().muted();
                 }
             });
         ui.separator();
         let mut request = None;
-        // 始终保留底层页面渲染，将确认框、规则编辑器与规则全文升级为原生带遮罩动效弹窗/抽屉。
-        match self.admin.section {
-            0 => self.settings_view(ui, w),
-            1 => self.rule_view(ui, &mut request, w),
-            2 => self.storage_view(ui, &mut request, w),
-            _ => self.maintenance_view(ui, w),
+        if next != section {
+            ui.clear_focus();
+            self.open_settings(next);
+            self.notice.clear();
+            request = match next {
+                Section::Rules => Some(Request::List),
+                Section::Storage => Some(Request::Status),
+                _ => None,
+            };
         }
+        // 始终保留底层页面渲染，将确认框、规则编辑器与规则全文升级为原生带遮罩动效弹窗/抽屉。
+        ui.key(next, |ui| match next {
+            Section::General => self.settings_view(ui, w),
+            Section::Rules => self.rule_view(ui, &mut request, w),
+            Section::Storage => self.storage_view(ui, &mut request, w),
+            Section::Connection => self.connection_view(ui, w),
+            Section::Maintenance => self.maintenance_view(ui, w),
+        });
+        if let Some(r) = request {
+            self.notice.clear();
+            self.send(Work::Admin(r));
+        }
+        self.rule_dialogs(ui);
+    }
 
+    pub fn confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         // 1. 确认弹窗（破坏性用 alert_dialog，表单/多行信息用 dialog）
         if self.admin.confirm.is_some() && !ui.is_dialog_open("admin_confirm") {
             ui.open_dialog("admin_confirm");
@@ -302,7 +346,9 @@ impl Lens {
                 Confirm::Delete(_, title) => {
                     confirmed = ui
                         .alert_dialog("admin_confirm", "删除自定义规则")
-                        .description(format!("{title} · 删除后无法撤销。请先确认已导出需要的备份。"))
+                        .description(format!(
+                            "{title} · 删除后无法撤销。请先确认已导出需要的备份。"
+                        ))
                         .cancel("取消")
                         .confirm("确认删除")
                         .danger()
@@ -367,7 +413,7 @@ impl Lens {
             } else if confirmed {
                 ui.close_dialog("admin_confirm");
                 if let Some(c) = self.admin.confirm.take() {
-                    request = Some(match c {
+                    let request = match c {
                         Confirm::Discard(i) => {
                             self.drafts.remove(i);
                             return;
@@ -379,11 +425,15 @@ impl Lens {
                         Confirm::Migrate(prop) => {
                             Request::Schedule((!prop.is_default).then_some(prop.target_path))
                         }
-                    });
+                    };
+                    self.notice.clear();
+                    self.send(Work::Admin(request));
                 }
             }
         }
+    }
 
+    fn rule_dialogs(&mut self, ui: &mut Ui<'_>) {
         // 2. 规则编辑器右侧抽屉
         if self.editor.is_some() && !ui.is_dialog_open("rule_editor") {
             ui.open_dialog("rule_editor");
@@ -486,11 +536,6 @@ impl Lens {
                 self.admin.full = None;
             }
         }
-
-        if let Some(r) = request {
-            self.notice.clear();
-            self.send(Work::Admin(r));
-        }
     }
 
     fn storage_view(&mut self, ui: &mut Ui<'_>, request: &mut Option<Request>, w: f32) {
@@ -562,7 +607,7 @@ impl Lens {
                                 if ui
                                     .button("重启并迁移")
                                     .primary()
-                                    .disabled(self.pending || !self.drafts.is_empty())
+                                    .disabled(self.busy() || !self.drafts.is_empty())
                                     .tooltip("请先处理标注草稿")
                                     .clicked()
                                 {
@@ -570,7 +615,7 @@ impl Lens {
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
                                     ui.quit();
                                 }
-                                if ui.button("取消迁移计划").disabled(self.pending).clicked() {
+                                if ui.button("取消迁移计划").disabled(self.busy()).clicked() {
                                     *request = Some(Request::Cancel);
                                 }
                             });
@@ -580,7 +625,7 @@ impl Lens {
                                 .muted();
                             ui.row()
                                 .gap(12)
-                                .disabled(self.pending || d.is_fallback)
+                                .disabled(self.busy() || d.is_fallback)
                                 .children(|ui| {
                                     if ui.button("选择文件夹").primary().clicked() {
                                         *request = Some(Request::PickFolder);
@@ -600,6 +645,7 @@ impl Lens {
         let t = ui.theme();
         let p = Palette::of(&t);
         let mut toggle = None;
+        let read_only = self.job.is_some() || self.failed;
         let a = &mut self.admin;
         ui.column()
             .fill()
@@ -619,12 +665,18 @@ impl Lens {
                         .w_fill()
                         .placeholder("筛选名称、路径或说明")
                         .max_length(120);
-                    if ui.button("新建规则").icon(Icon::Plus).primary().clicked() {
+                    if ui
+                        .button("新建规则")
+                        .icon(Icon::Plus)
+                        .primary()
+                        .disabled(read_only)
+                        .clicked()
+                    {
                         self.editor = Some(editor(blank()));
                         a.builtin = false;
                         a.filter.clear();
                     }
-                    if ui.button("导入").clicked() {
+                    if ui.button("导入").disabled(read_only).clicked() {
                         *request = Some(Request::PickImport);
                     }
                     if ui
@@ -682,7 +734,10 @@ impl Lens {
                                 );
                                 theme::pill(
                                     ui,
-                                    format!("风险 {}", label(RISK_LEVEL, v.classification.risk_level)),
+                                    format!(
+                                        "风险 {}",
+                                        label(RISK_LEVEL, v.classification.risk_level)
+                                    ),
                                     p.risk(v.classification.risk_level),
                                 );
                             });
@@ -789,7 +844,7 @@ impl Lens {
                         })
                         .collect();
                     ui.text(format!(
-                        "自定义规则 · {} 项 · 保存后可重新识别当前快照",
+                        "自定义规则 · {} 项 · 保存后可在目录树中重新识别当前快照",
                         rows.len()
                     ))
                     .text_sm()
@@ -858,7 +913,12 @@ impl Lens {
                                                 );
                                             }
                                             if ui
-                                                .button(if rule.enabled { "停用" } else { "启用" })
+                                                .button(if rule.enabled {
+                                                    "停用"
+                                                } else {
+                                                    "启用"
+                                                })
+                                                .disabled(read_only)
                                                 .small()
                                                 .clicked()
                                             {
@@ -866,10 +926,21 @@ impl Lens {
                                                 r.enabled = !r.enabled;
                                                 toggle = Some(r);
                                             }
-                                            if ui.button("编辑").small().clicked() {
+                                            if ui
+                                                .button("编辑")
+                                                .small()
+                                                .disabled(read_only)
+                                                .clicked()
+                                            {
                                                 self.editor = Some(editor(rule.clone()));
                                             }
-                                            if ui.button("删除").small().danger().clicked() {
+                                            if ui
+                                                .button("删除")
+                                                .small()
+                                                .danger()
+                                                .disabled(read_only)
+                                                .clicked()
+                                            {
                                                 a.confirm = Some(Confirm::Delete(
                                                     rule.id.clone(),
                                                     rule.software_name.clone(),

@@ -12,6 +12,8 @@ use dir_lens::{
 
 #[derive(Default)]
 pub struct History {
+    pub all: Vec<Snapshot>,
+    pub manage: bool,
     pub snapshots: Vec<Snapshot>,
     pub result: Option<Comparison>,
     before: i64,
@@ -56,6 +58,7 @@ fn delta(value: Option<i128>, u: &Unit) -> String {
 }
 impl History {
     pub fn set(&mut self, mut all: Vec<Snapshot>) {
+        self.all = all.clone();
         all.retain(|s| s.state == "complete" && !s.volume_id.is_empty());
         all.sort_by_key(|s| std::cmp::Reverse(s.id));
         self.snapshots = all;
@@ -80,6 +83,9 @@ impl History {
     }
     pub fn revise(&mut self, s: &Snapshot) {
         if let Some(old) = self.snapshots.iter_mut().find(|v| v.id == s.id) {
+            *old = s.clone();
+        }
+        if let Some(old) = self.all.iter_mut().find(|old| old.id == s.id) {
             *old = s.clone();
         }
         self.result = None;
@@ -128,6 +134,10 @@ impl Lens {
         }
     }
     pub fn history_view(&mut self, ui: &mut Ui<'_>, w: f32) {
+        if self.history.manage {
+            self.snapshot_view(ui, w);
+            return;
+        }
         let t = ui.theme();
         let p = Palette::of(&t);
         let h = &mut self.history;
@@ -138,6 +148,9 @@ impl Lens {
                 ui.heading("历史快照对比");
                 theme::pill(ui, format!("{} 份完整快照", h.snapshots.len()), p.neutral);
                 ui.spacer();
+                if ui.button("快照管理").disabled(self.pending).clicked() {
+                    h.manage = true;
+                }
                 if h.after != 0 {
                     let input = ui
                         .text_input(&mut h.term)
@@ -276,7 +289,7 @@ impl Lens {
                     .filter(|s| s.source == b.source && s.volume_id == b.volume_id && s.scope == b.scope)
                     .map(|s| (format!("#{}  {}", s.id, date(Some(s.started as i64))), s.volume_used_bytes.clone()))
                     .collect();
-                crate::charts::trend(ui, &points, u);
+                crate::charts::trend(ui, &points, u, &mut self.scroll);
             }
             let rows = match h.group {
                 0 => &r.directory_growth,
@@ -322,7 +335,7 @@ impl Lens {
                             .icon(cpui::IconName::Check)
                             .description("请检查上方大小覆盖情况，必要时补算后再采集。");
                     } else {
-                        ui.list(rows.len())
+                        let area = ui.list(rows.len())
                             .row_height(42.)
                             .fill()
                             .scroll_smooth()
@@ -377,6 +390,7 @@ impl Lens {
                                         });
                                     });
                             });
+                        self.scroll.track(area);
                     }
                 });
             ui.text("每组最多显示 50 项。搜索只筛选排行，净变化按可比目录去重计算。仅一次可见可能源于索引变化。")
