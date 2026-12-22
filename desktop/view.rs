@@ -1,12 +1,13 @@
 use crate::{
     Lens, Tab,
     inspector::{self, Action},
+    theme::{self, Palette},
     tree::{Item, Load},
     worker::{Task, Work},
     zh::*,
 };
-use cpui::{Appearance, IconName as Icon, Key, Ui};
-use dir_lens::{db::Sort, model::RiskLevel};
+use cpui::{Appearance, IconName as Icon, Key, ToastPosition, Tone, Ui};
+use dir_lens::db::Sort;
 
 pub const SORTS: &[(Sort, &str)] = &[
     (Sort::Largest, "占用从大到小"),
@@ -17,8 +18,16 @@ pub const SORTS: &[(Sort, &str)] = &[
     (Sort::Oldest, "最早修改"),
 ];
 
+enum RowMenu {
+    Open(Option<i64>),
+    Focus(i64, String),
+    Copy(String),
+    Check,
+    Note,
+}
+
 impl Lens {
-    fn search_bar(&mut self, ui: &mut Ui<'_>) {
+    pub fn search_bar(&mut self, ui: &mut Ui<'_>) {
         let blocked = self.busy() || self.snap.is_none();
         let input = ui
             .text_input(&mut self.search)
@@ -28,7 +37,8 @@ impl Lens {
             .max_length(256)
             .disabled(blocked)
             .response();
-        if (ui.button("搜索").disabled(blocked).clicked() || input.submitted()) && !blocked {
+        if (ui.button("搜索").small().disabled(blocked).clicked() || input.submitted()) && !blocked
+        {
             ui.clear_focus();
             self.remember();
             self.tree.filter.root = None;
@@ -41,27 +51,38 @@ impl Lens {
             self.load(Load::Root);
         }
     }
+
     fn header(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
-        ui.row().w_fill().h(62).px(16).gap(8).children(|ui| {
-            if ui
-                .button("浏览侧栏")
-                .icon(Icon::ListTree)
-                .icon_only()
-                .ghost()
-                .tooltip("驱动器、分类与显示选项")
-                .disabled(self.busy())
-                .clicked()
-            {
-                ui.open_dialog("navigation");
-                if self.current() && self.analysis.summary.is_none() {
-                    self.send(Work::Classify);
+        let p = Palette::of(&t);
+        let locked = self.busy();
+        ui.row()
+            .w_fill()
+            .h(54)
+            .px(14)
+            .gap(8)
+            .bg(p.header)
+            .children(|ui| {
+                // 保持左上角首个图标按钮覆盖 (31., 31.)，兼容既有交互测试。
+                if ui
+                    .button("浏览侧栏")
+                    .icon(Icon::ListTree)
+                    .icon_only()
+                    .ghost()
+                    .tooltip("驱动器、分类与显示选项")
+                    .disabled(locked)
+                    .clicked()
+                {
+                    ui.open_dialog("navigation");
+                    if self.current() && self.analysis.summary.is_none() {
+                        self.send(Work::Classify);
+                    }
                 }
-            }
-            ui.heading("目录镜").w(66);
-            let locked = self.busy();
-            let mut tab = self.tab;
-            ui.row().disabled(locked).children(|ui| {
+                ui.row().gap(6).children(|ui| {
+                    ui.icon(Icon::HardDrive).size(18).text_color(p.accent_fg);
+                    ui.text("目录镜").text_size(15).font_semibold();
+                });
+                let mut tab = self.tab;
                 let items = [
                     (Tab::Tree, "目录树"),
                     (Tab::Junk, "垃圾与缓存"),
@@ -72,122 +93,105 @@ impl Lens {
                     (Tab::History, "历史对比"),
                     (Tab::Settings, "设置"),
                 ];
-                if w < 1380. {
-                    ui.select(&mut tab, &items).w(136);
-                } else {
-                    ui.segmented(&mut tab).children(|g| {
-                        for (value, name) in items {
-                            g.item(value, name);
-                        }
-                    });
-                }
-            });
-            if !locked {
-                for (k, value) in [
-                    (Key::F1, Tab::Tree),
-                    (Key::F2, Tab::Space),
-                    (Key::F3, Tab::History),
-                    (Key::F4, Tab::Settings),
-                    (Key::F7, Tab::Junk),
-                    (Key::F10, Tab::Software),
-                    (Key::F8, Tab::Dev),
-                    (Key::F9, Tab::Residue),
-                ] {
-                    if ui.key_pressed(k) {
-                        tab = value;
+                ui.row().disabled(locked).ml(4).children(|ui| {
+                    if w < 1040. {
+                        ui.select(&mut tab, &items).w(128);
+                    } else {
+                        ui.tabs(&mut tab, &items).line();
                     }
-                }
-                if tab != self.tab {
+                });
+                if !locked && tab != self.tab {
                     ui.clear_focus();
                     self.navigate(tab);
                 }
-            }
-            let options: Vec<_> = self
-                .drives
-                .iter()
-                .map(|d| (d.scope.clone(), format!("{}:  {}", d.letter, d.label)))
-                .collect();
-            let busy = self.busy();
-            if !options.is_empty()
-                && ui
-                    .select(&mut self.scope, &options)
-                    .w(if w > 900. { 156 } else { 96 })
-                    .disabled(busy)
-                    .changed()
-            {
-                self.notice.clear();
-                self.refresh(None);
-            }
-            if ui
-                .button("重新检测")
-                .icon(Icon::Refresh)
-                .icon_only()
-                .ghost()
-                .tooltip("检测 Everything 与驱动器")
-                .disabled(self.busy())
-                .clicked()
-            {
-                self.notice.clear();
-                self.refresh(None);
-            }
-            ui.spacer();
-            if self.tab.list() && w >= 960. {
-                ui.row()
-                    .w((w - if w >= 1380. { 1150. } else { 745. }).clamp(184., 372.))
-                    .gap(6)
-                    .children(|ui| self.search_bar(ui));
-            }
-            if let Some(j) = &self.job {
-                if ui
-                    .button("取消任务")
-                    .disabled(matches!(j.state, "cancelling" | "publishing"))
-                    .clicked()
+                ui.spacer();
+                let options: Vec<_> = self
+                    .drives
+                    .iter()
+                    .map(|d| (d.scope.clone(), format!("{}:  {}", d.letter, d.label)))
+                    .collect();
+                if !options.is_empty()
+                    && ui
+                        .select(&mut self.scope, &options)
+                        .w(if w > 1180. { 150 } else { 96 })
+                        .disabled(locked)
+                        .changed()
                 {
-                    let _ = self.tx.send(Work::Cancel(j.id));
+                    self.notice.clear();
+                    self.refresh(None);
                 }
-            } else {
-                let enabled = self.ready() && !self.busy();
                 if ui
-                    .button("采集目录")
-                    .icon(Icon::Play)
-                    .primary()
-                    .tooltip("从 Everything 采集目录 (F5)")
-                    .disabled(!enabled)
-                    .clicked()
-                    || (enabled && ui.key_pressed(Key::F5))
-                {
-                    self.task(Task::Inventory);
-                }
-            }
-            if ui
-                .button("切换主题")
-                .ghost()
-                .icon(if t.is_dark() { Icon::Sun } else { Icon::Moon })
-                .icon_only()
-                .tooltip("切换主题 (F6)")
-                .clicked()
-                || ui.key_pressed(Key::F6)
-            {
-                ui.set_appearance(if !t.is_dark() {
-                    Appearance::Dark
-                } else {
-                    Appearance::Light
-                });
-            }
-            if self.tab.list()
-                && ui
-                    .button("详情")
-                    .ghost()
-                    .icon(Icon::PanelRight)
+                    .button("重新检测")
+                    .icon(Icon::Refresh)
                     .icon_only()
-                    .tooltip("显示或隐藏详情")
-                    .disabled(self.editor.is_some())
+                    .ghost()
+                    .tooltip("检测 Everything 与驱动器")
+                    .disabled(locked)
                     .clicked()
-            {
-                self.panel = !self.panel;
-                self.selected(self.picked);
-            }
-        });
+                {
+                    self.notice.clear();
+                    self.refresh(None);
+                }
+                if let Some(j) = &self.job {
+                    if ui
+                        .button("取消任务")
+                        .danger()
+                        .disabled(matches!(j.state, "cancelling" | "publishing"))
+                        .clicked()
+                    {
+                        let _ = self.tx.send(Work::Cancel(j.id));
+                    }
+                } else {
+                    let enabled = self.ready() && !locked;
+                    if ui
+                        .button("采集快照")
+                        .icon(Icon::Play)
+                        .primary()
+                        .tooltip("从 Everything 采集当前卷的目录与文件快照")
+                        .disabled(!enabled)
+                        .clicked()
+                    {
+                        self.task(Task::Inventory);
+                    }
+                }
+                if ui
+                    .button("切换主题")
+                    .ghost()
+                    .icon(if t.is_dark() { Icon::Sun } else { Icon::Moon })
+                    .icon_only()
+                    .tooltip("切换明暗主题")
+                    .clicked()
+                {
+                    let to_dark = !t.is_dark();
+                    self.prefs.theme = if to_dark {
+                        dir_lens::settings::Theme::Dark
+                    } else {
+                        dir_lens::settings::Theme::Light
+                    };
+                    ui.set_appearance(if to_dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    });
+                }
+                if self.tab.list() {
+                    let btn = ui
+                        .button("详情")
+                        .icon(Icon::PanelRight)
+                        .icon_only()
+                        .tooltip("显示或隐藏详情")
+                        .disabled(self.editor.is_some());
+                    let clicked = if self.panel {
+                        btn.clicked()
+                    } else {
+                        btn.ghost().clicked()
+                    };
+                    if clicked {
+                        self.panel = !self.panel;
+                        self.selected(self.picked);
+                    }
+                }
+            });
     }
 
     fn keys(&mut self, ui: &mut Ui<'_>, page: usize) {
@@ -240,288 +244,519 @@ impl Lens {
 
     fn grid(&mut self, ui: &mut Ui<'_>, width: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let owner = width >= 645.;
         let modified = width >= 865.;
         let advice = width >= 440.;
-        let ratio = width >= 930.;
-        let parent = self.prefs.percent_basis == dir_lens::settings::PercentBasis::Parent;
-        ui.row()
-            .w_fill()
-            .h(34)
-            .px(14)
-            .gap(10)
-            .bg(t.muted)
-            .text_color(t.muted_foreground)
-            .text_size(12)
-            .children(|ui| {
-                ui.text("名称").w_fill();
-                ui.text("逻辑占用").w(98);
-                if ratio {
-                    ui.text(if parent {
-                        "占父目录"
-                    } else {
-                        "占磁盘已用"
-                    })
-                    .w(94);
-                }
-                if owner {
-                    ui.text("所属软件 / 作用").w(160);
-                }
-                if modified {
-                    ui.text("修改时间").w(122);
-                }
-                if advice {
-                    ui.text("维护建议").w(96);
-                }
-            });
-        if self.tree.rows.is_empty() {
-            ui.column().fill().center().gap(12).children(|ui| {
+        let ratio_col = width >= 930.;
+        let parent_basis = self.prefs.percent_basis == dir_lens::settings::PercentBasis::Parent;
+        let is_current = self.current();
+        let now = now_ms();
+        ui.column().fill().bg(p.grid_bg).gap(0).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(34)
+                .px(16)
+                .gap(10)
+                .bg(p.toolbar)
+                .text_color(t.muted_foreground)
+                .text_size(12)
+                .font_medium()
+                .children(|ui| {
+                    ui.text("名称").w_fill();
+                    ui.row().w(98).justify_end().children(|ui| {
+                        ui.text("逻辑占用");
+                    });
+                    if ratio_col {
+                        ui.row().w(118).justify_end().children(|ui| {
+                            ui.text(if parent_basis {
+                                "占父目录"
+                            } else {
+                                "占磁盘已用"
+                            });
+                        });
+                    }
+                    if owner {
+                        ui.text("所属软件 / 作用").w(156);
+                    }
+                    if modified {
+                        ui.text("修改时间").w(158);
+                    }
+                    if advice {
+                        ui.text("维护建议").w(104);
+                    }
+                });
+            ui.separator();
+            if self.tree.rows.is_empty() {
                 if self.pending || self.job.is_some() {
-                    ui.spinner();
-                    ui.text("正在读取索引…");
+                    ui.column().fill().center().gap(12).children(|ui| {
+                        ui.spinner().size(24);
+                        ui.text("正在加载本地快照…").muted();
+                    });
                 } else if self.snap.is_some() {
-                    ui.text("此范围没有匹配项").muted();
+                    ui.empty("此范围没有匹配项")
+                        .icon(Icon::Search)
+                        .description("尝试清空搜索关键词或切换分类筛选。");
                 } else {
-                    ui.icon(Icon::HardDrive).size(42).text_color(t.accent);
-                    ui.heading(if self.ready() {
+                    let subtitle = if self.ready() {
+                        "仅使用 Everything 现有索引，不遍历磁盘。"
+                    } else {
+                        "请启动 Everything 完整版默认实例，并等待索引就绪。"
+                    };
+                    ui.empty(if self.ready() {
                         "从索引采集目录"
                     } else {
                         "等待 Everything 连接"
-                    });
-                    if let Some(d) = self.drives.iter().find(|d| d.scope == self.scope) {
-                        ui.text(format_args!(
-                            "{}　已用 {} / {}",
-                            d.scope,
-                            amount(d.used_bytes.as_deref(), &self.prefs.unit),
-                            amount(d.total_bytes.as_deref(), &self.prefs.unit)
-                        ))
-                        .muted();
-                    }
-                    if self.ready() {
-                        ui.text("仅使用 Everything 现有索引，不遍历磁盘。").muted();
-                        if ui.button("开始采集").primary().clicked() {
-                            self.task(Task::Inventory);
-                        }
-                    } else {
-                        ui.text("请启动 Everything 完整版默认实例，并等待索引就绪。")
-                            .muted();
-                        if let Some(e) = self.provider.as_ref().and_then(|p| p.error.as_ref()) {
-                            ui.text(&e.detail);
-                        }
-                    }
-                }
-            });
-            return;
-        }
-        let tree = &self.tree;
-        let mut click = None;
-        let list = ui
-            .list(tree.rows.len())
-            .row_height(self.browse.height())
-            .fill()
-            .row_key(|i| tree.rows[i].key())
-            .show(|ui, i| {
-                let row = &tree.rows[i];
-                let open = tree.open(i);
-                let bg = if self.picked && i == tree.selected {
-                    t.background.mix(t.accent, 0.15)
-                } else {
-                    if i % 2 == 1 {
-                        t.background.mix(t.muted, 0.36)
-                    } else {
-                        t.background
-                    }
-                };
-                let (toggle, r) = ui
-                    .row()
-                    .fill()
-                    .px(14)
-                    .gap(10)
-                    .bg(bg)
-                    .hover(|s| s.bg(bg.mix(t.accent, 0.07)))
-                    .children_with_response(|ui| {
-                        let indent = (row.depth * 18).min((width * 0.15) as usize);
-                        let Some(e) = row.entry() else {
-                            let (label, color) = match &row.item {
-                                Item::More(_, s) => (s.as_str(), t.accent),
-                                _ => ("没有可显示的子项", t.muted_foreground),
-                            };
-                            ui.text(label)
-                                .text_color(color)
-                                .ml(indent + 28)
-                                .truncate()
-                                .w_fill();
-                            return false;
-                        };
-                        let (toggle, name_area) = ui
-                            .row()
-                            .w_fill()
-                            .pl(indent)
-                            .gap(6)
-                            .children_with_response(|ui| {
-                                let clicked = if tree.expandable(e) {
-                                    ui.button(if open { "收起" } else { "展开" })
-                                        .small()
-                                        .ghost()
-                                        .icon(if open {
-                                            Icon::ChevronDown
-                                        } else {
-                                            Icon::ChevronRight
-                                        })
-                                        .icon_only()
-                                        .w(23)
-                                        .tab_stop(false)
-                                        .clicked()
-                                } else {
-                                    ui.row().w(23).children(|_| {});
-                                    false
-                                };
-                                ui.icon(if e.id.is_none() {
-                                    Icon::FileText
-                                } else if open {
-                                    Icon::FolderOpen
-                                } else {
-                                    Icon::Folder
-                                })
-                                .size(17)
-                                .text_color(if e.id.is_some() {
-                                    t.accent
-                                } else {
-                                    t.muted_foreground
-                                });
-                                ui.text(if self.tree.filter.hierarchical() {
-                                    &e.name
-                                } else {
-                                    &e.path
-                                })
-                                .truncate()
-                                .w_fill()
-                                .tooltip(&e.path);
-                                clicked
-                            });
-                        ui.text(format_args!(
-                            "{}{}",
-                            if e.state == "partial" { "≥ " } else { "" },
-                            amount(e.bytes.as_deref(), &self.prefs.unit)
-                        ))
-                        .tabular_nums(true)
-                        .w(98);
-                        if ratio {
-                            let v = e.bytes.as_deref().and_then(|s| s.parse::<f64>().ok());
-                            let total = if parent && e.parent.is_some() {
-                                e.parent_bytes.as_deref()
-                            } else {
-                                self.snap
-                                    .as_ref()
-                                    .and_then(|s| s.volume_used_bytes.as_deref())
-                            }
-                            .and_then(|s| s.parse::<f64>().ok());
-                            if let Some((p, q)) = v
-                                .zip(total)
-                                .filter(|(_, q)| *q > 0. && e.state != "partial")
-                            {
-                                ui.progress((p / q).min(1.)).w(94);
-                            } else {
-                                ui.text("--").w(94).muted();
-                            }
-                        }
-                        let c = &e.info.classification;
-                        if owner {
-                            ui.text(
-                                e.info
-                                    .candidates
-                                    .first()
-                                    .map_or(c.summary.as_str(), |c| c.name.as_str()),
-                            )
+                    })
+                    .icon(Icon::HardDrive)
+                    .description(subtitle)
+                    .children(|ui| {
+                        if let Some(d) = self.drives.iter().find(|d| d.scope == self.scope) {
+                            ui.text(format_args!(
+                                "{} · 已用 {} / {}",
+                                d.scope,
+                                amount(d.used_bytes.as_deref(), &self.prefs.unit),
+                                amount(d.total_bytes.as_deref(), &self.prefs.unit)
+                            ))
                             .text_sm()
-                            .muted()
-                            .w(160)
-                            .truncate()
-                            .tooltip(&c.summary);
+                            .tabular_nums(true)
+                            .muted();
                         }
-                        if modified {
-                            ui.text(date(e.modified))
-                                .text_sm()
-                                .muted()
-                                .w(122)
-                                .truncate();
+                        if self.ready() {
+                            if ui.button("开始采集").icon(Icon::Play).primary().clicked() {
+                                self.task(Task::Inventory);
+                            }
+                        } else if let Some(e) =
+                            self.provider.as_ref().and_then(|p| p.error.as_ref())
+                        {
+                            ui.alert(&e.detail).danger();
                         }
-                        if advice {
-                            ui.text(label(DELETABILITY, c.deletability))
-                                .text_color(
-                                    if matches!(c.risk_level, RiskLevel::Critical | RiskLevel::High)
-                                    {
-                                        t.danger
-                                    } else {
-                                        t.muted_foreground
-                                    },
-                                )
-                                .text_sm()
-                                .w(96);
-                        }
-                        toggle || (tree.expandable(e) && name_area.clicked())
                     });
-                if r.clicked() || toggle {
-                    click = Some((
-                        i,
-                        toggle || r.double_clicked() || matches!(row.item, Item::More(..)),
-                    ));
                 }
-            });
-        if let Some((i, activate)) = click
-            && !self.pending
-            && self.editor.is_none()
-        {
-            ui.clear_focus();
-            self.tree.selected = i;
-            if activate {
-                self.activate();
-            } else {
-                self.selected(true);
+                return;
             }
-            ui.request_repaint();
-        }
-        if std::mem::take(&mut self.reveal) {
-            ui.scroll_to_row(&list, self.tree.selected);
-        }
+            let tree = &self.tree;
+            let row_h = self.browse.height();
+            let mut click = None;
+            let mut menu_action: Option<(usize, RowMenu)> = None;
+            let mut hover_path: Option<String> = None;
+            let list = ui
+                .list(tree.rows.len())
+                .row_height(row_h)
+                .fill()
+                .scroll_smooth()
+                .row_key(|i| tree.rows[i].key())
+                .show(|ui, i| {
+                    let row = &tree.rows[i];
+                    let open = tree.open(i);
+                    let selected = self.picked && i == tree.selected;
+                    let base_bg = if selected {
+                        p.selected_bg
+                    } else if i % 2 == 1 {
+                        p.grid_alt
+                    } else {
+                        p.grid_bg
+                    };
+                    let mut inner_click = false;
+                    let mut name_resp: Option<cpui::Response> = None;
+                    let mut row_resp = None;
+                    ui.row().fill().px(8).py(1).children(|ui| {
+                        let ((toggle, name_hit), r) = ui
+                            .row()
+                            .fill()
+                            .px(8)
+                            .gap(10)
+                            .rounded(7)
+                            .bg(base_bg)
+                            .when(selected, |s| s.border(1, p.selected_border))
+                            .hover(|s| {
+                                s.bg(if selected {
+                                    base_bg
+                                } else {
+                                    base_bg.mix(t.accent, 0.06)
+                                })
+                            })
+                            .children_with_response(|ui| {
+                                let indent = (row.depth * 18).min((width * 0.15) as usize);
+                                let Some(e) = row.entry() else {
+                                    let (label, color) = match &row.item {
+                                        Item::More(_, s) => (s.as_str(), p.accent_fg),
+                                        _ => ("没有可显示的子项", t.muted_foreground),
+                                    };
+                                    if indent > 0 {
+                                        let g = p.guide;
+                                        let levels = row.depth.min(indent / 18);
+                                        ui.row()
+                                            .w(indent as f32)
+                                            .h_fill()
+                                            .gap(0)
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                for _ in 0..levels {
+                                                    ui.row().w(18).h_fill().pl(10).children(
+                                                        |ui| {
+                                                            ui.row()
+                                                                .w(1)
+                                                                .h_fill()
+                                                                .bg(g)
+                                                                .children(|_| {});
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                    }
+                                    ui.text(label)
+                                        .text_color(color)
+                                        .font_medium()
+                                        .ml(28)
+                                        .truncate()
+                                        .w_fill();
+                                    return (false, None);
+                                };
+                                let ((toggle, name_hit), _) = ui
+                                    .row()
+                                    .w_fill()
+                                    .gap(6)
+                                    .children_with_response(|ui| {
+                                        if indent > 0 {
+                                            let g = p.guide;
+                                            let levels = row.depth.min(indent / 18);
+                                            ui.row()
+                                                .w(indent as f32)
+                                                .h_fill()
+                                                .gap(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    for _ in 0..levels {
+                                                        ui.row().w(18).h_fill().pl(10).children(
+                                                            |ui| {
+                                                                ui.row()
+                                                                    .w(1)
+                                                                    .h_fill()
+                                                                    .bg(g)
+                                                                    .children(|_| {});
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                        }
+                                        let clicked = if tree.expandable(e) {
+                                            let loading =
+                                                e.id.is_some_and(|id| self.expanding.contains(&id));
+                                            let (_, tr) = ui
+                                                .row()
+                                                .size(22, 22)
+                                                .center()
+                                                .rounded(5)
+                                                .hover(|s| s.bg(p.hover_bg))
+                                                .children_with_response(|ui| {
+                                                    theme::animated_chevron(
+                                                        ui,
+                                                        ("row", row.key()),
+                                                        open || loading,
+                                                        t.muted_foreground,
+                                                    );
+                                                });
+                                            if tr.hovered() {
+                                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                                            }
+                                            tr.clicked()
+                                        } else {
+                                            ui.row().w(22).children(|_| {});
+                                            false
+                                        };
+                                        ui.icon(if e.id.is_none() {
+                                            Icon::FileText
+                                        } else if open {
+                                            Icon::FolderOpen
+                                        } else {
+                                            Icon::Folder
+                                        })
+                                        .size(16)
+                                        .text_color(if e.id.is_some() {
+                                            p.accent_fg
+                                        } else {
+                                            t.muted_foreground
+                                        });
+                                        let name_hit = ui.stack().w_fill().h_fill().children(|ui| {
+                                            ui.row().fill().children(|ui| {
+                                                ui.text(if self.tree.filter.hierarchical() {
+                                                    &e.name
+                                                } else {
+                                                    &e.path
+                                                })
+                                                .truncate()
+                                                .w_fill()
+                                                .when(selected, |s| s.font_medium());
+                                            });
+                                            ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                                .track_pointer()
+                                                .paint(|_| {})
+                                        });
+                                        if name_hit.hovered() {
+                                            hover_path = Some(e.path.clone());
+                                        }
+                                        (clicked, Some(name_hit))
+                                    });
+                                ui.row().w(98).justify_end().children(|ui| {
+                                    ui.text(format_args!(
+                                        "{}{}",
+                                        if e.state == "partial" { "≥ " } else { "" },
+                                        amount(e.bytes.as_deref(), &self.prefs.unit)
+                                    ))
+                                    .tabular_nums(true)
+                                    .when(e.bytes.is_none(), |s| s.muted());
+                                });
+                                if ratio_col {
+                                    let v =
+                                        e.bytes.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    let total = if parent_basis && e.parent.is_some() {
+                                        e.parent_bytes.as_deref()
+                                    } else {
+                                        self.snap
+                                            .as_ref()
+                                            .and_then(|s| s.volume_used_bytes.as_deref())
+                                    }
+                                    .and_then(|s| s.parse::<f64>().ok());
+                                    if let Some((part, q)) = v
+                                        .zip(total)
+                                        .filter(|(_, q)| *q > 0. && e.state != "partial")
+                                    {
+                                        let ratio = (part / q).clamp(0., 1.);
+                                        ui.row().w(118).gap(6).children(|ui| {
+                                            theme::meter_bar(
+                                                ui,
+                                                ("grid", row.key()),
+                                                ratio,
+                                                64.into(),
+                                                5.,
+                                                theme::MeterKind::Usage,
+                                            );
+                                            ui.row().w(48).justify_end().children(|ui| {
+                                                ui.text(theme::short_pct(ratio))
+                                                    .text_sm()
+                                                    .tabular_nums(true)
+                                                    .muted();
+                                            });
+                                        });
+                                    } else {
+                                        ui.row().w(118).justify_end().children(|ui| {
+                                            ui.text("--").text_sm().muted();
+                                        });
+                                    }
+                                }
+                                let c = &e.info.classification;
+                                if owner {
+                                    ui.text(
+                                        e.info
+                                            .candidates
+                                            .first()
+                                            .map_or(c.summary.as_str(), |c| c.name.as_str()),
+                                    )
+                                    .text_sm()
+                                    .muted()
+                                    .w(156)
+                                    .truncate()
+                                    .tooltip(&c.summary);
+                                }
+                                if modified {
+                                    if let Some(badge) = stale_badge(e.modified, now)
+                                        && let Some(age) = stale_half_year(e.modified, now)
+                                    {
+                                        let tip = format!("{} · {}", date(e.modified), age);
+                                        ui.row().w(158).gap(6).children(|ui| {
+                                            ui.text(short_date(e.modified))
+                                                .text_sm()
+                                                .tabular_nums(true)
+                                                .text_color(p.suspect.1)
+                                                .tooltip(tip);
+                                            theme::pill(ui, badge, p.suspect);
+                                        });
+                                    } else {
+                                        ui.text(date(e.modified))
+                                            .text_sm()
+                                            .tabular_nums(true)
+                                            .muted()
+                                            .w(158)
+                                            .truncate();
+                                    }
+                                }
+                                if advice {
+                                    ui.row().w(104).children(|ui| {
+                                        theme::pill(
+                                            ui,
+                                            label(DELETABILITY, c.deletability),
+                                            p.deletability(c.deletability),
+                                        );
+                                    });
+                                }
+                                (toggle, name_hit)
+                            });
+                        inner_click = toggle;
+                        name_resp = name_hit;
+                        row_resp = Some(r);
+                    });
+                    if let Some(r) = row_resp {
+                        let name_clicked = name_resp.as_ref().is_some_and(|n| n.clicked());
+                        let name_double = name_resp.as_ref().is_some_and(|n| n.double_clicked());
+                        let expandable = row.entry().is_some_and(|e| tree.expandable(e));
+                        let activate_click = inner_click
+                            || (expandable && name_clicked)
+                            || r.double_clicked()
+                            || name_double
+                            || matches!(row.item, Item::More(..));
+                        if r.clicked() || name_clicked || activate_click {
+                            click = Some((i, activate_click));
+                        }
+                        if let Some(e) = row.entry() {
+                            let is_dir = e.id.is_some();
+                            let open_id = e.id.or(e.parent);
+                            let e_path = e.path.clone();
+                            let e_id = e.id;
+                            let show_menu = |ui: &mut Ui<'_>, target: &cpui::Response, menu_action: &mut Option<(usize, RowMenu)>| {
+                                ui.context_menu(target).children(|ui| {
+                                    if ui
+                                        .menu_item(if is_dir { "打开目录" } else { "打开所在目录" })
+                                        .icon(Icon::ExternalLink)
+                                        .disabled(!is_current)
+                                        .clicked()
+                                    {
+                                        *menu_action = Some((i, RowMenu::Open(open_id)));
+                                    }
+                                    if let Some(id) = e_id
+                                        && ui
+                                            .menu_item("聚焦此目录")
+                                            .icon(Icon::FolderOpen)
+                                            .clicked()
+                                    {
+                                        *menu_action = Some((i, RowMenu::Focus(id, e_path.clone())));
+                                    }
+                                    if ui
+                                        .menu_item("复制完整路径")
+                                        .icon(Icon::Copy)
+                                        .clicked()
+                                    {
+                                        *menu_action = Some((i, RowMenu::Copy(e_path.clone())));
+                                    }
+                                    ui.menu_separator();
+                                    if ui
+                                        .menu_item("检查关联进程与维护命令")
+                                        .icon(Icon::Refresh)
+                                        .disabled(!is_current)
+                                        .clicked()
+                                    {
+                                        *menu_action = Some((i, RowMenu::Check));
+                                    }
+                                    if is_dir
+                                        && ui
+                                            .menu_item("编辑本地标注")
+                                            .icon(Icon::Edit)
+                                            .disabled(!is_current)
+                                            .clicked()
+                                    {
+                                        *menu_action = Some((i, RowMenu::Note));
+                                    }
+                                });
+                            };
+                            show_menu(ui, &r, &mut menu_action);
+                            if let Some(n) = &name_resp {
+                                show_menu(ui, n, &mut menu_action);
+                            }
+                        }
+                    }
+                });
+            if !self.busy()
+                && let Some(path) = hover_path
+            {
+                theme::cursor_tooltip(ui, &path);
+            }
+            if let Some((i, action)) = menu_action
+                && !self.pending
+                && self.editor.is_none()
+            {
+                self.tree.selected = i;
+                self.selected(true);
+                match action {
+                    RowMenu::Open(id) => self.send(Work::Open(id)),
+                    RowMenu::Focus(id, path) => self.enter(id, path),
+                    RowMenu::Copy(path) => {
+                        ui.copy_text(&path);
+                        self.notify("已复制完整路径", Tone::Success);
+                    }
+                    RowMenu::Check => {
+                        self.panel = true;
+                        self.inspect_selection(true);
+                    }
+                    RowMenu::Note => {
+                        self.panel = true;
+                        self.inspect_selection(false);
+                    }
+                }
+                ui.request_repaint();
+            } else if let Some((i, activate)) = click
+                && !self.pending
+                && self.editor.is_none()
+            {
+                ui.clear_focus();
+                self.tree.selected = i;
+                if activate {
+                    self.activate();
+                } else {
+                    self.selected(true);
+                }
+                ui.request_repaint();
+            }
+            if std::mem::take(&mut self.reveal) {
+                ui.scroll_to_row(&list, self.tree.selected);
+            }
+        });
     }
 
     fn details(&mut self, ui: &mut Ui<'_>, width: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let mut action = None;
+        let mut copied_path = false;
         ui.column()
             .w(width)
             .h_fill()
-            .bg(t.muted)
+            .bg(p.canvas)
             .gap(0)
             .children(|ui| {
-                ui.row().w_fill().h(40).px(16).children(|ui| {
-                    ui.text("目录与文件详情").font_semibold();
-                    if let Some(e) = self.tree.entry().filter(|_| self.picked)
-                        && ui
-                            .button("复制路径")
-                            .small()
-                            .ghost()
-                            .icon(Icon::Copy)
-                            .icon_only()
-                            .tooltip("复制完整路径")
-                            .clicked()
-                    {
-                        ui.copy_text(&e.path);
-                        self.notice = "已复制完整路径".into();
-                    }
-                    ui.spacer();
-                    if self.pending
-                        || self.picked && self.tree.entry().is_some() && self.inspection.is_none()
-                    {
-                        ui.spinner();
-                    }
-                });
+                ui.row()
+                    .w_fill()
+                    .h(40)
+                    .px(16)
+                    .gap(6)
+                    .bg(p.header)
+                    .children(|ui| {
+                        ui.text("目录详情").font_semibold();
+                        if let Some(e) = self.tree.entry().filter(|_| self.picked)
+                            && ui
+                                .button("复制路径")
+                                .small()
+                                .ghost()
+                                .icon(Icon::Copy)
+                                .icon_only()
+                                .tooltip("复制完整路径")
+                                .clicked()
+                        {
+                            ui.copy_text(&e.path);
+                            copied_path = true;
+                        }
+                        ui.spacer();
+                        if self.pending
+                            || self.picked && self.tree.entry().is_some() && self.inspection.is_none()
+                        {
+                            ui.spinner();
+                        }
+                    });
+                ui.separator();
                 if let (true, Some(e), Some(s)) = (self.picked, self.tree.entry(), &self.snap) {
                     let editing = self.editor.is_some();
                     let locked = self.pending || self.job.is_some();
                     ui.key((&e.path, editing), |ui| {
-                        ui.scroll().fill().px(16).py(10).gap(10).children(|ui| {
+                        ui.scroll().fill().px(14).py(12).gap(12).children(|ui| {
                             action = inspector::show(
                                 ui,
                                 e,
@@ -534,17 +769,20 @@ impl Lens {
                         });
                     });
                 } else {
-                    ui.column().fill().p(18).center().gap(12).children(|ui| {
-                        ui.icon(Icon::Info).size(28).text_color(t.muted_foreground);
-                        ui.text("选择目录或文件查看用途、风险与维护建议").muted();
-                    });
+                    ui.empty("未选择项目")
+                        .icon(Icon::Info)
+                        .description("选择目录查看用途、风险与维护建议");
                 }
             });
+        if copied_path {
+            self.notify("已复制完整路径", Tone::Success);
+        }
         match action {
             Some(Action::Focus(id, path)) => self.enter(id, path),
             Some(Action::Draft) => self.keep_draft(),
             Some(Action::Send(work)) => self.send(work),
             Some(Action::Retry) => self.inspect_selection(true),
+            Some(Action::Copied(msg)) => self.toast(msg, Tone::Success),
             None => {}
         }
     }
@@ -552,107 +790,141 @@ impl Lens {
     pub fn draw(&mut self, ui: &mut Ui<'_>) {
         let (w, h) = ui.window_size();
         let t = ui.theme();
-        ui.column().fill().gap(0).children(|ui| {
+        let p = Palette::of(&t);
+        let enter = theme::enter_progress(ui, self.tab_at, 0.14);
+        ui.column().fill().gap(0).bg(p.canvas).children(|ui| {
             self.header(ui, w);
             ui.separator();
-            if self.tab.list() {
-                if w < 960. {
-                    ui.row()
-                        .w_fill()
-                        .px(14)
-                        .h(44)
-                        .gap(8)
-                        .children(|ui| self.search_bar(ui));
-                }
-                if self.tab == Tab::Tree {
-                    self.toolbar(ui, w);
-                } else {
-                    self.category_bar(ui, w);
-                }
-                if let Some(j) = &self.job {
-                    ui.row().w_fill().h(34).px(16).gap(14).children(|ui| {
-                        let name = match j.state {
-                            "publishing" => "正在发布快照",
-                            "cancelling" => "取消中",
-                            _ => match j.kind {
-                                "software" => "刷新软件登记",
-                                "rollup" => "补算大小",
-                                "reclassify" => "重新识别",
-                                _ => "正在采集",
-                            },
-                        };
-                        ui.text(name).font_semibold();
-                        ui.progress(
-                            j.listed_total
-                                .filter(|v| *v > 0)
-                                .map(|q| (j.downloaded as f64 / q as f64).min(1.)),
-                        )
-                        .w_fill();
-                        ui.text(format_args!(
-                            "{} / {}",
-                            count(j.downloaded),
-                            j.listed_total.map(count).unwrap_or_else(|| "--".into())
-                        ));
-                    });
-                }
-                if self.tab == Tab::Dev && self.analysis.projects.is_some() {
-                    self.projects_view(ui);
-                } else {
-                    self.keys(
-                        ui,
-                        ((h - if w < 960. { 255. } else { 211. }) / self.browse.height())
-                            .floor()
-                            .max(1.) as usize,
-                    );
-                    ui.row().fill().gap(0).children(|ui| {
-                        let pane = if self.panel {
-                            (w * 0.31).clamp(322., 390.)
+            ui.column()
+                .fill()
+                .gap(0)
+                .opacity(0.84 + 0.16 * enter)
+                .translate(0.0, (1.0 - enter) * 4.0)
+                .children(|ui| {
+                    if self.tab.list() {
+                        if self.tab == Tab::Tree {
+                            self.toolbar(ui, w);
                         } else {
-                            0.
-                        };
-                        ui.column()
-                            .fill()
-                            .gap(0)
-                            .children(|ui| self.grid(ui, w - pane));
-                        if self.panel {
-                            self.details(ui, pane);
+                            self.category_bar(ui, w);
                         }
-                    });
-                }
-            } else {
-                ui.key(self.tab as u8, |ui| match self.tab {
-                    Tab::Space => self.space_view(ui, w),
-                    Tab::History => self.history_view(ui, w),
-                    Tab::Settings => self.admin_view(ui, w),
-                    Tab::Residue => self.residue_view(ui),
-                    Tab::Software => self.catalog_view(ui, w),
-                    Tab::Tree | Tab::Dev | Tab::Junk => unreachable!(),
+                        if let Some(j) = &self.job {
+                            ui.row()
+                                .w_fill()
+                                .h(36)
+                                .px(16)
+                                .gap(14)
+                                .bg(p.header)
+                                .children(|ui| {
+                                    let name = match j.state {
+                                        "publishing" => "正在发布快照",
+                                        "cancelling" => "取消中",
+                                        _ => match j.kind {
+                                            "software" => "刷新软件登记",
+                                            "rollup" => "补算大小",
+                                            "reclassify" => "重新识别",
+                                            _ => "正在采集",
+                                        },
+                                    };
+                                    ui.spinner();
+                                    ui.text(name).font_semibold();
+                                    ui.progress(
+                                        j.listed_total
+                                            .filter(|v| *v > 0)
+                                            .map(|q| (j.downloaded as f64 / q as f64).min(1.)),
+                                    )
+                                    .w_fill();
+                                    ui.text(format_args!(
+                                        "{} / {}",
+                                        count(j.downloaded),
+                                        j.listed_total.map(count).unwrap_or_else(|| "--".into())
+                                    ))
+                                    .tabular_nums(true)
+                                    .text_sm()
+                                    .muted();
+                                });
+                            ui.separator();
+                        }
+                        if self.tab == Tab::Dev && self.analysis.projects.is_some() {
+                            self.projects_view(ui);
+                        } else {
+                            let two_row_bar = (self.tab == Tab::Tree && w < 1140.)
+                                || (self.tab != Tab::Tree && w < 1080.);
+                            let header_h = if two_row_bar { 240. } else { 198. };
+                            self.keys(
+                                ui,
+                                ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
+                            );
+                            let open = ui.spring_with(
+                                "inspector_panel",
+                                if self.panel { 1.0 } else { 0.0 },
+                                theme::spring_panel(),
+                            );
+                            if self.panel && open > 0.99 {
+                                let pw = self.panel_width;
+                                let mut panel_w = pw;
+                                ui.resizable(&mut panel_w)
+                                    .size_second()
+                                    .min(300)
+                                    .max(520)
+                                    .min_rest(380)
+                                    .first(|ui| self.grid(ui, (w - pw).max(320.)))
+                                    .second(|ui| self.details(ui, pw));
+                                self.panel_width = panel_w;
+                            } else if !self.panel && open <= 0.01 {
+                                self.grid(ui, w);
+                            } else {
+                                let pane = (self.panel_width * open).max(1.);
+                                ui.row().fill().gap(0).children(|ui| {
+                                    ui.column()
+                                        .fill()
+                                        .gap(0)
+                                        .children(|ui| self.grid(ui, (w - pane).max(320.)));
+                                    ui.vertical_separator();
+                                    ui.column()
+                                        .w(pane)
+                                        .h_fill()
+                                        .overflow_hidden()
+                                        .opacity(open.clamp(0., 1.))
+                                        .children(|ui| self.details(ui, self.panel_width));
+                                });
+                            }
+                        }
+                    } else {
+                        ui.key(self.tab as u8, |ui| match self.tab {
+                            Tab::Space => self.space_view(ui, w),
+                            Tab::History => self.history_view(ui, w),
+                            Tab::Settings => self.admin_view(ui, w),
+                            Tab::Residue => self.residue_view(ui),
+                            Tab::Software => self.catalog_view(ui, w),
+                            Tab::Tree | Tab::Dev | Tab::Junk => unreachable!(),
+                        });
+                    }
                 });
-            }
             ui.separator();
             ui.row()
                 .w_fill()
                 .h(34)
                 .px(16)
-                .gap(16)
+                .gap(14)
+                .bg(p.header)
                 .text_size(12)
                 .text_color(t.muted_foreground)
                 .children(|ui| {
-                    if let Some(p) = &self.provider {
-                        ui.text(format_args!(
-                            "Everything {}  {}",
-                            p.version.as_deref().unwrap_or(""),
-                            provider(p.state)
-                        ))
-                        .text_color(if self.ready() {
-                            t.foreground
-                        } else {
-                            t.danger
+                    if let Some(pr) = &self.provider {
+                        let ready = self.ready();
+                        ui.row().gap(6).children(|ui| {
+                            theme::swatch(ui, if ready { t.success } else { t.danger }, 7.);
+                            ui.text(format_args!(
+                                "Everything {}  {}",
+                                pr.version.as_deref().unwrap_or(""),
+                                provider(pr.state)
+                            ))
+                            .text_color(if ready { t.foreground } else { t.danger });
                         });
                     }
                     if self.pending {
                         ui.spinner();
-                        ui.text("正在读取…").w_fill();
+                        ui.text("正在加载…").w_fill();
                     } else if !self.notice.is_empty() {
                         ui.text(&self.notice)
                             .w_fill()
@@ -668,22 +940,42 @@ impl Lens {
                     if let Some(s) = &self.snap
                         && self.tab.list()
                     {
-                        let files = self.tree.files;
-                        ui.text(format_args!(
-                            "已载入 {} 行 · {} 个文件",
-                            self.tree.rows.len(),
-                            files
-                        ));
+                        let (mut dirs, mut files) = (0usize, 0usize);
+                        for r in &self.tree.rows {
+                            if let Some(e) = r.entry() {
+                                if e.id.is_some() {
+                                    dirs += 1;
+                                } else {
+                                    files += 1;
+                                }
+                            }
+                        }
+                        if files > 0 {
+                            ui.text(format_args!("已载入 {dirs} 个目录 · {files} 个文件"))
+                                .tabular_nums(true);
+                        } else {
+                            ui.text(format_args!("已载入 {dirs} 个目录"))
+                                .tabular_nums(true);
+                        }
                         if w > 1080. {
                             ui.text(format_args!(
                                 "磁盘已用 {} / {}",
                                 amount(s.volume_used_bytes.as_deref(), &self.prefs.unit),
                                 amount(s.volume_total_bytes.as_deref(), &self.prefs.unit)
-                            ));
+                            ))
+                            .tabular_nums(true);
                         }
                     }
                 });
         });
         self.sidebar(ui);
+        ui.set_toast_position(ToastPosition::BottomRight);
+        ui.set_toast_insets(cpui::Edges {
+            bottom: 42.0,
+            ..Default::default()
+        });
+        for (msg, tone) in self.toasts.drain(..) {
+            ui.toast(msg).tone(tone);
+        }
     }
 }

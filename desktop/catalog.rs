@@ -1,5 +1,9 @@
-use crate::{Lens, Task, Work, zh::*};
-use cpui::Ui;
+use crate::{
+    Lens, Task, Work,
+    theme::{self, Palette},
+    zh::*,
+};
+use cpui::{IconName as Icon, Ui};
 use dir_lens::{db, model::*, ownership, service::Service, software::Catalog};
 use std::{collections::HashMap, sync::Arc};
 
@@ -15,9 +19,7 @@ pub struct CatalogView {
     order: u8,
     review: Vec<String>,
 }
-pub fn read(svc: &Service, snap: &Snapshot) -> Result<CatalogView> {
-    let id = snap.id;
-    let mut summary = svc.db.read(move |c| db::summary(c, id, true))?;
+pub fn from_summary(svc: &Service, mut summary: db::Summary) -> Result<CatalogView> {
     summary
         .group_bytes
         .sort_by_key(|g| std::cmp::Reverse(g.3.as_deref().and_then(|b| b.parse::<u128>().ok())));
@@ -54,21 +56,38 @@ pub fn read(svc: &Service, snap: &Snapshot) -> Result<CatalogView> {
 impl Lens {
     pub fn catalog_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let mut open = None;
         let u = &self.prefs.unit;
         let mut refresh = false;
-        ui.column().fill().p(18).gap(12).bg(t.muted).children(|ui| {
+        ui.column().fill().p(20).gap(12).bg(p.canvas).children(|ui| {
             let Some(c) = &mut self.space.groups else {
                 ui.heading("按软件");
                 if self.pending {
-                    ui.text("正在汇总软件占用…");
+                    ui.column()
+                        .fill()
+                        .bg(p.card)
+                        .bordered()
+                        .rounded(10)
+                        .p(20)
+                        .gap(10)
+                        .children(|ui| {
+                            ui.row().gap(8).children(|ui| {
+                                ui.spinner();
+                                ui.text("正在汇总软件占用…").muted();
+                            });
+                            ui.skeleton().h(18);
+                            ui.skeleton().h(18).w(320);
+                        });
                 } else if !self
                     .snap
                     .as_ref()
                     .is_some_and(|s| s.require_current().is_ok())
                 {
-                    ui.text("请先采集当前卷。");
-                } else if ui.button("重新加载").clicked() {
+                    ui.empty("按软件")
+                        .icon(Icon::HardDrive)
+                        .description("请先点击顶栏「采集快照」采集当前卷。");
+                } else if ui.button("重新加载").primary().clicked() {
                     refresh = true;
                 }
                 return;
@@ -81,14 +100,14 @@ impl Lens {
                     g.item(2, "安装登记");
                 });
                 ui.text_input(&mut c.term)
+                    .icon(Icon::Search)
                     .placeholder("名称或发布者")
                     .w_fill()
                     .max_length(180);
-                refresh = ui.button("刷新登记").clicked();
+                refresh = ui.button("刷新登记").icon(Icon::Refresh).small().clicked();
             });
             if c.catalog.incomplete {
-                ui.text("当前安装清单不完整，登记情况请人工核实。")
-                    .text_color(t.danger);
+                ui.alert("当前安装清单不完整，登记情况请人工核实。").danger();
             }
             let q = c.term.trim().to_lowercase();
             if c.mode == 2 {
@@ -105,52 +124,76 @@ impl Lens {
                     })
                     .collect();
                 ui.text(format!(
-                    "已登记 {} 条  ·  {}  ·  同名软件可能属于不同版本",
+                    "已登记 {} 条 · {} · 同名软件可能属于不同版本",
                     records.len(),
                     date(Some(c.catalog.observed as i64))
                 ))
+                .text_sm()
                 .muted();
                 for note in &c.catalog.limitations {
-                    ui.text(note).muted();
+                    ui.text(note).text_sm().muted();
                 }
-                ui.list(records.len()).fill().row_height(68.).show(|ui, i| {
-                    let r = records[i];
-                    let link = ownership::identity(&r.id, &r.name)
-                        .and_then(|(key, _)| c.groups.iter().find(|g| g.0 == key));
-                    ui.row()
-                        .fill()
-                        .bg(t.background)
-                        .px(16)
-                        .gap(10)
-                        .children(|ui| {
-                            ui.column().w_fill().gap(4).children(|ui| {
-                                ui.text(&r.name)
-                                    .w_fill()
-                                    .truncate()
-                                    .font_semibold()
-                                    .tooltip(&r.name);
-                                let desc = format!(
-                                    "{}   ·   {}   ·   {}",
-                                    r.publisher.as_deref().unwrap_or("未知发布者"),
-                                    r.sources.join("、"),
-                                    r.installation.as_deref().unwrap_or("未提供安装路径")
-                                );
-                                ui.text(&desc).w_fill().truncate().muted().tooltip(&desc);
+                ui.column()
+                    .fill()
+                    .bg(p.card)
+                    .bordered()
+                    .shadow_sm()
+                    .rounded(10)
+                    .p(8)
+                    .children(|ui| {
+                        ui.list(records.len())
+                            .fill()
+                            .row_height(66.)
+                            .scroll_smooth()
+                            .show(|ui, i| {
+                                let r = records[i];
+                                let link = ownership::identity(&r.id, &r.name)
+                                    .and_then(|(key, _)| c.groups.iter().find(|g| g.0 == key));
+                                let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
+                                ui.row()
+                                    .fill()
+                                    .rounded(6)
+                                    .bg(bg)
+                                    .hover(|s| s.bg(bg.mix(t.accent, 0.06)))
+                                    .px(12)
+                                    .gap(10)
+                                    .children(|ui| {
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text(&r.name)
+                                                .w_fill()
+                                                .truncate()
+                                                .font_semibold()
+                                                .tooltip(&r.name);
+                                            let desc = format!(
+                                                "{} · {} · {}",
+                                                r.publisher.as_deref().unwrap_or("未知发布者"),
+                                                r.sources.join("、"),
+                                                r.installation.as_deref().unwrap_or("未提供安装路径")
+                                            );
+                                            ui.text(&desc)
+                                                .text_sm()
+                                                .w_fill()
+                                                .truncate()
+                                                .muted()
+                                                .tooltip(&desc);
+                                        });
+                                        ui.text(r.version.as_deref().unwrap_or("--"))
+                                            .text_sm()
+                                            .tabular_nums(true)
+                                            .w(120)
+                                            .truncate();
+                                        if ui
+                                            .button("查看目录")
+                                            .small()
+                                            .disabled(link.is_none())
+                                            .clicked()
+                                            && let Some(g) = link
+                                        {
+                                            open = Some((g.0.clone(), g.1.clone(), None));
+                                        }
+                                    });
                             });
-                            ui.text(r.version.as_deref().unwrap_or("--"))
-                                .w(128)
-                                .truncate();
-                            if ui
-                                .button("查看目录")
-                                .small()
-                                .disabled(link.is_none())
-                                .clicked()
-                                && let Some(g) = link
-                            {
-                                open = Some((g.0.clone(), g.1.clone(), None));
-                            }
-                        });
-                });
+                    });
                 return;
             }
             let mut rows: Vec<_> = c
@@ -164,7 +207,8 @@ impl Lens {
                 .collect();
             let volume = self.prefs.percent_basis == dir_lens::settings::PercentBasis::Volume;
             ui.row().w_fill().gap(10).children(|ui| {
-                ui.text(format!("{} 个软件分组  ·  嵌套目录已去重", rows.len()))
+                ui.text(format!("{} 个软件分组 · 嵌套目录已去重", rows.len()))
+                    .text_sm()
                     .muted()
                     .w_fill();
                 ui.text(if volume {
@@ -172,13 +216,14 @@ impl Lens {
                 } else {
                     "占已统计软件合计"
                 })
+                .text_sm()
                 .muted();
                 ui.select(
                     &mut c.order,
                     &[(0, "按占用排序"), (1, "按目录数排序"), (2, "待核对优先")],
                 )
                 .small()
-                .w(144);
+                .w(140);
             });
             match c.order {
                 1 => rows.sort_by_key(|(_, g)| std::cmp::Reverse(g.2)),
@@ -186,7 +231,9 @@ impl Lens {
                 _ => {}
             }
             if rows.is_empty() {
-                ui.text("未找到匹配的软件。");
+                ui.empty("未找到匹配的软件")
+                    .icon(Icon::Search)
+                    .description("尝试清空搜索关键词或切换归属筛选。");
                 return;
             }
             if !rows.iter().any(|(i, _)| *i == c.selected) {
@@ -201,64 +248,121 @@ impl Lens {
             } else {
                 c.groups.iter().map(|g| value(&g.3)).sum()
             };
-            ui.row().fill().gap(12).children(|ui| {
-                ui.list(rows.len()).fill().row_height(48.).show(|ui, i| {
-                    let (idx, g) = rows[i];
-                    let bg = if c.selected == idx {
-                        t.background.mix(t.accent, 0.15)
-                    } else {
-                        t.background
-                    };
-                    let (_, r) = ui
-                        .row()
-                        .fill()
-                        .px(12)
-                        .gap(12)
-                        .bg(bg)
-                        .hover(|s| s.bg(bg.mix(t.accent, 0.08)))
-                        .children_with_response(|ui| {
-                            ui.text(&g.1).w_fill().truncate().tooltip(&g.1);
-                            if c.review.contains(&g.0) {
-                                ui.badge("待核对");
-                            }
-                            if w > 980. && total > 0. && g.3.is_some() {
-                                let ratio = value(&g.3) / total;
-                                ui.progress(ratio.min(1.)).w(72);
-                                ui.text(format!("{:.1}%", ratio * 100.)).w(55).muted();
-                            }
-                            ui.text(format!("{} 项", g.2)).muted().w(70);
-                            ui.text(amount(g.3.as_deref(), u)).w(105).tabular_nums(true);
-                        });
-                    if r.clicked() {
-                        c.selected = idx;
-                    }
-                });
+            ui.row().fill().gap(14).children(|ui| {
+                ui.column()
+                    .fill()
+                    .bg(p.card)
+                    .bordered()
+                    .shadow_sm()
+                    .rounded(10)
+                    .p(8)
+                    .children(|ui| {
+                        ui.list(rows.len())
+                            .fill()
+                            .row_height(46.)
+                            .scroll_smooth()
+                            .show(|ui, i| {
+                                let (idx, g) = rows[i];
+                                let selected = c.selected == idx;
+                                let bg = if selected {
+                                    p.selected_bg
+                                } else if i % 2 == 1 {
+                                    p.grid_alt
+                                } else {
+                                    p.card
+                                };
+                                let (_, r) = ui
+                                    .row()
+                                    .fill()
+                                    .px(12)
+                                    .gap(12)
+                                    .rounded(7)
+                                    .bg(bg)
+                                    .when(selected, |s| s.border(1, p.selected_border))
+                                    .hover(|s| {
+                                        s.bg(if selected {
+                                            bg
+                                        } else {
+                                            bg.mix(t.accent, 0.06)
+                                        })
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(&g.1)
+                                            .when(selected, |s| s.font_medium())
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&g.1);
+                                        if c.review.contains(&g.0) {
+                                            theme::pill(ui, "待核对", p.suspect);
+                                        }
+                                        if w > 980. && total > 0. && g.3.is_some() {
+                                            let ratio = (value(&g.3) / total).clamp(0., 1.);
+                                            theme::meter_bar(
+                                                ui,
+                                                ("cat", idx),
+                                                ratio,
+                                                72.into(),
+                                                5.,
+                                                theme::MeterKind::Relative,
+                                            );
+                                            ui.row().w(50).justify_end().children(|ui| {
+                                                ui.text(theme::short_pct(ratio))
+                                                    .text_sm()
+                                                    .tabular_nums(true)
+                                                    .muted();
+                                            });
+                                        }
+                                        ui.text(format!("{} 项", g.2))
+                                            .text_sm()
+                                            .tabular_nums(true)
+                                            .muted()
+                                            .w(66);
+                                        ui.row().w(100).justify_end().children(|ui| {
+                                            ui.text(amount(g.3.as_deref(), u))
+                                                .tabular_nums(true)
+                                                .font_medium();
+                                        });
+                                    });
+                                if r.clicked() {
+                                    c.selected = idx;
+                                }
+                            });
+                    });
                 let (key, name, n, size) = &c.groups[c.selected];
                 ui.scroll()
-                    .w((w * 0.30).clamp(268., 390.))
+                    .w((w * 0.30).clamp(272., 392.))
                     .h_fill()
                     .p(18)
-                    .rounded_md()
-                    .bg(t.background)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .bg(p.card)
                     .gap(12)
                     .children(|ui| {
                         ui.heading(name);
                         ui.text(amount(size.as_deref(), u))
-                            .text_size(23)
+                            .text_size(24)
                             .font_semibold()
-                            .text_color(t.accent);
+                            .tabular_nums(true)
+                            .text_color(p.accent_fg);
                         ui.text(if c.inferred.contains(key) {
                             "仅路径推断，需核实"
                         } else {
                             "快照中的软件归属"
                         })
+                        .text_sm()
                         .muted();
                         if let Some(v) = c.versions.get(key) {
-                            ui.text(format!("已登记  {}", v.join("、")));
+                            theme::pill(ui, format!("已登记 {}", v.join("、")), p.safe);
                         } else {
-                            ui.text("未匹配到当前登记").muted();
+                            theme::pill(ui, "未匹配到当前登记", p.neutral);
                         }
-                        if ui.button(format!("查看 {n} 个目录")).primary().clicked() {
+                        if ui
+                            .button(format!("查看 {n} 个目录"))
+                            .icon(Icon::FolderOpen)
+                            .primary()
+                            .clicked()
+                        {
                             open = Some((key.clone(), name.clone(), None));
                         }
                         ui.separator();
@@ -267,17 +371,15 @@ impl Lens {
                             for (tag, count, bytes) in parts {
                                 if let Some(&(purpose, label)) = PURPOSE.iter().find(|(p, _)| {
                                     serde_json::to_value(p).is_ok_and(|v| v == tag.as_str())
-                                }) {
-                                    if ui
-                                        .button(format!(
-                                            "{label}  ·  {count} 项    {}",
-                                            amount(bytes.as_deref(), u)
-                                        ))
-                                        .w_fill()
-                                        .clicked()
-                                    {
-                                        open = Some((key.clone(), name.clone(), Some(purpose)));
-                                    }
+                                }) && ui
+                                    .button(format!(
+                                        "{label} · {count} 项    {}",
+                                        amount(bytes.as_deref(), u)
+                                    ))
+                                    .w_fill()
+                                    .clicked()
+                                {
+                                    open = Some((key.clone(), name.clone(), Some(purpose)));
                                 }
                             }
                         }

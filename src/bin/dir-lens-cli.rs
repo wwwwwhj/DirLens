@@ -1009,6 +1009,10 @@ mod tests {
                 for name in files {
                     let part=rusqlite::Connection::open_with_flags(home.join(name),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                     part.execute_batch("BEGIN;
+                        DROP TABLE IF EXISTS software_summary;
+                        DROP TABLE IF EXISTS class_summary;
+                        DROP TABLE IF EXISTS project_summary;
+                        DROP TABLE IF EXISTS insight_summary;
                         INSERT INTO explanation(snapshot,value)
                             SELECT d.snapshot,json_set(e.value,'$.summary','Demo Installed App')
                             FROM directory d JOIN explanation e ON e.id=d.attribution ORDER BY d.id LIMIT 1;

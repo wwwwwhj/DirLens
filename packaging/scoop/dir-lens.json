@@ -2,7 +2,7 @@
   "version": "0.9.0",
   "description": "Windows x64 local disk usage analyzer, software attribution engine, and regret-ranked maintenance advisor powered by Everything.",
   "homepage": "https://github.com/dir-lens/dir-lens",
-  "license": "Unknown",
+  "license": "MIT",
   "notes": [
     "Requires Everything (full version, default instance) running for live index collection.",
     "DirLens is strictly read-only and never deletes or moves analyzed files."

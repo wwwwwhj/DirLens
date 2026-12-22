@@ -2,7 +2,8 @@
 //! 文件名先登记，进程异常退出后仍能按登记清理，不需要枚举或按路径发现快照文件。
 use super::{
     Connection, Error, MAX_ROWS, NEW_PAGE_BYTES, Path, Prepared, PreparedEvidence, Result,
-    Snapshot, append_rows, configure_writer, files, finish_transaction, params, snapshot,
+    RollupSizes, Snapshot, StoredFile, append_rows, configure_writer, files, finish_transaction,
+    params, snapshot,
 };
 use rusqlite::{OpenFlags, TransactionBehavior};
 use std::collections::HashMap;
@@ -66,6 +67,9 @@ pub(crate) struct Capture {
     preview: u32,
     added: u32,
     missing: u32,
+    file_count: u32,
+    files_complete: bool,
+    inline_rollup_missing: Option<i64>,
     counts: Counts,
 }
 
@@ -93,7 +97,7 @@ impl Capture {
         conn.pragma_update(None, "page_size", NEW_PAGE_BYTES)?;
         conn.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-            PRAGMA temp_store=FILE; PRAGMA cache_size=-8192; PRAGMA user_version=9;",
+            PRAGMA temp_store=FILE; PRAGMA cache_size=-8192; PRAGMA user_version=11;",
         )?;
         configure_writer(&conn)?;
         conn.execute(
@@ -119,7 +123,9 @@ impl Capture {
             CREATE INDEX directory_parent_size ON directory(parent_id,bytes DESC,name COLLATE NOCASE,id);
             CREATE INDEX directory_parent_name ON directory(parent_id,name COLLATE NOCASE,id);
             CREATE INDEX directory_size ON directory(bytes DESC,id);
-            CREATE INDEX directory_unlinked ON directory(parent) WHERE parent_id IS NULL AND parent<>X'';")?;
+            CREATE INDEX directory_unlinked ON directory(parent) WHERE parent_id IS NULL AND parent<>X'';
+            CREATE TABLE file(snapshot INTEGER NOT NULL REFERENCES payload(id),
+                parent_id INTEGER, name TEXT NOT NULL, bytes INTEGER, modified INTEGER, attrs INTEGER);")?;
         conn.execute("INSERT INTO payload VALUES(?1,?2)", params![id, name])?;
         // 候选只随唯一证据展开一次，避免为同一软件的每个目录写入相同的名称和两个索引。
         conn.execute("INSERT INTO explanation SELECT id,snapshot,value FROM catalog.explanation WHERE snapshot=?1",[id])?;
@@ -153,8 +159,46 @@ impl Capture {
             preview,
             added: 0,
             missing: 0,
+            file_count: 0,
+            files_complete: false,
+            inline_rollup_missing: None,
             counts,
         })
+    }
+
+    pub(crate) fn rollup_targets(&self) -> Result<RollupSizes> {
+        let capacity = (self.preview + self.added).min(MAX_ROWS) as usize;
+        super::read_rollup_targets(&self.conn, self.id, capacity)
+    }
+
+    pub(crate) fn append_files(&mut self, rows: &[StoredFile]) -> Result<u32> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO file(snapshot,parent_id,name,bytes,modified,attrs) VALUES (?1,?2,?3,?4,?5,?6)",
+        )?;
+        let mut added = 0u32;
+        for row in rows {
+            stmt.execute(params![
+                self.id,
+                row.parent_id,
+                row.name,
+                row.bytes,
+                row.modified,
+                row.attrs.map(i64::from),
+            ])?;
+            added += 1;
+        }
+        self.file_count = self.file_count.saturating_add(added);
+        Ok(added)
+    }
+
+    pub(crate) fn mark_files_complete(&mut self, complete: bool) {
+        self.files_complete = complete;
+    }
+
+    pub(crate) fn apply_inline_rollup(&mut self, sizes: RollupSizes) -> Result<()> {
+        let missing = super::write_rollup_sizes(&self.conn, self.id, sizes)?;
+        self.inline_rollup_missing = missing;
+        Ok(())
     }
 
     pub(crate) fn append(&mut self, rows: Vec<Prepared>) -> Result<u32> {
@@ -182,6 +226,21 @@ impl Capture {
         if conn.query_row("SELECT count(*) FROM directory", [], |r| r.get::<_, u32>(0))? != count {
             return Err(Error::new("inventory_incomplete", "发布目录计数不一致"));
         }
+        // 先构建紧凑索引并持久化分类汇总，批量写入期间不反复维护 B-tree。
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS file_parent_size ON file(parent_id,bytes DESC);
+             CREATE INDEX IF NOT EXISTS file_large ON file(bytes DESC,name COLLATE NOCASE) WHERE bytes>=1048576;
+             CREATE INDEX IF NOT EXISTS directory_junk_size ON directory(bytes DESC,name COLLATE NOCASE,id)
+                 WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
+             CREATE INDEX IF NOT EXISTS directory_junk_class_size ON directory(junk_class,bytes DESC,name COLLATE NOCASE,id)
+                 WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
+             CREATE INDEX IF NOT EXISTS directory_purpose_size ON directory(purpose,bytes DESC,name COLLATE NOCASE,id);
+             CREATE INDEX IF NOT EXISTS directory_attribution ON directory(attribution);",
+        )?;
+        super::save_class_summary(conn, id)?;
+        super::save_software_summary(conn, id)?;
+        super::save_project_summary(conn, id)?;
+        super::save_insight_summary(conn, id)?;
         // 先持久化独立文件，再用管理库的短事务切换。中断时旧快照仍是唯一可见的当前代次。
         super::phase("file_commit");
         conn.execute_batch("COMMIT")?;
@@ -198,10 +257,19 @@ impl Capture {
         files::activate(&tx, id, &self.name)?;
         tx.execute("DELETE FROM directory WHERE snapshot=?1", [id])?;
         tx.execute("DELETE FROM explanation WHERE snapshot=?1", [id])?;
-        tx.execute(
-            "UPDATE snapshot SET count=?2,missing_size_count=missing_size_count+?3 WHERE id=?1",
-            params![id, count, self.missing],
-        )?;
+        if let Some(missing) = self.inline_rollup_missing {
+            tx.execute(
+                "UPDATE snapshot SET count=?2,missing_size_count=?3,file_count=?4,files_complete=?5,
+                 size_indexed=1,size_source=CASE WHEN size_source='none' THEN 'everything_file_rollup' ELSE size_source END
+                 WHERE id=?1",
+                params![id, count, missing, self.file_count, self.files_complete],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE snapshot SET count=?2,missing_size_count=missing_size_count+?3,file_count=?4,files_complete=?5 WHERE id=?1",
+                params![id, count, self.missing, self.file_count, self.files_complete],
+            )?;
+        }
         // 只在正式库上提交一次。读取旧快照、校验预览和切换 current 都由同一个 WAL 事务保护。
         let (info, _) = finish_transaction(&tx, id, state, retain)?;
         before_commit(&info)?;

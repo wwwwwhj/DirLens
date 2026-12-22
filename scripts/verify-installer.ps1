@@ -15,6 +15,7 @@ $exe = (Resolve-Path -LiteralPath $Installer).Path
 if (-not $Portable) { $Portable = Join-Path (Split-Path -Parent $exe) "$name.zip" }
 $zipPath = (Resolve-Path -LiteralPath $Portable).Path
 $shared = @('dir-lens.exe', 'dir-lens-cli.exe', 'llms.txt', 'skills/dir-lens/SKILL.md',
+    'LICENSE', 'THIRD_PARTY_NOTICES.txt',
     'skills/dir-lens/references/windows.md', 'vendor/everything/Everything64.dll',
     'vendor/everything/LICENSE.txt', 'vendor/everything/NOTICE.md')
 $folder = [IO.Path]::GetFullPath($Output, (Get-Location).Path)

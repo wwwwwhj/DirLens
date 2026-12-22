@@ -6,7 +6,7 @@ Publisher: DirLens
 PublisherUrl: https://github.com/dir-lens/dir-lens
 PackageName: DirLens 目录镜
 PackageUrl: https://github.com/dir-lens/dir-lens
-License: Unknown
+License: MIT
 ShortDescription: Windows x64 本地磁盘占用分析、软件归属识别与只读维护建议工具。
 Description: DirLens 目录镜使用 Everything 索引快照，结合 Windows 软件登记、Known Folders 与 564 条内置规则解释目录用途、删除风险与维护条件，并提供快照增长对比、空间洞察与只读命令行 dir-lens-cli。
 Tags:

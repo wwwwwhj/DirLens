@@ -3,6 +3,7 @@ use dir_lens::{
     model::{Attribution, FileSort, Result, Snapshot},
     service::Service,
 };
+use std::collections::HashMap;
 
 pub const LIMIT: u32 = 100;
 
@@ -29,6 +30,7 @@ pub enum Load {
     Files(Option<i64>, u32),
 }
 
+#[derive(Clone)]
 pub enum Item {
     Entry(Box<Entry>),
     More(Load, String),
@@ -100,7 +102,7 @@ impl Default for Filter {
             query: String::new(),
             root: None,
             sort: Sort::Largest,
-            files: true,
+            files: false,
         }
     }
 }
@@ -165,16 +167,14 @@ impl Filter {
             let rev = snap.revision;
             let page = svc
                 .db
-                .read(move |conn| db::page(conn, id, rev, view, cursor, LIMIT))?;
+                .directory_page(id, rev, view, cursor, LIMIT)?;
             rows.extend(page.rows.into_iter().map(Item::from));
             if let Some(c) = page.next {
                 rows.push(Item::More(Load::Directories(c), "加载更多目录…".into()));
             }
         }
-        // 文件来自当前索引。目录使用快照游标，文件使用独立偏移，任一侧翻页都保留另一侧。
         if self.files
             && self.hierarchical()
-            && snap.require_current().is_ok()
             && !matches!(load, Load::Directories(_))
         {
             let offset = if let Load::Files(_, n) = load { *n } else { 0 };
@@ -186,46 +186,42 @@ impl Filter {
                 Sort::Smallest => FileSort::SizeAsc,
                 _ => FileSort::SizeDesc,
             };
-            match svc.directory_files(id, parent, sort, offset, LIMIT) {
-                Ok(page) => {
-                    let parent_bytes = if let Some(node) = parent {
-                        let d = svc
-                            .db
-                            .read(move |conn| db::node(conn, id, node).map(|d| d.directory))?;
-                        if d.size_state == "partial" {
-                            None
-                        } else {
-                            d.bytes
-                        }
+            if let Some(page) = svc.local_directory_files(id, parent, sort, offset, LIMIT)? {
+                let parent_bytes = if page.rows.is_empty() {
+                    None
+                } else if let Some(node) = parent {
+                    let d = svc
+                        .db
+                        .read(move |conn| db::node(conn, id, node).map(|d| d.directory))?;
+                    if d.size_state == "partial" {
+                        None
                     } else {
-                        snap.volume_used_bytes.clone()
-                    };
-                    for f in page.rows {
-                        rows.push(Item::Entry(Box::new(Entry {
-                            id: None,
-                            parent,
-                            parent_bytes: parent_bytes.clone(),
-                            children: false,
-                            name: f.name,
-                            path: f.path,
-                            bytes: f.bytes,
-                            state: f.size_state,
-                            attrs: f.attributes,
-                            modified: f.modified,
-                            info: f.attribution,
-                        })));
+                        d.bytes
                     }
-                    if let Some(next) = page.next_offset {
-                        rows.push(Item::More(
-                            Load::Files(parent, next),
-                            format!("加载更多文件 · 已读 {next} / {}", page.total_count),
-                        ));
-                    }
+                } else {
+                    snap.volume_used_bytes.clone()
+                };
+                for f in page.rows {
+                    rows.push(Item::Entry(Box::new(Entry {
+                        id: None,
+                        parent,
+                        parent_bytes: parent_bytes.clone(),
+                        children: false,
+                        name: f.name,
+                        path: f.path,
+                        bytes: f.bytes,
+                        state: f.size_state,
+                        attrs: f.attributes,
+                        modified: f.modified,
+                        info: f.attribution,
+                    })));
                 }
-                Err(e) => rows.push(Item::More(
-                    Load::Files(parent, offset),
-                    format!("重试读取文件 · {}", e.detail),
-                )),
+                if let Some(next) = page.next_offset {
+                    rows.push(Item::More(
+                        Load::Files(parent, next),
+                        format!("加载更多文件 · 已读 {next} / {}", page.total_count),
+                    ));
+                }
             }
         }
         if rows.is_empty()
@@ -242,8 +238,8 @@ impl Filter {
 pub struct Tree {
     pub rows: Vec<Row>,
     pub selected: usize,
-    pub files: usize,
     pub filter: Filter,
+    pub cache: HashMap<i64, Vec<Item>>,
 }
 
 impl Tree {
@@ -259,43 +255,77 @@ impl Tree {
         e.id.is_some() && (e.children || self.filter.files) && self.filter.hierarchical()
     }
 
-    pub fn apply(&mut self, load: Load, mut items: Vec<Item>) {
-        let i = self.selected;
-        let (range, depth) = match load {
+    pub fn apply(&mut self, load: Load, items: Vec<Item>) {
+        match load {
             Load::Root => {
+                self.cache.clear();
                 self.selected = 0;
-                (0..self.rows.len(), 0)
+                self.rows
+                    .splice(0..self.rows.len(), items.into_iter().map(|item| Row { depth: 0, item }));
             }
-            Load::Children(_) => (i + 1..i + 1, self.rows[i].depth + 1),
-            Load::Files(parent, _) => {
-                // 实时索引在翻页期间可能发生变化。
-                let seen: std::collections::HashSet<_> = self.rows[..i]
+            Load::Children(parent_id) => {
+                if self.cache.len() >= 256 {
+                    self.cache.clear();
+                }
+                self.cache.insert(parent_id, items.clone());
+                let Some(i) = self
+                    .rows
                     .iter()
-                    .filter_map(Row::entry)
-                    .filter(|e| e.id.is_none() && e.parent == parent)
-                    .map(|e| e.path.as_str())
-                    .collect();
-                items.retain(
-                    |item| !matches!(item, Item::Entry(e) if seen.contains(e.path.as_str())),
-                );
-                (i..i + 1, self.rows[i].depth)
+                    .position(|r| r.entry().is_some_and(|e| e.id == Some(parent_id)))
+                else {
+                    return;
+                };
+                if self.open(i) {
+                    return;
+                }
+                let depth = self.rows[i].depth + 1;
+                let inserted = items.len();
+                self.rows
+                    .splice(i + 1..i + 1, items.into_iter().map(|item| Row { depth, item }));
+                if self.selected > i {
+                    self.selected += inserted;
+                }
             }
-            Load::Directories(_) => (i..i + 1, self.rows[i].depth),
-        };
-        self.rows
-            .splice(range, items.into_iter().map(|item| Row { depth, item }));
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        self.count_files();
+            Load::Directories(cursor) => {
+                let Some(idx) = self.rows.iter().position(|r| {
+                    matches!(
+                        &r.item,
+                        Item::More(Load::Directories(c), _)
+                            if c.view.parent == cursor.view.parent && c.offset == cursor.offset
+                    )
+                }) else {
+                    return;
+                };
+                let depth = self.rows[idx].depth;
+                let inserted = items.len();
+                self.rows
+                    .splice(idx..idx + 1, items.into_iter().map(|item| Row { depth, item }));
+                if self.selected > idx {
+                    self.selected = self.selected.saturating_add(inserted).saturating_sub(1);
+                }
+                self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+            }
+            Load::Files(parent, offset) => {
+                let Some(idx) = self.rows.iter().position(|r| {
+                    matches!(
+                        &r.item,
+                        Item::More(Load::Files(p, o), _) if *p == parent && *o == offset
+                    )
+                }) else {
+                    return;
+                };
+                let depth = self.rows[idx].depth;
+                let inserted = items.len();
+                self.rows
+                    .splice(idx..idx + 1, items.into_iter().map(|item| Row { depth, item }));
+                if self.selected > idx {
+                    self.selected = self.selected.saturating_add(inserted).saturating_sub(1);
+                }
+                self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+            }
+        }
     }
 
-    pub fn count_files(&mut self) {
-        self.files = self
-            .rows
-            .iter()
-            .filter_map(Row::entry)
-            .filter(|e| e.id.is_none())
-            .count();
-    }
     pub fn activate(&mut self) -> Option<Load> {
         let i = self.selected;
         let row = self.rows.get(i)?;
@@ -303,14 +333,20 @@ impl Tree {
             Item::More(load, _) => Some(load.clone()),
             Item::Entry(e) if self.expandable(e) => {
                 if !self.open(i) {
-                    return e.id.map(Load::Children);
+                    let id = e.id?;
+                    if let Some(items) = self.cache.get(&id).cloned() {
+                        let depth = row.depth + 1;
+                        self.rows
+                            .splice(i + 1..i + 1, items.into_iter().map(|item| Row { depth, item }));
+                        return None;
+                    }
+                    return Some(Load::Children(id));
                 }
                 let count = self.rows[i + 1..]
                     .iter()
                     .take_while(|r| r.depth > row.depth)
                     .count();
                 self.rows.drain(i + 1..i + 1 + count);
-                self.count_files();
                 None
             }
             _ => None,

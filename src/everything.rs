@@ -310,6 +310,7 @@ struct Query {
     flags: u32,
     sort: u32,
     files: bool,
+    require_size: bool,
 }
 
 impl Query {
@@ -334,7 +335,7 @@ impl Query {
                 "file_size_unindexed",
                 "Everything 未开启文件大小索引",
             )),
-            PATH_ASC if self.files && self.flags & SIZE == 0 => Err(Error::new(
+            PATH_ASC if self.require_size && self.flags & SIZE == 0 => Err(Error::new(
                 "file_size_unindexed",
                 "Everything 文件大小索引不可用，已停止补算",
             )),
@@ -473,6 +474,7 @@ impl Everything {
                     | if date_modified { DATE_MODIFIED } else { 0 },
                 sort: PATH_ASC,
                 files: false,
+                require_size: false,
             },
             cancel,
         )
@@ -500,6 +502,7 @@ impl Everything {
                     FileSort::DateModifiedAsc => DATE_MODIFIED_ASC,
                 },
                 files: true,
+                require_size: false,
             },
             cancel,
         )
@@ -521,6 +524,7 @@ impl Everything {
                     | if attributes { ATTRIBUTES } else { 0 },
                 sort: SIZE_DESC,
                 files: true,
+                require_size: false,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -551,6 +555,7 @@ impl Everything {
                     | if attributes { ATTRIBUTES } else { 0 },
                 sort: SIZE_DESC,
                 files: true,
+                require_size: false,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -582,8 +587,35 @@ impl Everything {
                     | if attributes { ATTRIBUTES } else { 0 },
                 sort: SIZE_DESC,
                 files: true,
+                require_size: false,
             },
             Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn query_all_files(
+        &self,
+        scope: &str,
+        offset: u32,
+        file_size: bool,
+        attributes: bool,
+        date_modified: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        self.request(
+            Query {
+                search: path_search("file: path:", Path::new(scope)),
+                offset,
+                max: ROLLUP_BATCH,
+                flags: FULL_PATH
+                    | if file_size { SIZE } else { 0 }
+                    | if attributes { ATTRIBUTES } else { 0 }
+                    | if date_modified { DATE_MODIFIED } else { 0 },
+                sort: PATH_ASC,
+                files: true,
+                require_size: false,
+            },
+            cancel,
         )
     }
 
@@ -596,6 +628,7 @@ impl Everything {
                 flags: FULL_PATH | SIZE,
                 sort: PATH_ASC,
                 files: true,
+                require_size: true,
             },
             cancel,
         )
@@ -1013,6 +1046,7 @@ fn replacement_query() -> Query {
         flags: FULL_PATH,
         sort: PATH_ASC,
         files: false,
+        require_size: false,
     }
 }
 enum WaitResult {
@@ -1078,6 +1112,7 @@ mod tests {
             .unwrap();
         assert_eq!(query.flags, FULL_PATH);
         query.files = true;
+        query.require_size = true;
         query.sort = NAME_ASC;
         query.flags |= SIZE | DATE_MODIFIED | ATTRIBUTES;
         query.restrict_to_index(|_| false).unwrap();

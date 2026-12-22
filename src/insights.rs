@@ -531,6 +531,14 @@ fn build_hotspot_specs(
     specs
 }
 
+pub struct LocalDownloadFiles {
+    pub dir: PathBuf,
+    pub msi_rows: Vec<NativeRow>,
+    pub msi_total: u32,
+    pub all_rows: Vec<NativeRow>,
+    pub all_total: u32,
+}
+
 pub struct SnapshotInsightInputs {
     pub snapshot_id: i64,
     pub info: Snapshot,
@@ -539,6 +547,7 @@ pub struct SnapshotInsightInputs {
     pub loaded_dirs: HashMap<i64, Directory>,
     pub hotspot_specs: Vec<(&'static str, &'static str, &'static str, PathBuf)>,
     pub matched_dirs: HashMap<String, Directory>,
+    pub local_downloads: Option<LocalDownloadFiles>,
 }
 
 pub fn load_snapshot_insight_inputs(
@@ -570,6 +579,27 @@ pub fn load_snapshot_insight_inputs(
             .map(|d| (d.path.to_lowercase(), d))
             .collect();
 
+    let local_downloads = if db::has_files(conn, snapshot_id)?
+        && let Some(dir) = catalog
+            .roots
+            .get("Downloads")
+            .filter(|dir| in_scope(&info.scope, dir))
+            .cloned()
+    {
+        let (msi_total, msi_rows) = db::direct_files_ext(conn, snapshot_id, &dir, "msi", 512)?;
+        let (all_total, all_rows) =
+            db::subtree_files(conn, snapshot_id, &dir, DOWNLOADS_SCAN_MAX)?;
+        Some(LocalDownloadFiles {
+            dir,
+            msi_rows,
+            msi_total,
+            all_rows,
+            all_total,
+        })
+    } else {
+        None
+    };
+
     Ok(SnapshotInsightInputs {
         snapshot_id,
         info,
@@ -578,6 +608,7 @@ pub fn load_snapshot_insight_inputs(
         loaded_dirs,
         hotspot_specs,
         matched_dirs,
+        local_downloads,
     })
 }
 
@@ -598,6 +629,7 @@ pub fn build_storage_insights(
         loaded_dirs,
         hotspot_specs,
         matched_dirs,
+        local_downloads,
     } = inputs;
     let now_ms = i64::try_from(now()).unwrap_or(i64::MAX);
     let mut warnings = Vec::new();
@@ -676,6 +708,11 @@ pub fn build_storage_insights(
             dl_rep,
             matched_set,
         )
+    } else if let Some(local) = local_downloads {
+        let installers = analyze_old_installers(&local.dir, &local.msi_rows, local.msi_total, now_ms);
+        let (downloads, paths) =
+            analyze_old_downloads_with_paths(&local.dir, &local.all_rows, local.all_total, now_ms);
+        (installers, downloads, paths)
     } else {
         let (mut installers, mut downloads) = empty_downloads_reports(downloads_in_scope.clone());
         let mut paths = HashSet::new();
@@ -710,7 +747,7 @@ pub fn build_storage_insights(
                         warnings.push(format!("历史下载检索失败，{}", err.detail));
                     }
                 }
-            } else {
+            } else if !sdk_ready {
                 warnings.push("Everything 未就绪，已跳过下载目录检查。".to_owned());
             }
         } else {
@@ -1137,6 +1174,7 @@ mod tests {
             loaded_dirs: HashMap::new(),
             hotspot_specs: Vec::new(),
             matched_dirs: HashMap::new(),
+            local_downloads: None,
         };
         let sdk = Everything::disconnected();
         let report = build_storage_insights(inputs, &catalog, Some(&sdk), true, false, true, false);

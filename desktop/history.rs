@@ -1,4 +1,8 @@
-use crate::{Lens, Work, zh::*};
+use crate::{
+    Lens, Work,
+    theme::{self, Palette},
+    zh::*,
+};
 use cpui::Ui;
 use dir_lens::{
     growth::{Comparison, SnapshotRef},
@@ -125,27 +129,36 @@ impl Lens {
     }
     pub fn history_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let h = &mut self.history;
         let u = &self.prefs.unit;
         let mut run = false;
-        ui.column().fill().bg(t.muted).p(22).gap(14).children(|ui| {
+        ui.column().fill().bg(p.canvas).p(20).gap(12).children(|ui| {
             ui.row().w_fill().gap(12).children(|ui| {
                 ui.heading("历史快照对比");
-                ui.badge(format!("{} 份完整快照", h.snapshots.len()));
+                theme::pill(ui, format!("{} 份完整快照", h.snapshots.len()), p.neutral);
                 ui.spacer();
                 if h.after != 0 {
                     let input = ui
                         .text_input(&mut h.term)
+                        .icon(cpui::IconName::Search)
                         .placeholder("搜索目录路径或软件名称")
                         .max_length(120)
                         .w((w * 0.24).max(180.))
                         .disabled(self.pending)
                         .response();
-                    run = ui.button("重新对比").primary().disabled(self.pending).clicked() || input.submitted();
+                    run = ui
+                        .button("重新对比")
+                        .primary()
+                        .disabled(self.pending)
+                        .clicked()
+                        || input.submitted();
                 }
             });
             if h.after == 0 {
-                ui.text("需要同一卷、同一来源的两份完整快照。请按 F5 采集，完成后再回来对比。");
+                ui.empty("暂无可对比快照")
+                    .icon(cpui::IconName::HardDrive)
+                    .description("需要同一卷、同一来源的两份完整快照。请点击顶栏「采集快照」采集完成后再回来对比。");
                 return;
             }
             let later: Vec<_> = h
@@ -160,10 +173,18 @@ impl Lens {
             let earlier: Vec<_> = h.snapshots.iter().filter(|a| compatible(a, b)).map(pick).collect();
             let mut new_after = false;
             ui.row().w_fill().gap(12).children(|ui| {
-                ui.text("基准快照");
-                run |= ui.select(&mut h.before, &earlier).w_fill().disabled(self.pending).changed();
-                ui.text("→ 对比快照");
-                new_after = ui.select(&mut h.after, &later).w_fill().disabled(self.pending).changed();
+                ui.text("基准快照").muted();
+                run |= ui
+                    .select(&mut h.before, &earlier)
+                    .w_fill()
+                    .disabled(self.pending)
+                    .changed();
+                ui.text("→ 对比快照").muted();
+                new_after = ui
+                    .select(&mut h.after, &later)
+                    .w_fill()
+                    .disabled(self.pending)
+                    .changed();
             });
             if new_after {
                 h.choose_base();
@@ -171,46 +192,91 @@ impl Lens {
                 return;
             }
             if run || self.pending {
-                ui.text("正在核对目录和软件归属…").muted();
+                ui.column()
+                    .fill()
+                    .bg(p.card)
+                    .bordered()
+                    .rounded(10)
+                    .p(20)
+                    .gap(10)
+                    .children(|ui| {
+                        ui.row().gap(8).children(|ui| {
+                            ui.spinner();
+                            ui.text("正在核对目录和软件归属…").muted();
+                        });
+                        ui.skeleton().h(18);
+                        ui.skeleton().h(18).w(360);
+                    });
                 return;
             }
             let Some(r) = &h.result else {
-                ui.text(&self.notice).text_color(t.danger);
+                if !self.notice.is_empty() {
+                    ui.alert(&self.notice).danger();
+                }
                 return;
             };
             let a = h.snapshots.iter().find(|s| s.id == h.before).unwrap();
             let used = |s: &Snapshot| s.volume_used_bytes.as_ref()?.parse::<i128>().ok();
             let volume = used(b).zip(used(a)).map(|(b, a)| b - a);
+            let net_num = r.directory_net_bytes.as_ref().and_then(|n| n.parse::<i128>().ok());
+            let cnt_diff = i64::from(b.count) - i64::from(a.count);
+            let kpi_color = |sign: i128| {
+                if sign > 0 {
+                    p.danger.1
+                } else if sign < 0 {
+                    p.safe.1
+                } else {
+                    t.foreground
+                }
+            };
             ui.row().w_fill().gap(12).children(|ui| {
-                for (label, value) in [
-                    ("磁盘已用变化", delta(volume, u)),
-                    (
-                        "可比目录净变化",
-                        delta(r.directory_net_bytes.as_ref().and_then(|n| n.parse().ok()), u),
-                    ),
-                    ("目录数量变化", format!("{:+}", i64::from(b.count) - i64::from(a.count))),
+                for (label, value, color) in [
+                    ("磁盘已用变化", delta(volume, u), kpi_color(volume.unwrap_or(0))),
+                    ("可比目录净变化", delta(net_num, u), kpi_color(net_num.unwrap_or(0))),
+                    ("目录数量变化", format!("{cnt_diff:+}"), kpi_color(i128::from(cnt_diff))),
                 ] {
-                    ui.column().w_fill().p(16).rounded_md().bg(t.background).gap(6).children(|ui| {
-                        ui.text(label).muted();
-                        ui.text(value).text_size(22).font_semibold();
-                    });
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .rounded(10)
+                        .bordered()
+                        .shadow_sm()
+                        .bg(p.card)
+                        .gap(6)
+                        .children(|ui| {
+                            ui.text(label).text_sm().muted();
+                            ui.text(value)
+                                .text_size(22)
+                                .font_semibold()
+                                .tabular_nums(true)
+                                .text_color(color);
+                        });
                 }
             });
-            ui.text(&h.coverage).muted();
-            ui.row().w_fill().gap(8).children(|ui|{
-            ui.segmented(&mut h.group).children(|g| {
-                g.item(0, "目录增长");
-                g.item(1, "目录减少");
-                g.item(2, "仅一次可见");
-                g.item(3, "软件增长");
-                g.item(4, "软件减少");
+            ui.text(&h.coverage).text_sm().muted();
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.segmented(&mut h.group).children(|g| {
+                    g.item(0, "目录增长");
+                    g.item(1, "目录减少");
+                    g.item(2, "仅一次可见");
+                    g.item(3, "软件增长");
+                    g.item(4, "软件减少");
+                });
+                ui.spacer();
+                ui.checkbox(&mut h.trend, "卷趋势");
+                if h.group != 2 {
+                    ui.checkbox(&mut h.map, "矩形图");
+                }
             });
-            ui.spacer();ui.checkbox(&mut h.trend,"卷趋势");
-            if h.group!=2{ui.checkbox(&mut h.map,"矩形图");}
-            });
-            if h.trend{
-                let points:Vec<_>=h.snapshots.iter().rev().filter(|s|s.source==b.source&&s.volume_id==b.volume_id&&s.scope==b.scope).map(|s|(format!("#{}  {}",s.id,date(Some(s.started as i64))),s.volume_used_bytes.clone())).collect();
-                crate::charts::trend(ui,&points,u);
+            if h.trend {
+                let points: Vec<_> = h
+                    .snapshots
+                    .iter()
+                    .rev()
+                    .filter(|s| s.source == b.source && s.volume_id == b.volume_id && s.scope == b.scope)
+                    .map(|s| (format!("#{}  {}", s.id, date(Some(s.started as i64))), s.volume_used_bytes.clone()))
+                    .collect();
+                crate::charts::trend(ui, &points, u);
             }
             let rows = match h.group {
                 0 => &r.directory_growth,
@@ -219,46 +285,102 @@ impl Lens {
                 3 => &r.software_growth,
                 _ => &r.software_decline,
             };
-            if h.map&&h.group!=2{
-                let items:Vec<_>=rows.iter().map(|v|{
-                    let n=v.delta_bytes.as_ref().and_then(|s|s.parse::<i128>().ok());
-                    (v.name.as_str(),n.unwrap_or(0).unsigned_abs() as f64,delta(n,u))
-                }).collect();
-                crate::charts::treemap(ui,&items);
+            if h.map && h.group != 2 {
+                let items: Vec<_> = rows
+                    .iter()
+                    .map(|v| {
+                        let n = v.delta_bytes.as_ref().and_then(|s| s.parse::<i128>().ok());
+                        (v.name.as_str(), n.unwrap_or(0).unsigned_abs() as f64, delta(n, u))
+                    })
+                    .collect();
+                crate::charts::treemap(ui, &items);
                 return;
             }
-            ui.column().fill().rounded_md().bg(t.background).p(14).gap(8).children(|ui| {
-                ui.row().w_fill().gap(10).children(|ui| {
-                    ui.text(if h.group < 3 { "目录路径" } else { "软件名称" }).w_fill().muted();
-                    for label in ["基准占用", "对比占用", "变化"] {
-                        ui.text(label).w(128).muted();
+            ui.column()
+                .fill()
+                .rounded(10)
+                .bordered()
+                .shadow_sm()
+                .bg(p.card)
+                .p(14)
+                .gap(8)
+                .children(|ui| {
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.text(if h.group < 3 { "目录路径" } else { "软件名称" })
+                            .text_sm()
+                            .w_fill()
+                            .muted();
+                        for label in ["基准占用", "对比占用", "变化"] {
+                            ui.row().w(128).justify_end().children(|ui| {
+                                ui.text(label).text_sm().muted();
+                            });
+                        }
+                    });
+                    ui.separator();
+                    if rows.is_empty() {
+                        ui.empty("没有符合当前条件的变化")
+                            .icon(cpui::IconName::Check)
+                            .description("请检查上方大小覆盖情况，必要时补算后再采集。");
+                    } else {
+                        ui.list(rows.len())
+                            .row_height(42.)
+                            .fill()
+                            .scroll_smooth()
+                            .row_key(|i| &rows[i].key)
+                            .show(|ui, i| {
+                                let row = &rows[i];
+                                let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
+                                ui.row()
+                                    .fill()
+                                    .px(6)
+                                    .rounded(6)
+                                    .bg(bg)
+                                    .hover(|s| s.bg(bg.mix(t.accent, 0.06)))
+                                    .gap(10)
+                                    .children(|ui| {
+                                        ui.text(&row.name)
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&row.name)
+                                            .selectable();
+                                        ui.row().w(128).justify_end().children(|ui| {
+                                            ui.text(amount(row.before_bytes.as_deref(), u))
+                                                .tabular_nums(true)
+                                                .muted();
+                                        });
+                                        ui.row().w(128).justify_end().children(|ui| {
+                                            ui.text(amount(row.after_bytes.as_deref(), u))
+                                                .tabular_nums(true);
+                                        });
+                                        let n: Option<i128> =
+                                            row.delta_bytes.as_ref().and_then(|v| v.parse().ok());
+                                        let label = match row.state {
+                                            "only_after" => "仅后次可见".into(),
+                                            "only_before" => "仅前次可见".into(),
+                                            _ => delta(n, u),
+                                        };
+                                        ui.row().w(128).justify_end().children(|ui| {
+                                            if matches!(row.state, "only_after" | "only_before") {
+                                                theme::pill(ui, label, p.neutral);
+                                            } else {
+                                                ui.text(label)
+                                                    .font_semibold()
+                                                    .tabular_nums(true)
+                                                    .text_color(if n.is_some_and(|v| v > 0) {
+                                                        p.danger.1
+                                                    } else if n.is_some_and(|v| v < 0) {
+                                                        p.safe.1
+                                                    } else {
+                                                        t.muted_foreground
+                                                    });
+                                            }
+                                        });
+                                    });
+                            });
                     }
                 });
-                ui.separator();
-                if rows.is_empty() {
-                    ui.text("没有符合当前条件的变化。请检查上方大小覆盖情况，必要时补算后再采集。")
-                        .muted();
-                }
-                ui.list(rows.len()).row_height(40.).fill().row_key(|i| &rows[i].key).show(|ui, i| {
-                    let row = &rows[i];
-                    ui.row().fill().gap(10).children(|ui| {
-                        ui.text(&row.name).w_fill().truncate().tooltip(&row.name).selectable();
-                        ui.text(amount(row.before_bytes.as_deref(), u)).w(128);
-                        ui.text(amount(row.after_bytes.as_deref(), u)).w(128);
-                        let n = row.delta_bytes.as_ref().and_then(|v| v.parse().ok());
-                        let label = match row.state {
-                            "only_after" => "仅后次可见".into(),
-                            "only_before" => "仅前次可见".into(),
-                            _ => delta(n, u),
-                        };
-                        ui.text(label)
-                            .w(128)
-                            .font_semibold()
-                            .text_color(if n.is_some_and(|v| v > 0) { t.danger } else { t.accent });
-                    });
-                });
-            });
             ui.text("每组最多显示 50 项。搜索只筛选排行，净变化按可比目录去重计算。仅一次可见可能源于索引变化。")
+                .text_sm()
                 .muted();
         });
         if run && !self.pending {

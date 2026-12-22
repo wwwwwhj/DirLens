@@ -15,6 +15,7 @@ fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
             ctx.frame(&mut surface, app);
             assert!(!app.failed, "{}", app.notice);
             if !app.pending
+                && app.expanding.is_empty()
                 && app.job.is_none()
                 && (!app.picked || app.tree.entry().is_none() || app.inspection.is_some())
             {
@@ -47,7 +48,8 @@ fn mixed_pages_annotation_and_cancel() {
     let mut step = driver();
     step(&mut app, None, "");
     app.tree.filter.sort = Sort::Name;
-    step(&mut app, Some(Key::F5), "");
+    app.task(Task::Inventory);
+    step(&mut app, None, "");
     assert_eq!(
         app.snap.as_ref().map(|s| s.count),
         Some(100_000),
@@ -62,14 +64,31 @@ fn mixed_pages_annotation_and_cancel() {
             .position(|r| r.entry().is_some_and(|e| e.name == name))
             .expect("缺少测试行")
     };
-    assert_eq!(find(&app, "b.bin"), 102);
-    app.tree.selected = 100;
-    app.selected(true);
-    step(&mut app, Some(Key::Down), "mixed");
-    assert_eq!(app.tree.selected, 101);
-    assert!(app.tree.entry().unwrap().id.is_none());
+    assert!(
+        app.tree
+            .rows
+            .iter()
+            .filter_map(|r| r.entry())
+            .all(|e| e.id.is_some())
+    );
+    let first_id = app.tree.rows[0].entry().unwrap().id.unwrap();
     step(&mut app, Some(Key::Home), "");
     step(&mut app, Some(Key::Right), "");
+    assert!(app.tree.open(0));
+    assert!(app.tree.cache.contains_key(&first_id));
+    assert!(
+        app.tree
+            .rows
+            .iter()
+            .filter_map(|r| r.entry())
+            .all(|e| e.id.is_some())
+    );
+    step(&mut app, Some(Key::Left), "");
+    assert!(!app.tree.open(0));
+    // 命中本地子节点缓存时同步秒开，不挂起 expanding 或全局 pending。
+    app.activate();
+    assert!(app.expanding.is_empty() && !app.pending && app.tree.open(0));
+    step(&mut app, None, "mixed");
     app.tree.selected = 101;
     step(&mut app, Some(Key::Enter), "");
     app.tree.selected = find(&app, "子目录 128");
@@ -116,6 +135,19 @@ fn mixed_pages_annotation_and_cancel() {
     );
     step(&mut app, Some(Key::Left), "");
     step(&mut app, Some(Key::Left), "");
+    app.tree.selected = app
+        .tree
+        .rows
+        .iter()
+        .position(|r| matches!(r.item, Item::More(Load::Directories(_), _)))
+        .unwrap();
+    step(&mut app, Some(Key::Enter), "");
+    assert_eq!(app.tree.entry().unwrap().name, "合成测试目录 000100");
+    // 开启本地直属文件开关后，应直接从本地 SQLite 快照加载文件及翻页（0 实时 Everything IPC）。
+    app.tree.filter.files = true;
+    app.load(Load::Root);
+    step(&mut app, None, "");
+    assert!(app.tree.rows.iter().any(|r| r.entry().is_some_and(|e| e.id.is_none() && e.name == "b.bin")));
     app.tree.selected = find(&app, "合成测试目录 000002");
     step(&mut app, Some(Key::Right), "");
     app.tree.selected = app
@@ -125,20 +157,17 @@ fn mixed_pages_annotation_and_cancel() {
         .position(|r| matches!(r.item, Item::More(Load::Files(_, 100), _)))
         .unwrap();
     step(&mut app, Some(Key::Enter), "");
-    app.tree.selected = find(&app, "历史记录 104.log");
-    app.selected(true);
-    step(&mut app, None, "file");
-    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
-    assert!(file.detail.is_none() && file.runtime.is_none());
-    assert_eq!(app.tree.entry().unwrap().bytes.as_deref(), Some("107520"));
-    app.tree.selected = app
-        .tree
-        .rows
-        .iter()
-        .position(|r| matches!(r.item, Item::More(Load::Directories(_), _)))
-        .unwrap();
-    step(&mut app, Some(Key::Enter), "");
-    assert_eq!(app.tree.entry().unwrap().name, "合成测试目录 000100");
+    assert_eq!(
+        app.tree.rows[find(&app, "历史记录 104.log")]
+            .entry()
+            .unwrap()
+            .bytes
+            .as_deref(),
+        Some("107520")
+    );
+    app.tree.filter.files = false;
+    app.load(Load::Root);
+    step(&mut app, None, "");
     app.task(Task::Inventory);
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.job.is_none() {
@@ -154,22 +183,23 @@ fn mixed_pages_annotation_and_cancel() {
     step(&mut app, None, "");
     assert_eq!(app.snap.as_ref().unwrap().id, id);
     assert!(app.notice.contains("已取消"), "{}", app.notice);
-    step(&mut app, Some(Key::F4), "settings");
+    app.navigate(Tab::Settings);
+    step(&mut app, None, "settings");
+    dpi_dark(&mut app, 1400, 880, 1., "dark_settings");
     assert!(app.tab == Tab::Settings);
     app.prefs.default_sort = Sort::Name;
     app.prefs.snapshots_per_drive = 2;
-    app.prefs.show_files = false;
     app.dirty = true;
     app.save_preferences();
     step(&mut app, None, "");
-    assert!(!app.dirty && !app.tree.filter.files && app.tree.files == 0);
+    assert!(!app.dirty);
     app.send(Work::Preferences(None));
     step(&mut app, None, "");
     assert_eq!(app.prefs.snapshots_per_drive, 2);
-    assert!(!app.prefs.show_files);
     app.task(Task::Rollup);
     step(&mut app, None, "");
-    step(&mut app, Some(Key::F2), "");
+    app.navigate(Tab::Space);
+    step(&mut app, None, "");
     assert!(
         app.tab == Tab::Space && app.space.map.as_ref().is_some_and(|p| !p.rows.is_empty()),
         "{}",
@@ -181,14 +211,16 @@ fn mixed_pages_annotation_and_cancel() {
         step(&mut app, None, "");
         assert!(app.notice.is_empty(), "{}", app.notice);
     }
-    assert!(app.space.large.as_ref().is_some_and(|v| !v.is_empty()));
+    assert_eq!(app.space.large.as_ref().map(Vec::len), Some(111));
     app.space.mode = 1;
     dpi(&mut app, 1400, 880, 1., "large");
     assert!(app.space.groups.is_some() && app.space.insights.is_some());
-    step(&mut app, Some(Key::F5), "");
+    app.task(Task::Inventory);
+    step(&mut app, None, "");
     app.task(Task::Rollup);
     step(&mut app, None, "");
-    step(&mut app, Some(Key::F3), "");
+    app.navigate(Tab::History);
+    step(&mut app, None, "");
     assert!(
         app.tab == Tab::History && app.history.result.is_some(),
         "{}",
@@ -216,7 +248,8 @@ fn real_inventory_and_analysis() {
     let mut step = driver();
     step(&mut app, None, "");
     assert!(app.ready());
-    step(&mut app, Some(Key::F5), "");
+    app.task(Task::Inventory);
+    step(&mut app, None, "");
     assert!(app.current(), "{}", app.notice);
     app.tree.selected = app
         .tree
@@ -231,32 +264,29 @@ fn real_inventory_and_analysis() {
     let dir = app.inspection.as_ref().unwrap().as_ref().unwrap();
     assert!(dir.detail.is_some() && dir.runtime.is_none());
     let parent = app.tree.entry().unwrap().id;
-    let mut children = app
+    let child_idx = app
         .tree
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.depth == 1);
-    assert!(children.any(|(_, r)| {
-        r.entry()
-            .is_some_and(|e| e.parent == parent && e.id.is_some())
-    }));
-    app.tree.selected = children
         .find(|(_, r)| {
-            r.entry()
-                .is_some_and(|e| e.parent == parent && e.id.is_none())
+            r.depth == 1
+                && r.entry()
+                    .is_some_and(|e| e.parent == parent && e.id.is_some())
         })
-        .expect("缺少直属文件")
+        .expect("缺少子目录")
         .0;
+    app.tree.selected = child_idx;
     app.selected(true);
     step(&mut app, None, "");
-    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
-    assert!(file.detail.is_none() && file.runtime.is_none());
+    let child = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    assert!(child.detail.is_some() && child.runtime.is_none());
     app.inspect_selection(true);
     step(&mut app, None, "");
-    let file = app.inspection.as_ref().unwrap().as_ref().unwrap();
+    let child = app.inspection.as_ref().unwrap().as_ref().unwrap();
     assert!(
-        file.runtime
+        child
+            .runtime
             .as_ref()
             .unwrap()
             .as_ref()
@@ -265,7 +295,8 @@ fn real_inventory_and_analysis() {
             .raw
             .is_some()
     );
-    step(&mut app, Some(Key::F2), "");
+    app.navigate(Tab::Space);
+    step(&mut app, None, "");
     assert!(app.space.map.as_ref().is_some_and(|p| !p.rows.is_empty()));
     for mode in 1..=3 {
         app.space.mode = mode;
@@ -278,20 +309,26 @@ fn real_inventory_and_analysis() {
         app.space.insights.as_ref().unwrap().snapshot_id,
         app.snap.as_ref().unwrap().id
     );
-    step(&mut app, Some(Key::F5), "");
-    step(&mut app, Some(Key::F3), "");
+    app.task(Task::Inventory);
+    step(&mut app, None, "");
+    app.navigate(Tab::History);
+    step(&mut app, None, "");
     assert_eq!(app.history.snapshots.len(), 2);
     assert!(app.history.result.is_some(), "真实快照对比失败");
-    step(&mut app, Some(Key::F7), "");
+    app.navigate(Tab::Junk);
+    step(&mut app, None, "");
     assert!(app.analysis.summary.is_some() && !app.tree.rows.is_empty());
-    step(&mut app, Some(Key::F8), "");
+    app.navigate(Tab::Dev);
+    step(&mut app, None, "");
     assert!(app.tree.filter.mode == dir_lens::db::Mode::Development);
     app.send(Work::Projects);
     step(&mut app, None, "");
     assert!(app.analysis.projects.is_some());
-    step(&mut app, Some(Key::F9), "");
+    app.navigate(Tab::Residue);
+    step(&mut app, None, "");
     assert!(app.analysis.report.is_some(), "疑似残留查询失败");
-    step(&mut app, Some(Key::F10), "");
+    app.navigate(Tab::Software);
+    step(&mut app, None, "");
     assert!(
         app.space
             .groups
@@ -481,14 +518,18 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
-    step(&mut app, Some(Key::F2), "space");
+    app.navigate(Tab::Space);
+    step(&mut app, None, "space");
+    dpi_dark(&mut app, 1400, 880, 1., "dark_space");
     assert_eq!(app.space.map.as_ref().unwrap().rows.len(), 12);
     app.send(Work::PathTrend(r"C:\设计素材".into()));
     step(&mut app, None, "");
     let points = &app.space.trend.as_ref().unwrap().1;
     assert_eq!(points.last().unwrap().1, Some((68 * gib).to_string()));
     assert_eq!(points[points.len() - 2].1, Some((56 * gib).to_string()));
-    step(&mut app, Some(Key::F3), "history");
+    app.navigate(Tab::History);
+    step(&mut app, None, "history");
+    dpi_dark(&mut app, 1400, 880, 1., "dark_history");
     app.history.map = true;
     app.history.trend = true;
     step(&mut app, None, "changes");
@@ -602,12 +643,20 @@ fn categories_rules_and_dpi() {
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
-    step(&mut app, Some(Key::F7), "");
+    app.navigate(Tab::Junk);
+    step(&mut app, None, "");
     assert_eq!(app.tree.rows.len(), entries.len());
-    assert_eq!(app.tree.files, 0);
     app.tree.selected = 2;
     app.selected(true);
     step(&mut app, None, "junk");
+    // 切到 Dev 再切回 Junk 应直接命中 list_cache，不触发全局 pending。
+    app.navigate(Tab::Dev);
+    step(&mut app, None, "");
+    assert_eq!(app.tree.rows.len(), entries.len());
+    app.navigate(Tab::Junk);
+    assert!(!app.pending && app.tree.rows.len() == entries.len() && app.picked);
+    assert_eq!(app.tree.selected, 2);
+    dpi_dark(&mut app, 1400, 880, 1., "dark_junk");
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     ctx.frame(&mut surface, &mut app);
@@ -635,7 +684,8 @@ fn categories_rules_and_dpi() {
     }
     dpi(&mut app, 760, 580, 1.25, "compact125");
     continuous_dpi(&mut app);
-    step(&mut app, Some(Key::F10), "software");
+    app.navigate(Tab::Software);
+    step(&mut app, None, "software");
     let group = &app.space.groups.as_ref().unwrap().groups[0];
     app.open_group(group.0.clone(), group.1.clone(), Some(Purpose::BuildOutput));
     step(&mut app, None, "");
@@ -669,26 +719,41 @@ fn categories_rules_and_dpi() {
     step(&mut app, None, "drafts");
     assert!(app.tab == Tab::Settings && app.drafts.len() == 1);
     app.drafts.clear();
-    step(&mut app, Some(Key::F7), "");
+    app.navigate(Tab::Junk);
+    step(&mut app, None, "");
     app.tree.filter.junk = Some(JunkClass::LogTemp);
     app.load(Load::Root);
     step(&mut app, None, "");
-    assert!(app.notice.is_empty() && app.tree.rows.is_empty());
-    step(&mut app, Some(Key::F8), "dev");
+    assert!(app.notice.is_empty() && app.tree.rows.is_empty() && app.tree_loaded);
+    app.navigate(Tab::Dev);
+    step(&mut app, None, "dev");
     assert_eq!(app.tree.rows.len(), entries.len());
+    // 空结果列表 Tab 切走再切回也应命中 list_cache，不触发 pending 重查。
+    app.navigate(Tab::Junk);
+    assert!(!app.pending && app.tree_loaded && app.tree.rows.is_empty());
+    app.navigate(Tab::Dev);
+    assert!(!app.pending && app.tree.rows.len() == entries.len());
     app.send(Work::Projects);
     step(&mut app, None, "projects");
     let projects = app.analysis.projects.as_ref().unwrap();
     assert_eq!(projects.len(), entries.len());
     assert_eq!(projects[0]["bytes"], "3990000000");
-    step(&mut app, Some(Key::F9), "residue");
+    app.navigate(Tab::Residue);
+    step(&mut app, None, "residue");
     let matches = &app.analysis.report.as_ref().unwrap().rows;
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].1, saved.software_name);
+    // 切走再切回 Tab::Residue 应直接复用缓存报告，不触发全局 pending；
+    // 此前未缓存的 Tab::Tree 也会正确触发加载而不是显示空白页。
+    app.navigate(Tab::Tree);
+    step(&mut app, None, "");
+    app.navigate(Tab::Residue);
+    assert!(!app.pending && app.analysis.report.as_ref().unwrap().rows.len() == 1);
     app.send(Work::Residue(app.snap.as_ref().unwrap().id, false));
     step(&mut app, None, "");
     assert!(app.analysis.report.as_ref().unwrap().rows.is_empty());
-    step(&mut app, Some(Key::F4), "");
+    app.navigate(Tab::Settings);
+    step(&mut app, None, "");
     app.admin.section = 1;
     app.send(Work::Admin(admin::Request::List));
     step(&mut app, None, "");
@@ -730,6 +795,18 @@ fn dpi(app: &mut Lens, w: u32, h: u32, scale: f32, name: &str) {
         std::fs::write(PathBuf::from(out).join(format!("{name}.bgrx")), pixels).unwrap();
     }
 }
+fn dpi_dark(app: &mut Lens, w: u32, h: u32, scale: f32, name: &str) {
+    let mut ctx = Context::new(style(Theme::dark()));
+    let mut surface = Offscreen::new(w as f32, h as f32, scale).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut surface, app);
+    }
+    let snap = surface.snapshot();
+    if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
+        let pixels: Vec<_> = snap.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        std::fs::write(PathBuf::from(out).join(format!("{name}.bgrx")), pixels).unwrap();
+    }
+}
 fn continuous_dpi(app: &mut Lens) {
     // 同一窗口上下文与同一份选中状态，逐次更换不同物理像素密度的绘制目标。
     let mut ctx = Context::new(style(Theme::light()));
@@ -764,4 +841,57 @@ fn continuous_dpi(app: &mut Lens) {
         }
         assert_eq!(app.tree.entry().unwrap().path, original, "DPI 轮次 {turn}");
     }
+}
+
+#[test]
+fn stale_half_year_boundaries() {
+    let day = 86_400_000_i64;
+    let now = 1_800_000_000_000_i64;
+    assert_eq!(zh::stale_half_year(None, now), None);
+    assert_eq!(zh::stale_half_year(Some(0), now), None);
+    assert_eq!(zh::stale_half_year(Some(now + day), now), None);
+    assert_eq!(zh::stale_half_year(Some(now - 179 * day), now), None);
+    assert_eq!(zh::stale_badge(Some(now - 180 * day), now).as_deref(), Some("半年未更"));
+    assert_eq!(
+        zh::stale_half_year(Some(now - 180 * day), now).as_deref(),
+        Some("超过半年未更新")
+    );
+    assert_eq!(zh::stale_badge(Some(now - 364 * day), now).as_deref(), Some("半年未更"));
+    assert_eq!(zh::stale_badge(Some(now - 365 * day), now).as_deref(), Some("1年未更"));
+    assert_eq!(
+        zh::stale_half_year(Some(now - 365 * day), now).as_deref(),
+        Some("超过 1 年未更新")
+    );
+    assert_eq!(zh::stale_badge(Some(now - 548 * day), now).as_deref(), Some("1.5年未更"));
+    assert_eq!(
+        zh::stale_half_year(Some(now - 548 * day), now).as_deref(),
+        Some("超过 1.5 年未更新")
+    );
+    assert_eq!(zh::stale_badge(Some(now - 730 * day), now).as_deref(), Some("2年未更"));
+    assert_eq!(
+        zh::stale_half_year(Some(now - 730 * day), now).as_deref(),
+        Some("超过 2 年未更新")
+    );
+    assert_eq!(zh::stale_badge(Some(now - 913 * day), now).as_deref(), Some("2.5年未更"));
+}
+
+#[test]
+fn dialog_cancel_and_dismiss_do_not_reopen() {
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name("dir-lens-dialog-cancel");
+    let mut app = Lens::new(home, true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    app.navigate(Tab::Settings);
+    step(&mut app, None, "");
+    app.admin.confirm = Some(admin::Confirm::Clear);
+    step(&mut app, None, "");
+    // 固定设置响应到达的时机，避免依赖启动线程和首帧绘制的先后顺序。
+    app.receive(Event::Preferences(AppSettings::default()));
+    assert!(app.tab == Tab::Settings && app.admin.confirm.is_some());
+    step(&mut app, Some(Key::Escape), "");
+    assert!(app.admin.confirm.is_none(), "Escape 应关闭确认弹窗并清理状态");
+    step(&mut app, None, "");
+    assert!(app.admin.confirm.is_none(), "关闭后下一帧不应重新弹出");
 }

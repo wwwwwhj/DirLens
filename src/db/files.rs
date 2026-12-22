@@ -8,7 +8,8 @@ const SHARE_READ_WRITE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
 
 const RESET: &str = "DROP VIEW IF EXISTS temp.directory;
     DROP VIEW IF EXISTS temp.explanation;
-    DROP VIEW IF EXISTS temp.evidence_candidate;";
+    DROP VIEW IF EXISTS temp.evidence_candidate;
+    DROP VIEW IF EXISTS temp.file;";
 
 fn invalid() -> Error {
     Error::new("snapshot_file", "独立快照文件已变化或不可用，请重新采集")
@@ -311,11 +312,22 @@ pub(super) fn bind(conn: &Connection, id: i64) -> Result<String> {
             conn.execute_batch(RESET)?;
         }
     } else {
+        let has_file_table = conn
+            .prepare(&format!(
+                "SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name='file'"
+            ))?
+            .exists([])?;
+        let file_view = if has_file_table {
+            format!("CREATE TEMP VIEW file AS SELECT * FROM {schema}.file;")
+        } else {
+            "CREATE TEMP VIEW file AS SELECT 0 AS snapshot, NULL AS parent_id, '' AS name, NULL AS bytes, NULL AS modified, NULL AS attrs WHERE 0;".to_owned()
+        };
         conn.execute_batch(&format!(
             "{RESET}
             CREATE TEMP VIEW directory AS SELECT * FROM {schema}.directory;
             CREATE TEMP VIEW explanation AS SELECT * FROM {schema}.explanation;
-            CREATE TEMP VIEW evidence_candidate AS SELECT * FROM {schema}.evidence_candidate;"
+            CREATE TEMP VIEW evidence_candidate AS SELECT * FROM {schema}.evidence_candidate;
+            {file_view}"
         ))?;
     }
     Ok(schema)

@@ -12,7 +12,7 @@
 
 ## 渲染与校验
 
-项目许可尚未确认，`Unknown` 仅为占位。分发前需确认项目授权、补齐对应许可文件并核实仓库地址。请保留随包的 Everything SDK 许可与版权声明。
+DirLens 采用 [MIT 许可证](../LICENSE)。便携包和安装包都包含 `LICENSE`、[第三方开源声明](../THIRD_PARTY_NOTICES.txt) 和 `vendor/everything/` 下的 SDK 许可与版权声明。更新依赖时，请按 `cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build` 核对声明中的版本、许可证和上游 NOTICE。发布前请核实仓库地址。
 
 仅检查模板结构、版本、下载地址和摘要格式时可运行下列命令。此检查允许全零占位，不读取产物。
 

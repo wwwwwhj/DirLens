@@ -1,6 +1,17 @@
-use crate::{Lens, Work, view::SORTS, zh::*};
-use cpui::Ui;
+use crate::{
+    Lens, Work,
+    theme::{self, Palette},
+    view::SORTS,
+    zh::*,
+};
+use cpui::{IconName as Icon, Tone, Ui};
 use dir_lens::settings::{PercentBasis, Theme, Unit};
+use windows::{
+    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    core::{HSTRING, w},
+};
+
+const EVERYTHING_URL: &str = "https://www.voidtools.com/";
 
 impl Lens {
     pub fn save_preferences(&mut self) {
@@ -13,10 +24,11 @@ impl Lens {
 
     pub fn settings_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
-        let pad = ((w - 1000.) / 2.).max(24.);
+        let p = Palette::of(&t);
+        let pad = ((w - 920.) / 2.).max(22.);
         ui.scroll()
             .fill()
-            .bg(t.muted)
+            .bg(p.canvas)
             .px(pad)
             .py(22)
             .gap(14)
@@ -25,7 +37,7 @@ impl Lens {
                     ui.heading("应用设置");
                     ui.spacer();
                     if self.dirty {
-                        ui.text("更改尚未保存").muted();
+                        theme::pill(ui, "更改尚未保存", p.suspect);
                     }
                     if ui
                         .button("放弃更改")
@@ -44,23 +56,26 @@ impl Lens {
                         self.save_preferences();
                     }
                 });
-                let p = &mut self.prefs;
+                let prefs = &mut self.prefs;
                 let changed = &mut self.dirty;
                 ui.column()
                     .w_fill()
                     .disabled(self.pending)
                     .p(20)
-                    .rounded_md()
-                    .bg(t.background)
-                    .gap(16)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .bg(p.card)
+                    .gap(14)
                     .children(|ui| {
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.text("外观与目录树").font_semibold().w_fill();
-                            ui.checkbox(&mut self.browse.compact, "本次会话使用紧凑行高");
+                            ui.switch(&mut self.browse.compact, "本次会话使用紧凑行高");
                         });
+                        ui.separator();
                         ui.row().w_fill().children(|ui| {
                             ui.text("主题模式").w_fill();
-                            *changed |= ui.segmented(&mut p.theme).children(|g| {
+                            *changed |= ui.segmented(&mut prefs.theme).children(|g| {
                                 g.item(Theme::System, "跟随系统");
                                 g.item(Theme::Light, "浅色");
                                 g.item(Theme::Dark, "深色");
@@ -68,7 +83,7 @@ impl Lens {
                         });
                         ui.row().w_fill().children(|ui| {
                             ui.text("容量单位").w_fill();
-                            *changed |= ui.segmented(&mut p.unit).children(|g| {
+                            *changed |= ui.segmented(&mut prefs.unit).children(|g| {
                                 g.item(Unit::Auto, "自动");
                                 g.item(Unit::GB, "GB");
                                 g.item(Unit::MB, "MB");
@@ -78,51 +93,59 @@ impl Lens {
                         });
                         ui.row().w_fill().children(|ui| {
                             ui.text("目录树占比").w_fill();
-                            *changed |= ui.segmented(&mut p.percent_basis).children(|g| {
+                            *changed |= ui.segmented(&mut prefs.percent_basis).children(|g| {
                                 g.item(PercentBasis::Parent, "占父目录");
                                 g.item(PercentBasis::Volume, "占磁盘已用");
                             });
                         });
                         ui.row().w_fill().children(|ui| {
                             ui.text("默认排序").w_fill();
-                            *changed |= ui.select(&mut p.default_sort, SORTS).w(180).changed();
+                            *changed |= ui.select(&mut prefs.default_sort, SORTS).w(180).changed();
                         });
+                        ui.separator();
                         ui.row().w_fill().gap(32).children(|ui| {
-                            *changed |= ui.checkbox(&mut p.show_files, "显示直属文件").changed();
-                            *changed |=
-                                ui.checkbox(&mut p.inspector_open, "展开详情面板").changed();
+                            *changed |= ui
+                                .switch(&mut prefs.inspector_open, "展开详情面板")
+                                .changed();
                         });
                     });
                 ui.column()
                     .w_fill()
                     .disabled(self.pending)
                     .p(20)
-                    .rounded_md()
-                    .bg(t.background)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .bg(p.card)
                     .gap(12)
                     .children(|ui| {
                         ui.text("采集与分析").font_semibold();
+                        ui.separator();
                         ui.row().w_fill().children(|ui| {
                             ui.text("每个驱动器保留的完整快照").w_fill();
-                            *changed |= ui.segmented(&mut p.snapshots_per_drive).children(|g| {
+                            *changed |= ui.segmented(&mut prefs.snapshots_per_drive).children(|g| {
                                 for n in 2..=8 {
                                     g.item(n, n);
                                 }
                             });
                         });
                         ui.text("下次成功采集该盘时会移除超出上限的旧快照。")
+                            .text_sm()
                             .muted();
                         *changed |= ui
-                            .checkbox(&mut p.path_software_inference, "根据路径推断软件归属")
+                            .switch(&mut prefs.path_software_inference, "根据路径推断软件归属")
                             .changed();
                         ui.text("更改后可在目录树中点「重新识别」更新当前快照。")
+                            .text_sm()
                             .muted();
                     });
                 ui.column()
                     .w_fill()
                     .p(20)
-                    .rounded_md()
-                    .bg(t.background)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .bg(p.card)
                     .gap(12)
                     .children(|ui| {
                         ui.row().w_fill().children(|ui| {
@@ -130,6 +153,7 @@ impl Lens {
                             ui.spacer();
                             if ui
                                 .button("重新检测")
+                                .icon(Icon::Refresh)
                                 .small()
                                 .disabled(self.busy())
                                 .clicked()
@@ -137,37 +161,68 @@ impl Lens {
                                 self.send(Work::Diagnose);
                             }
                         });
+                        ui.separator();
                         if let Some(s) = &self.provider {
-                            ui.text(format!(
-                                "{}  ·  {}  ·  {}",
-                                provider(s.state),
-                                s.version.as_deref().unwrap_or("--"),
-                                s.instance
-                            ));
-                            ui.flow().gap(16).children(|ui| {
+                            let ready = self.ready();
+                            ui.row().gap(8).children(|ui| {
+                                theme::pill(
+                                    ui,
+                                    provider(s.state),
+                                    if ready { p.safe } else { p.danger },
+                                );
+                                ui.text(format!(
+                                    "{} · {}",
+                                    s.version.as_deref().unwrap_or("--"),
+                                    s.instance
+                                ))
+                                .text_sm()
+                                .muted();
+                            });
+                            ui.flow().gap(8).children(|ui| {
                                 for (label, v) in [
                                     ("目录大小", s.folder_size),
                                     ("文件大小", s.file_size),
                                     ("属性", s.attributes),
                                     ("修改时间", s.date_modified),
                                 ] {
-                                    ui.text(format!(
-                                        "{label}  {}",
-                                        match v {
-                                            Some(true) => "已索引",
-                                            Some(false) => "未索引",
-                                            None => "未知",
-                                        }
-                                    ))
-                                    .muted();
+                                    let (txt, col) = match v {
+                                        Some(true) => ("已索引", p.safe),
+                                        Some(false) => ("未索引", p.suspect),
+                                        None => ("未知", p.neutral),
+                                    };
+                                    theme::pill(ui, format!("{label} · {txt}"), col);
                                 }
                             });
                             if let Some(e) = &s.error {
-                                ui.text(&e.detail).text_color(t.danger);
+                                ui.alert(&e.detail).danger();
                             }
                         }
-                        ui.text("快照、标注与规则随数据目录迁移，迁移计划在下次启动时执行。")
+                        ui.separator();
+                        ui.text("感谢 David Carpenter（voidtools）开发 Everything 并提供 SDK，让目录镜能直接读取已有索引。")
+                            .text_sm()
                             .muted();
+                        if ui
+                            .button(format!("Everything 官网  {EVERYTHING_URL}"))
+                            .link()
+                            .small()
+                            .icon(Icon::ExternalLink)
+                            .tooltip("在默认浏览器中打开 Everything 官网")
+                            .clicked()
+                        {
+                            let result = unsafe {
+                                ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    &HSTRING::from(EVERYTHING_URL),
+                                    None,
+                                    None,
+                                    SW_SHOWNORMAL,
+                                )
+                            };
+                            if result.0 as isize <= 32 {
+                                self.notify("无法打开 Everything 官网，请检查默认浏览器设置。", Tone::Danger);
+                            }
+                        }
                     });
             });
     }

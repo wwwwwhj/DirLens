@@ -31,7 +31,7 @@ try {
     foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
         Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
     }
-    Copy-Item -LiteralPath README.md -Destination $stage
+    Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.txt' -Destination $stage
     Copy-Item -LiteralPath llms.txt -Destination $stage
     $skill = Join-Path $stage 'skills/dir-lens'
     [IO.Directory]::CreateDirectory((Join-Path $skill 'references')) | Out-Null

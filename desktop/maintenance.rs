@@ -1,6 +1,12 @@
-use crate::{Editor, Lens, Tab, admin::Confirm, zh::*};
-use cpui::Ui;
+use crate::{
+    Editor, Lens, Tab,
+    admin::Confirm,
+    theme::{self, Palette},
+    zh::*,
+};
+use cpui::{IconName as Icon, Tone, Ui};
 use dir_lens::model::Annotation;
+
 pub struct Draft {
     pub scope: String,
     pub snap: i64,
@@ -10,11 +16,14 @@ pub struct Draft {
     revision: u32,
     note: Annotation,
 }
+
 impl Lens {
     pub fn show_maintenance(&mut self) {
         self.tab = Tab::Settings;
+        self.tab_at = std::time::Instant::now();
         self.admin.section = 3;
     }
+
     pub fn keep_draft(&mut self) {
         let (Some(s), Some(row), Some(Editor::Note(node, revision, note))) =
             (&self.snap, self.tree.entry(), self.editor.take())
@@ -31,8 +40,12 @@ impl Lens {
             revision,
             note,
         });
-        self.notice = "已暂存至本次会话。可在设置的「快照与草稿」中找回。".into();
+        self.notify(
+            "已暂存至本次会话。可在设置的「快照与草稿」中找回。",
+            Tone::Success,
+        );
     }
+
     pub fn restore_draft(&mut self) {
         let (Some(s), Some(e)) = (&self.snap, self.tree.entry()) else {
             return;
@@ -43,22 +56,33 @@ impl Lens {
             self.editor = Some(Editor::Note(d.node, d.revision, d.note.clone()));
         }
     }
+
     pub fn maintenance_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let mut locate = None;
         let mut discard = None;
         ui.scroll()
             .fill()
-            .bg(t.muted)
-            .px(((w - 1020.) / 2.).max(18.))
-            .py(16)
-            .gap(12)
+            .bg(p.canvas)
+            .px(((w - 940.) / 2.).max(20.))
+            .py(20)
+            .gap(14)
             .disabled(self.pending)
             .children(|ui| {
                 ui.heading("标注草稿");
                 if self.drafts.is_empty() {
-                    ui.text("没有暂存的标注。编辑时可选择暂存，再切换目录。")
-                        .muted();
+                    ui.column()
+                        .w_fill()
+                        .bg(p.card)
+                        .bordered()
+                        .rounded(10)
+                        .p(16)
+                        .children(|ui| {
+                            ui.text("没有暂存的标注。编辑时可选择暂存，再切换目录。")
+                                .text_sm()
+                                .muted();
+                        });
                 }
                 for (i, d) in self.drafts.iter().enumerate() {
                     let available = self
@@ -67,14 +91,21 @@ impl Lens {
                         .is_some_and(|s| s.volume_id == d.volume && s.id == d.snap && s.current);
                     ui.row()
                         .w_fill()
-                        .p(12)
+                        .p(14)
                         .gap(10)
-                        .bg(t.background)
-                        .rounded_md()
+                        .bg(p.card)
+                        .bordered()
+                        .shadow_sm()
+                        .rounded(10)
                         .children(|ui| {
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text(&d.path).w_fill().truncate().tooltip(&d.path);
-                                ui.text(format!("{}  ·  {}", d.note.owner, d.note.note))
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(&d.path)
+                                    .font_medium()
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(&d.path);
+                                ui.text(format!("{} · {}", d.note.owner, d.note.note))
+                                    .text_sm()
                                     .w_fill()
                                     .truncate()
                                     .muted()
@@ -82,13 +113,15 @@ impl Lens {
                             });
                             if ui
                                 .button("继续编辑")
+                                .small()
+                                .primary()
                                 .disabled(!available)
                                 .tooltip("请先切换到草稿所在的卷")
                                 .clicked()
                             {
                                 locate = Some(d.path.clone());
                             }
-                            if ui.button("放弃草稿").clicked() {
+                            if ui.button("放弃草稿").small().danger().clicked() {
                                 discard = Some(i);
                             }
                         });
@@ -99,6 +132,9 @@ impl Lens {
                     ui.spacer();
                     if ui
                         .button("清除所有卷的分析缓存")
+                        .icon(Icon::Trash)
+                        .small()
+                        .danger()
                         .disabled(!self.drafts.is_empty())
                         .clicked()
                     {
@@ -108,37 +144,47 @@ impl Lens {
                 ui.text(
                     "只能移除历史记录。清除全部缓存会移除 目录镜 所有卷的快照，保留标注、规则和设置。",
                 )
+                .text_sm()
                 .muted();
                 if self.admin.snapshots.is_empty() {
-                    ui.text("此卷还没有快照。");
+                    ui.column()
+                        .w_fill()
+                        .bg(p.card)
+                        .bordered()
+                        .rounded(10)
+                        .p(16)
+                        .children(|ui| {
+                            ui.text("此卷还没有快照。").text_sm().muted();
+                        });
                 }
                 for s in &self.admin.snapshots {
+                    let (badge_txt, badge_col) = if s.current {
+                        ("当前", (p.selected_bg, p.accent_fg))
+                    } else if s.state == "complete" {
+                        ("历史", p.neutral)
+                    } else {
+                        ("未完成", p.suspect)
+                    };
                     ui.row()
                         .w_fill()
-                        .bg(t.background)
+                        .bg(p.card)
+                        .bordered()
+                        .shadow_sm()
                         .p(14)
                         .gap(12)
-                        .rounded_md()
+                        .rounded(10)
                         .children(|ui| {
-                            ui.text(format!("#{}    {}", s.id, date(Some(s.started as i64))))
-                                .w(214)
+                            ui.text(format!("#{}  {}", s.id, date(Some(s.started as i64))))
+                                .w(204)
+                                .tabular_nums(true)
                                 .font_semibold();
-                            ui.text(if s.current {
-                                "当前"
-                            } else if s.state == "complete" {
-                                "历史"
-                            } else {
-                                "未完成"
-                            })
-                            .w(65)
-                            .text_color(if s.current {
-                                t.accent
-                            } else {
-                                t.muted_foreground
-                            });
-                            ui.text(format!("{} 个目录", count(s.count))).w_fill();
+                            theme::pill(ui, badge_txt, badge_col);
+                            ui.text(format!("{} 个目录", count(s.count)))
+                                .tabular_nums(true)
+                                .w_fill();
                             ui.text(amount(s.volume_used_bytes.as_deref(), &self.prefs.unit))
-                                .w(118)
+                                .tabular_nums(true)
+                                .w(116)
                                 .tooltip("采集时卷已用空间");
                             if ui
                                 .button("移除")
@@ -158,8 +204,8 @@ impl Lens {
         if let Some(i) = discard {
             self.admin.confirm = Some(Confirm::Discard(i));
         }
-        if let Some(p) = locate {
-            self.locate(p);
+        if let Some(pr) = locate {
+            self.locate(pr);
         }
     }
 }

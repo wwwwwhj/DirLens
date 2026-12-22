@@ -1,5 +1,9 @@
-use crate::{Editor, Lens, Task, Work, inspector, zh::*};
-use cpui::Ui;
+use crate::{
+    Editor, Lens, Task, Work, inspector,
+    theme::{self, Palette},
+    zh::*,
+};
+use cpui::{IconName as Icon, Side, Ui};
 use dir_lens::{
     model::*,
     rules,
@@ -211,13 +215,14 @@ impl Lens {
     }
     pub fn admin_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let locked = self.busy();
         ui.row()
             .w_fill()
-            .h(52)
+            .h(50)
             .px(20)
             .gap(12)
-            .bg(t.muted)
+            .bg(p.toolbar)
             .children(|ui| {
                 ui.row().disabled(locked).children(|ui| {
                     if ui.segmented(&mut self.admin.section).children(|g| {
@@ -247,90 +252,160 @@ impl Lens {
                     self.task(Task::Reclassify);
                 }
             });
+        ui.separator();
         let mut request = None;
+        // 始终保留底层页面渲染，将确认框、规则编辑器与规则全文升级为原生带遮罩动效弹窗/抽屉。
+        match self.admin.section {
+            0 => self.settings_view(ui, w),
+            1 => self.rule_view(ui, &mut request, w),
+            2 => self.storage_view(ui, &mut request, w),
+            _ => self.maintenance_view(ui, w),
+        }
+
+        // 1. 确认弹窗（破坏性用 alert_dialog，表单/多行信息用 dialog）
+        if self.admin.confirm.is_some() && !ui.is_dialog_open("admin_confirm") {
+            ui.open_dialog("admin_confirm");
+        } else if self.admin.confirm.is_none() && ui.is_dialog_open("admin_confirm") {
+            ui.close_dialog("admin_confirm");
+        }
         if let Some(c) = &mut self.admin.confirm {
-            let mut cancel = false;
-            let mut confirm = false;
-            ui.scroll().fill().px(((w - 720.) / 2.).max(24.)).py(32).gap(16).children(|ui| {
-                match c {
-                    Confirm::Remove(id,_)=>{ui.heading(format!("移除历史快照 #{id}？"));ui.text("只移除此份分析记录，操作无法撤销。");}
-                    Confirm::Clear=>{ui.heading("清除 目录镜 所有卷的分析缓存？");ui.text("所有当前及历史快照将永久移除，需要重新采集。不会删除磁盘上的源文件、规则或标注。").text_color(t.danger);}
-                    Confirm::Discard(i)=>{ui.heading("放弃未保存的草稿？");ui.text(&self.drafts[*i].path);ui.text("放弃后无法找回。").text_color(t.danger);}
-                    Confirm::Delete(_, title) => {
-                        ui.heading("删除自定义规则");
-                        ui.text(&*title);
-                        ui.text("删除后无法撤销。请先确认已导出需要的备份。").text_color(t.danger);
-                    }
-                    Confirm::Import(_, n, replace) => {
-                        ui.heading(format!("导入 {n} 条自定义规则"));
-                        ui.text("默认按 ID 合并，相同 ID 会更新原有规则。");
-                        ui.checkbox(replace, "替换全部自定义规则");
-                        if *replace {
-                            ui.text("现有自定义规则将被替换。建议先取消并导出备份。").text_color(t.danger);
-                        }
-                    }
-                    Confirm::Migrate(p) => {
-                        ui.heading("确认迁移 目录镜 数据");
-                        for (label, path) in [("当前位置", &p.current_path), ("目标位置", &p.target_path)] {
-                            ui.text(label).muted();
-                            ui.text(path).selectable();
-                        }
-                        ui.text(format!(
-                            "需要 {}   ·   目标可用 {}",
-                            bytes(Some(&p.required_bytes)),
-                            bytes(Some(&p.free_bytes))
-                        ));
-                        ui.text("下次启动时迁移快照、标注、规则、配置和日志。完成校验并切换后会清理原位置的受管文件。重启前可以取消。");
-                    }
+            let mut confirmed = false;
+            let mut cancelled = false;
+            match c {
+                Confirm::Remove(id, _) => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", format!("移除历史快照 #{id}？"))
+                        .description("只移除此份分析记录，操作无法撤销。")
+                        .cancel("取消")
+                        .confirm("确认移除")
+                        .danger()
+                        .confirmed();
                 }
-                ui.row().gap(12).children(|ui| {
-                    cancel = ui.button("取消").clicked();
-                    confirm = ui
-                        .button(match c {
-                            Confirm::Migrate(_) => "安排下次启动迁移",
-                            Confirm::Import(..) => "确认导入",
-                            Confirm::Remove(..)=>"确认移除",Confirm::Clear=>"确认清除所有快照",Confirm::Discard(_)=>"确认放弃",
-                            Confirm::Delete(..) => "确认删除",
-                        })
-                        .primary()
-                        .clicked();
-                });
-            });
-            if cancel {
+                Confirm::Clear => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", "清除 目录镜 所有卷的分析缓存？")
+                        .description("所有当前及历史快照将永久移除，需要重新采集。不会删除磁盘上的源文件、规则或标注。")
+                        .cancel("取消")
+                        .confirm("确认清除所有快照")
+                        .danger()
+                        .confirmed();
+                }
+                Confirm::Discard(i) => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", "放弃未保存的草稿？")
+                        .description(format!("{} · 放弃后无法找回。", self.drafts[*i].path))
+                        .cancel("取消")
+                        .confirm("确认放弃")
+                        .danger()
+                        .confirmed();
+                }
+                Confirm::Delete(_, title) => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", "删除自定义规则")
+                        .description(format!("{title} · 删除后无法撤销。请先确认已导出需要的备份。"))
+                        .cancel("取消")
+                        .confirm("确认删除")
+                        .danger()
+                        .confirmed();
+                }
+                Confirm::Import(_, n, replace) => {
+                    ui.dialog("admin_confirm")
+                        .title(format!("导入 {n} 条自定义规则"))
+                        .children(|ui| {
+                            ui.text("默认按 ID 合并，相同 ID 会更新原有规则。");
+                            ui.checkbox(replace, "替换全部自定义规则");
+                            if *replace {
+                                ui.alert("现有自定义规则将被替换。建议先取消并导出备份。")
+                                    .danger();
+                            }
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.spacer();
+                                if ui.button("取消").clicked() {
+                                    cancelled = true;
+                                }
+                                if ui.button("确认导入").primary().clicked() {
+                                    confirmed = true;
+                                }
+                            });
+                        });
+                }
+                Confirm::Migrate(prop) => {
+                    ui.dialog("admin_confirm")
+                        .title("确认迁移 目录镜 数据")
+                        .children(|ui| {
+                            for (label, path) in [
+                                ("当前位置", &prop.current_path),
+                                ("目标位置", &prop.target_path),
+                            ] {
+                                ui.text(label).text_sm().muted();
+                                ui.text(path).mono().text_sm().selectable();
+                            }
+                            ui.text(format!(
+                                "需要 {} · 目标可用 {}",
+                                bytes(Some(&prop.required_bytes)),
+                                bytes(Some(&prop.free_bytes))
+                            ))
+                            .tabular_nums(true);
+                            ui.text("下次启动时迁移快照、标注、规则、配置和日志。完成校验并切换后会清理原位置的受管文件。重启前可以取消。")
+                                .text_sm()
+                                .muted();
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.spacer();
+                                if ui.button("取消").clicked() {
+                                    cancelled = true;
+                                }
+                                if ui.button("安排下次启动迁移").primary().clicked() {
+                                    confirmed = true;
+                                }
+                            });
+                        });
+                }
+            }
+            if cancelled || ui.dialog_dismissed("admin_confirm") {
+                ui.close_dialog("admin_confirm");
                 self.admin.confirm = None;
+            } else if confirmed {
+                ui.close_dialog("admin_confirm");
+                if let Some(c) = self.admin.confirm.take() {
+                    request = Some(match c {
+                        Confirm::Discard(i) => {
+                            self.drafts.remove(i);
+                            return;
+                        }
+                        Confirm::Remove(id, revision) => Request::Remove(id, revision),
+                        Confirm::Clear => Request::Clear,
+                        Confirm::Delete(id, _) => Request::Delete(id),
+                        Confirm::Import(json, _, replace) => Request::Import(json, replace),
+                        Confirm::Migrate(prop) => {
+                            Request::Schedule((!prop.is_default).then_some(prop.target_path))
+                        }
+                    });
+                }
             }
-            if confirm && let Some(c) = self.admin.confirm.take() {
-                request = Some(match c {
-                    Confirm::Discard(i) => {
-                        self.drafts.remove(i);
-                        return;
-                    }
-                    Confirm::Remove(id, revision) => Request::Remove(id, revision),
-                    Confirm::Clear => Request::Clear,
-                    Confirm::Delete(id, _) => Request::Delete(id),
-                    Confirm::Import(json, _, replace) => Request::Import(json, replace),
-                    Confirm::Migrate(p) => {
-                        Request::Schedule((!p.is_default).then_some(p.target_path))
-                    }
-                });
-            }
-        } else if let Some(form) = &mut self.editor {
+        }
+
+        // 2. 规则编辑器右侧抽屉
+        if self.editor.is_some() && !ui.is_dialog_open("rule_editor") {
+            ui.open_dialog("rule_editor");
+        } else if self.editor.is_none() && ui.is_dialog_open("rule_editor") {
+            ui.close_dialog("rule_editor");
+        }
+        if let Some(form) = &mut self.editor {
             let mut action = None;
             let mut cancel = false;
-            ui.scroll()
-                .fill()
-                .px(((w - 740.) / 2.).max(24.))
-                .py(18)
-                .gap(10)
+            ui.sheet("rule_editor")
+                .side(Side::Right)
+                .size(540)
+                .title("维护软件解释")
                 .children(|ui| {
-                    ui.column()
-                        .w_fill()
+                    ui.scroll()
+                        .fill()
                         .gap(10)
                         .disabled(self.pending)
                         .children(|ui| {
                             if let Editor::Rule(r, _) = form {
-                                ui.text("匹配方式").font_semibold();
-                                ui.row().w_fill().gap(12).children(|ui| {
+                                ui.text("匹配方式").text_sm().muted();
+                                ui.row().w_fill().gap(8).children(|ui| {
                                     if ui
                                         .select(
                                             &mut r.match_type,
@@ -340,7 +415,7 @@ impl Lens {
                                                 (CustomMatchType::RootPath, "已知目录相对路径"),
                                             ],
                                         )
-                                        .w(190)
+                                        .w(170)
                                         .changed()
                                     {
                                         r.root = (r.match_type == CustomMatchType::RootPath)
@@ -351,7 +426,7 @@ impl Lens {
                                             .iter()
                                             .map(|&s| (Some(s.to_string()), s))
                                             .collect();
-                                        ui.select(&mut r.root, &options).w(164);
+                                        ui.select(&mut r.root, &options).w(150);
                                     }
                                     ui.text_input(&mut r.pattern)
                                         .placeholder("匹配路径")
@@ -360,118 +435,177 @@ impl Lens {
                                 });
                             }
                             action = inspector::edit(ui, form);
-                            cancel = ui.button("取消编辑").clicked();
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                cancel = ui.button("取消编辑").clicked();
+                            });
                         });
                 });
             if let Some(work) = action {
                 self.send(work);
             }
-            if cancel {
+            if cancel || ui.dialog_dismissed("rule_editor") {
+                ui.close_dialog("rule_editor");
                 self.editor = None;
             }
-        } else {
-            match self.admin.section {
-                0 => self.settings_view(ui, w),
-                1 => self.rule_view(ui, &mut request, w),
-                2 => self.storage_view(ui, &mut request, w),
-                _ => self.maintenance_view(ui, w),
+        }
+
+        // 3. 内置规则全文弹窗
+        if self.admin.full.is_some() && !ui.is_dialog_open("builtin_rule_detail") {
+            ui.open_dialog("builtin_rule_detail");
+        } else if self.admin.full.is_none() && ui.is_dialog_open("builtin_rule_detail") {
+            ui.close_dialog("builtin_rule_detail");
+        }
+        if let Some(v) = &self.admin.full {
+            let mut close = false;
+            ui.dialog("builtin_rule_detail")
+                .title(v["owner"].as_str().unwrap_or("内置规则"))
+                .children(|ui| {
+                    ui.scroll().max_h(440).w(520).gap(10).children(|ui| {
+                        for (k, label) in [
+                            ("id", "规则 ID"),
+                            ("summary", "用途"),
+                            ("impact", "影响"),
+                            ("precondition", "前提"),
+                            ("source", "来源"),
+                        ] {
+                            if let Some(value) = v[k].as_str() {
+                                ui.text(label).text_sm().muted();
+                                ui.text(value).selectable();
+                            }
+                        }
+                    });
+                    ui.row().w_fill().children(|ui| {
+                        ui.spacer();
+                        if ui.button("关闭").primary().clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close || ui.dialog_dismissed("builtin_rule_detail") {
+                ui.close_dialog("builtin_rule_detail");
+                self.admin.full = None;
             }
         }
+
         if let Some(r) = request {
             self.notice.clear();
             self.send(Work::Admin(r));
         }
     }
+
     fn storage_view(&mut self, ui: &mut Ui<'_>, request: &mut Option<Request>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         ui.scroll()
             .fill()
-            .px(((w - 960.) / 2.).max(22.))
+            .px(((w - 920.) / 2.).max(22.))
             .py(24)
-            .bg(t.muted)
+            .bg(p.canvas)
             .gap(14)
             .children(|ui| {
                 ui.heading("数据目录");
+                ui.text("快照、标注与规则随数据目录迁移，迁移计划在下次启动时执行。")
+                    .text_sm()
+                    .muted();
                 let Some(d) = &self.admin.data else {
                     if !self.pending && ui.button("重新读取").clicked() {
                         *request = Some(Request::Status);
                     }
                     return;
                 };
-                ui.column().w_fill().p(20).rounded_md().gap(12).bg(t.background).children(|ui| {
-                    ui.text("正在使用").muted();
-                    ui.text(&d.path).selectable().font_semibold();
-                    ui.text(format!("分析缓存 {}     日志 {}", bytes(Some(&d.cache_bytes)), bytes(Some(&d.log_bytes))));
-                    if !d.is_default_data_dir {
-                        ui.text("默认位置").muted();
-                        ui.text(&d.config_path).selectable();
-                    }
-                    if let Some(note) = &d.migration_notice {
-                        ui.text(note);
-                    }
-                    if let Some(e) = &d.migration_error {
-                        ui.text(e).text_color(t.danger);
-                    }
-                    if let Some(path) = &d.settings_backup {
-                        ui.text(format!("设置备份  {path}")).selectable();
-                    }
-                    if let Some(target) = &d.pending_data_dir {
-                        ui.text("已计划迁移。请正常关闭窗口，再重新打开 目录镜。").text_color(t.accent);
-                        ui.text(target).selectable();
-                        if ui.button("重启并迁移").primary().disabled(self.pending||!self.drafts.is_empty()).tooltip("请先处理标注草稿").clicked(){
-                            crate::RESTART.store(true,std::sync::atomic::Ordering::Relaxed);
-                            ui.quit();
-                        }
-                        if ui.button("取消迁移计划").disabled(self.pending).clicked() {
-                            *request = Some(Request::Cancel);
-                        }
-                    } else {
-                        ui.text("请选用本机 NTFS 或 ReFS 上的独立文件夹。程序会展示最终路径和可用空间，确认后才安排迁移。")
-                            .muted();
-                        ui.row().gap(12).disabled(self.pending || d.is_fallback).children(|ui| {
-                            if ui.button("选择文件夹").primary().clicked() {
-                                *request = Some(Request::PickFolder);
-                            }
-                            if !d.is_default_data_dir && ui.button("恢复默认位置").clicked() {
-                                *request = Some(Request::DefaultFolder);
-                            }
+                ui.column()
+                    .w_fill()
+                    .p(20)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .gap(12)
+                    .bg(p.card)
+                    .children(|ui| {
+                        ui.text("正在使用").text_sm().muted();
+                        ui.text(&d.path).mono().selectable().font_semibold();
+                        ui.row().gap(10).children(|ui| {
+                            theme::pill(
+                                ui,
+                                format!("分析缓存 {}", bytes(Some(&d.cache_bytes))),
+                                p.neutral,
+                            );
+                            theme::pill(
+                                ui,
+                                format!("日志 {}", bytes(Some(&d.log_bytes))),
+                                p.neutral,
+                            );
                         });
-                    }
-                });
+                        if !d.is_default_data_dir {
+                            ui.separator();
+                            ui.text("默认位置").text_sm().muted();
+                            ui.text(&d.config_path).mono().text_sm().selectable();
+                        }
+                        if let Some(note) = &d.migration_notice {
+                            ui.alert(note).primary();
+                        }
+                        if let Some(e) = &d.migration_error {
+                            ui.alert(e).danger();
+                        }
+                        if let Some(path) = &d.settings_backup {
+                            ui.text(format!("设置备份  {path}"))
+                                .text_sm()
+                                .muted()
+                                .selectable();
+                        }
+                        ui.separator();
+                        if let Some(target) = &d.pending_data_dir {
+                            ui.alert("已计划迁移。请正常关闭窗口，再重新打开 目录镜。")
+                                .primary();
+                            ui.text(target).mono().text_sm().selectable();
+                            ui.row().gap(10).children(|ui| {
+                                if ui
+                                    .button("重启并迁移")
+                                    .primary()
+                                    .disabled(self.pending || !self.drafts.is_empty())
+                                    .tooltip("请先处理标注草稿")
+                                    .clicked()
+                                {
+                                    crate::RESTART
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    ui.quit();
+                                }
+                                if ui.button("取消迁移计划").disabled(self.pending).clicked() {
+                                    *request = Some(Request::Cancel);
+                                }
+                            });
+                        } else {
+                            ui.text("请选用本机 NTFS 或 ReFS 上的独立文件夹。程序会展示最终路径和可用空间，确认后才安排迁移。")
+                                .text_sm()
+                                .muted();
+                            ui.row()
+                                .gap(12)
+                                .disabled(self.pending || d.is_fallback)
+                                .children(|ui| {
+                                    if ui.button("选择文件夹").primary().clicked() {
+                                        *request = Some(Request::PickFolder);
+                                    }
+                                    if !d.is_default_data_dir
+                                        && ui.button("恢复默认位置").clicked()
+                                    {
+                                        *request = Some(Request::DefaultFolder);
+                                    }
+                                });
+                        }
+                    });
             });
     }
+
     fn rule_view(&mut self, ui: &mut Ui<'_>, request: &mut Option<Request>, w: f32) {
         let t = ui.theme();
+        let p = Palette::of(&t);
         let mut toggle = None;
         let a = &mut self.admin;
-        if let Some(v) = &a.full {
-            let mut back = false;
-            ui.scroll().fill().p(24).gap(12).children(|ui| {
-                back = ui.button("返回内置规则").clicked();
-                ui.heading(v["owner"].as_str().unwrap_or("内置规则"));
-                for (k, label) in [
-                    ("id", "规则 ID"),
-                    ("summary", "用途"),
-                    ("impact", "影响"),
-                    ("precondition", "前提"),
-                    ("source", "来源"),
-                ] {
-                    if let Some(value) = v[k].as_str() {
-                        ui.text(label).muted();
-                        ui.text(value).selectable();
-                    }
-                }
-            });
-            if back {
-                a.full = None;
-            }
-            return;
-        }
         ui.column()
             .fill()
-            .bg(t.muted)
+            .bg(p.canvas)
             .px(20)
-            .py(12)
+            .py(14)
             .gap(12)
             .disabled(self.pending)
             .children(|ui| {
@@ -481,10 +615,11 @@ impl Lens {
                         g.item(true, "内置");
                     });
                     ui.text_input(&mut a.filter)
+                        .icon(Icon::Search)
                         .w_fill()
                         .placeholder("筛选名称、路径或说明")
                         .max_length(120);
-                    if ui.button("新建规则").primary().clicked() {
+                    if ui.button("新建规则").icon(Icon::Plus).primary().clicked() {
                         self.editor = Some(editor(blank()));
                         a.builtin = false;
                         a.filter.clear();
@@ -503,8 +638,10 @@ impl Lens {
                 ui.column()
                     .w_fill()
                     .p(14)
-                    .bg(t.background)
-                    .rounded_md()
+                    .bg(p.card)
+                    .bordered()
+                    .shadow_sm()
+                    .rounded(10)
                     .gap(8)
                     .children(|ui| {
                         ui.row().w_fill().gap(10).children(|ui| {
@@ -530,17 +667,28 @@ impl Lens {
                             }
                         });
                         if let Some(v) = &a.outcome {
-                            ui.text(format!(
-                                "{}  ·  {}  ·  {}  ·  风险{}",
-                                v.candidates
-                                    .first()
-                                    .map_or("归属未确认", |v| v.name.as_str()),
-                                label(PURPOSE, v.purpose),
-                                label(DELETABILITY, v.classification.deletability),
-                                label(RISK_LEVEL, v.classification.risk_level)
-                            ))
-                            .font_semibold();
+                            ui.row().gap(6).children(|ui| {
+                                ui.text(
+                                    v.candidates
+                                        .first()
+                                        .map_or("归属未确认", |v| v.name.as_str()),
+                                )
+                                .font_semibold();
+                                theme::pill(ui, label(PURPOSE, v.purpose), p.neutral);
+                                theme::pill(
+                                    ui,
+                                    label(DELETABILITY, v.classification.deletability),
+                                    p.deletability(v.classification.deletability),
+                                );
+                                theme::pill(
+                                    ui,
+                                    format!("风险 {}", label(RISK_LEVEL, v.classification.risk_level)),
+                                    p.risk(v.classification.risk_level),
+                                );
+                            });
                             ui.text(&v.classification.summary)
+                                .text_sm()
+                                .muted()
                                 .w_fill()
                                 .truncate()
                                 .tooltip(&v.classification.summary);
@@ -560,58 +708,73 @@ impl Lens {
                         .filter(|r| q.is_empty() || r.to_string().to_lowercase().contains(&q))
                         .collect();
                     ui.text(format!(
-                        "内置规则  ·  {} 项    版本 {}    只读",
+                        "内置规则 · {} 项 · 版本 {} · 只读",
                         rows.len(),
                         book.version
                     ))
+                    .text_sm()
                     .muted();
-                    ui.list(rows.len())
+                    ui.column()
                         .fill()
-                        .row_height(96.)
-                        .row_key(|i| rows[i]["id"].as_str().unwrap_or(""))
-                        .show(|ui, i| {
-                            let v = &rows[i];
-                            let field = |k: &str| v[k].as_str().unwrap_or("");
-                            let parts = v["parts"]
-                                .as_array()
-                                .map(|p| {
-                                    p.iter()
-                                        .filter_map(|s| s.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("/")
-                                })
-                                .unwrap_or_default();
-                            ui.column()
+                        .bg(p.card)
+                        .bordered()
+                        .shadow_sm()
+                        .rounded(10)
+                        .p(8)
+                        .children(|ui| {
+                            ui.list(rows.len())
                                 .fill()
-                                .px(14)
-                                .py(10)
-                                .gap(6)
-                                .bg(t.background)
-                                .children(|ui| {
-                                    let text = format!(
-                                        "{}    ·    {}/{}    ·    {}",
-                                        field("owner"),
-                                        field("root"),
-                                        parts,
-                                        field("id")
-                                    );
-                                    ui.row().w_fill().gap(8).children(|ui| {
-                                        ui.text(&text)
-                                            .w_fill()
-                                            .font_semibold()
-                                            .truncate()
-                                            .tooltip(&text);
-                                        if ui.button("全文").small().clicked() {
-                                            a.full = Some((*v).clone());
-                                        }
-                                    });
-                                    for k in ["summary", "impact"] {
-                                        ui.text(field(k))
-                                            .w_fill()
-                                            .truncate()
-                                            .tooltip(field(k))
-                                            .muted();
-                                    }
+                                .row_height(92.)
+                                .scroll_smooth()
+                                .row_key(|i| rows[i]["id"].as_str().unwrap_or(""))
+                                .show(|ui, i| {
+                                    let v = &rows[i];
+                                    let field = |k: &str| v[k].as_str().unwrap_or("");
+                                    let parts = v["parts"]
+                                        .as_array()
+                                        .map(|pr| {
+                                            pr.iter()
+                                                .filter_map(|s| s.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("/")
+                                        })
+                                        .unwrap_or_default();
+                                    let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
+                                    ui.column()
+                                        .fill()
+                                        .px(14)
+                                        .py(10)
+                                        .gap(5)
+                                        .rounded(7)
+                                        .bg(bg)
+                                        .hover(|s| s.bg(bg.mix(t.accent, 0.05)))
+                                        .children(|ui| {
+                                            let text = format!(
+                                                "{} · {}/{} · {}",
+                                                field("owner"),
+                                                field("root"),
+                                                parts,
+                                                field("id")
+                                            );
+                                            ui.row().w_fill().gap(8).children(|ui| {
+                                                ui.text(&text)
+                                                    .w_fill()
+                                                    .font_semibold()
+                                                    .truncate()
+                                                    .tooltip(&text);
+                                                if ui.button("全文").small().clicked() {
+                                                    a.full = Some((*v).clone());
+                                                }
+                                            });
+                                            for k in ["summary", "impact"] {
+                                                ui.text(field(k))
+                                                    .text_sm()
+                                                    .w_fill()
+                                                    .truncate()
+                                                    .tooltip(field(k))
+                                                    .muted();
+                                            }
+                                        });
                                 });
                         });
                 } else {
@@ -626,57 +789,93 @@ impl Lens {
                         })
                         .collect();
                     ui.text(format!(
-                        "自定义规则  ·  {} 项     保存后可重新识别当前快照",
+                        "自定义规则 · {} 项 · 保存后可重新识别当前快照",
                         rows.len()
                     ))
+                    .text_sm()
                     .muted();
-                    if rows.is_empty() {
-                        ui.text("没有匹配的规则，可新建或从 JSON 导入。");
-                    }
-                    ui.list(rows.len())
+                    ui.column()
                         .fill()
-                        .row_height(78.)
-                        .row_key(|i| &rows[i].id)
-                        .show(|ui, i| {
-                            let rule = rows[i];
-                            ui.row()
+                        .bg(p.card)
+                        .bordered()
+                        .shadow_sm()
+                        .rounded(10)
+                        .p(8)
+                        .children(|ui| {
+                            if rows.is_empty() {
+                                ui.empty("暂无自定义规则")
+                                    .icon(Icon::Edit)
+                                    .description("没有匹配的规则，可新建或从 JSON 导入。");
+                                return;
+                            }
+                            ui.list(rows.len())
                                 .fill()
-                                .px(14)
-                                .gap(10)
-                                .bg(t.background)
-                                .children(|ui| {
-                                    ui.column().w_fill().gap(6).children(|ui| {
-                                        ui.text(&rule.software_name)
-                                            .font_semibold()
-                                            .w_fill()
-                                            .truncate();
-                                        ui.text(&rule.pattern)
-                                            .muted()
-                                            .w_fill()
-                                            .truncate()
-                                            .tooltip(&rule.pattern);
-                                    });
-                                    if w > 940. {
-                                        ui.text(label(PURPOSE, rule.purpose)).muted().w(86);
-                                    }
-                                    if ui
-                                        .button(if rule.enabled { "停用" } else { "启用" })
-                                        .small()
-                                        .clicked()
-                                    {
-                                        let mut r = rule.clone();
-                                        r.enabled = !r.enabled;
-                                        toggle = Some(r);
-                                    }
-                                    if ui.button("编辑").small().clicked() {
-                                        self.editor = Some(editor(rule.clone()));
-                                    }
-                                    if ui.button("删除").small().clicked() {
-                                        a.confirm = Some(Confirm::Delete(
-                                            rule.id.clone(),
-                                            rule.software_name.clone(),
-                                        ));
-                                    }
+                                .row_height(74.)
+                                .scroll_smooth()
+                                .row_key(|i| &rows[i].id)
+                                .show(|ui, i| {
+                                    let rule = rows[i];
+                                    let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
+                                    ui.row()
+                                        .fill()
+                                        .px(14)
+                                        .gap(10)
+                                        .rounded(7)
+                                        .bg(bg)
+                                        .hover(|s| s.bg(bg.mix(t.accent, 0.05)))
+                                        .children(|ui| {
+                                            ui.column().w_fill().gap(4).children(|ui| {
+                                                ui.row().gap(6).children(|ui| {
+                                                    ui.text(&rule.software_name)
+                                                        .font_semibold()
+                                                        .truncate();
+                                                    theme::pill(
+                                                        ui,
+                                                        if rule.enabled {
+                                                            "已启用"
+                                                        } else {
+                                                            "已停用"
+                                                        },
+                                                        if rule.enabled {
+                                                            p.safe
+                                                        } else {
+                                                            p.neutral
+                                                        },
+                                                    );
+                                                });
+                                                ui.text(&rule.pattern)
+                                                    .text_sm()
+                                                    .muted()
+                                                    .w_fill()
+                                                    .truncate()
+                                                    .tooltip(&rule.pattern);
+                                            });
+                                            if w > 940. {
+                                                theme::pill(
+                                                    ui,
+                                                    label(PURPOSE, rule.purpose),
+                                                    p.neutral,
+                                                );
+                                            }
+                                            if ui
+                                                .button(if rule.enabled { "停用" } else { "启用" })
+                                                .small()
+                                                .clicked()
+                                            {
+                                                let mut r = rule.clone();
+                                                r.enabled = !r.enabled;
+                                                toggle = Some(r);
+                                            }
+                                            if ui.button("编辑").small().clicked() {
+                                                self.editor = Some(editor(rule.clone()));
+                                            }
+                                            if ui.button("删除").small().danger().clicked() {
+                                                a.confirm = Some(Confirm::Delete(
+                                                    rule.id.clone(),
+                                                    rule.software_name.clone(),
+                                                ));
+                                            }
+                                        });
                                 });
                         });
                 }

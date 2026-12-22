@@ -27,6 +27,15 @@ const CHECKPOINT_BYTES: u32 = 32 * 1024 * 1024;
 const MAX_PAGE: u32 = 200;
 const SEARCH_WINDOW: u32 = 1024;
 const PAGE_BYTES: usize = 512 * 1024;
+const CLASS_CACHE_KIND: &str = "class_summary";
+const CLASS_TOTALS_CACHE_KIND: &str = "class_totals";
+const CLASS_CACHE_VER: u32 = 1;
+const SOFTWARE_CACHE_KIND: &str = "software_summary";
+const SOFTWARE_CACHE_VER: u32 = 1;
+const PROJECT_CACHE_KIND: &str = "project_summary";
+const PROJECT_CACHE_VER: u32 = 1;
+const INSIGHT_CACHE_KIND: &str = "insight_summary";
+const INSIGHT_CACHE_VER: u32 = 1;
 pub const SOURCE: &str = "Everything SDK2";
 
 // 仅验收时写数字，既不保存用户路径，也不在生产环境累积逐页样本。
@@ -229,7 +238,7 @@ impl Db {
 }
 pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > 10 {
+    if version > 11 {
         return Err(Error::new(
             "database_version",
             format!("数据库版本过新 (v{version})，请使用更新版本的 DirLens"),
@@ -471,6 +480,44 @@ fn initialize(path: &Path) -> Result<Connection> {
         tx.execute_batch("PRAGMA user_version=10")?;
         tx.commit()?;
     }
+    if version < 11 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS file(
+                 snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+                 parent_id INTEGER, name TEXT NOT NULL, bytes INTEGER, modified INTEGER, attrs INTEGER);
+             CREATE INDEX IF NOT EXISTS file_parent_size ON file(snapshot,parent_id,bytes DESC);
+             CREATE INDEX IF NOT EXISTS file_large ON file(snapshot,bytes DESC,name COLLATE NOCASE) WHERE bytes>=1048576;",
+        )?;
+        for (col, ddl) in [
+            (
+                "file_count",
+                "ALTER TABLE snapshot ADD COLUMN file_count INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "files_complete",
+                "ALTER TABLE snapshot ADD COLUMN files_complete INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ] {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('snapshot') WHERE name=?1")?
+                .exists([col])?
+            {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version=11;")?;
+        tx.commit()?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.snapshot_cache(
+             snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL,
+             version INTEGER NOT NULL,
+             value TEXT NOT NULL,
+             PRIMARY KEY(snapshot, kind)
+         ) WITHOUT ROWID;",
+    )?;
     files::reap(&conn)?;
     prepare_owner_tables(&conn)?;
     // 旧库一个完整导入批次约写 6,000 页。让相邻批次复用 WAL，收尾仍显式执行 TRUNCATE。
@@ -936,6 +983,7 @@ fn finish_transaction(
         if files::file(tx, id)?.is_none() {
             rollup_missing_parents(tx, id)?;
         }
+        clear_main_cache(tx, id)?;
         // Everything 的路径无法证明同名目录未被替换，新快照中的历史标注需要重新确认。
         tx.execute(
             "UPDATE snapshot SET current=0 WHERE scope=?1 AND volume_id=?2 AND current=1",
@@ -1202,9 +1250,19 @@ impl RollupSizes {
     }
 }
 
-pub fn rollup_targets(conn: &Connection, id: i64) -> Result<RollupSizes> {
-    files::bind(conn, id)?;
-    let capacity = snapshot(conn, id)?.count.min(MAX_ROWS) as usize;
+pub struct StoredFile {
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub bytes: Option<i64>,
+    pub modified: Option<i64>,
+    pub attrs: Option<u32>,
+}
+
+pub(super) fn read_rollup_targets(
+    conn: &Connection,
+    id: i64,
+    capacity: usize,
+) -> Result<RollupSizes> {
     let mut stmt =
         conn.prepare("SELECT native,id,parent_id FROM directory WHERE snapshot=?1 ORDER BY id")?;
     let mut rows = stmt.query([id])?;
@@ -1220,6 +1278,421 @@ pub fn rollup_targets(conn: &Connection, id: i64) -> Result<RollupSizes> {
         targets.insert_with_parent(decode(&row.get::<_, Vec<u8>>(0)?), row.get(1)?, row.get(2)?);
     }
     Ok(targets)
+}
+
+pub(super) fn write_rollup_sizes(
+    conn: &Connection,
+    id: i64,
+    sizes: RollupSizes,
+) -> Result<Option<i64>> {
+    let mut sizes = sizes.into_nodes();
+    if sizes.is_empty() || sizes.iter().all(|size| size.known_files == 0) {
+        return Ok(None);
+    }
+    sizes.sort_unstable_by_key(|size| size.node_id);
+    let mut update = conn.prepare_cached(
+        "UPDATE main.directory SET bytes=?2,size_state=CASE WHEN ?4 THEN 'rolled_up' ELSE 'partial' END
+         WHERE id=?1 AND snapshot=?3 AND (bytes IS NULL
+            OR (size_state='partial' AND (?4 OR bytes<?2))
+            OR (?4 AND bytes<?2))",
+    )?;
+    for size in sizes {
+        if let Some(bytes) = size.bytes() {
+            update.execute(params![size.node_id, bytes, id, size.unknown_files == 0])?;
+        }
+    }
+    let missing = conn.query_row(
+        "SELECT COUNT(*) FROM main.directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial')",
+        [id],
+        |r| r.get::<_, i64>(0),
+    )?;
+    Ok(Some(missing))
+}
+
+pub fn has_files(conn: &Connection, id: i64) -> Result<bool> {
+    if supported_version(conn)? < 11 {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT files_complete FROM snapshot WHERE id=?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v != 0))
+}
+
+pub fn insert_files(
+    conn: &mut Connection,
+    id: i64,
+    rows: &[StoredFile],
+    complete: bool,
+) -> Result<u32> {
+    let tx = conn.transaction()?;
+    let mut added = 0u32;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO main.file(snapshot,parent_id,name,bytes,modified,attrs) VALUES (?1,?2,?3,?4,?5,?6)",
+        )?;
+        for row in rows {
+            stmt.execute(params![
+                id,
+                row.parent_id,
+                row.name,
+                row.bytes,
+                row.modified,
+                row.attrs.map(i64::from),
+            ])?;
+            added += 1;
+        }
+    }
+    tx.execute(
+        "UPDATE snapshot SET file_count=file_count+?2,files_complete=?3 WHERE id=?1",
+        params![id, added, complete],
+    )?;
+    tx.commit()?;
+    Ok(added)
+}
+
+pub fn apply_main_inline_rollup(conn: &mut Connection, id: i64, sizes: RollupSizes) -> Result<()> {
+    let tx = conn.transaction()?;
+    if let Some(missing) = write_rollup_sizes(&tx, id, sizes)? {
+        clear_main_cache(&tx, id)?;
+        tx.execute(
+            "UPDATE snapshot SET size_indexed=1,revision=revision+1,
+             size_source=CASE WHEN size_source='none' THEN 'everything_file_rollup' ELSE size_source END,
+             missing_size_count=?2 WHERE id=?1",
+            params![id, missing],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn rollup_from_stored_files(conn: &Connection, id: i64) -> Result<Option<RollupSizes>> {
+    if !has_files(conn, id)? {
+        return Ok(None);
+    }
+    files::bind(conn, id)?;
+    let mut targets = rollup_targets(conn, id)?;
+    targets.build_parent_links();
+    let id_to_idx: HashMap<i64, usize> = targets
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id, i))
+        .collect();
+    let mut stmt = conn.prepare("SELECT parent_id,bytes FROM file WHERE snapshot=?1")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if let Some(pid) = row.get::<_, Option<i64>>(0)?
+            && let Some(&idx) = id_to_idx.get(&pid)
+        {
+            targets.add_file_at(idx, row.get(1)?)?;
+        }
+    }
+    targets.propagate_to_ancestors()?;
+    Ok(Some(targets))
+}
+
+fn joined_file_path(scope: &str, dir_native: Option<&[u8]>, name: &str) -> PathBuf {
+    match dir_native {
+        Some(raw) => decode(raw).join(name),
+        None => PathBuf::from(scope).join(name),
+    }
+}
+
+pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFileItem>> {
+    files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    let query = |filter_clause: &str| -> Result<Vec<LargeFileItem>> {
+        let sql = format!(
+            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             WHERE f.snapshot=?1 AND {filter_clause}
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE
+             LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![id, limit], |row| {
+            let native: Option<Vec<u8>> = row.get(0)?;
+            let name: String = row.get(1)?;
+            let bytes: i64 = row.get(2)?;
+            let modified: Option<i64> = row.get(3)?;
+            let attrs: Option<i64> = row.get(4)?;
+            Ok(LargeFileItem {
+                path: joined_file_path(&info.scope, native.as_deref(), &name)
+                    .to_string_lossy()
+                    .into_owned(),
+                bytes: bytes.to_string(),
+                modified,
+                attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut items = query("f.bytes>=1048576")?;
+    if items.len() < limit as usize {
+        items = query("f.bytes>0")?;
+    }
+    Ok(items)
+}
+
+pub fn direct_files(
+    conn: &Connection,
+    id: i64,
+    parent_id: Option<i64>,
+    sort: FileSort,
+    offset: u32,
+    limit: u32,
+) -> Result<(String, u32, Vec<NativeRow>)> {
+    files::bind(conn, id)?;
+    let (_, dir_path) = directory_path(conn, id, parent_id)?;
+    let order = match sort {
+        FileSort::SizeDesc => "(bytes IS NULL),bytes DESC,name COLLATE NOCASE",
+        FileSort::SizeAsc => "(bytes IS NULL),bytes ASC,name COLLATE NOCASE",
+        FileSort::NameAsc => "name COLLATE NOCASE ASC",
+        FileSort::NameDesc => "name COLLATE NOCASE DESC",
+        FileSort::DateModifiedDesc => "(modified IS NULL),modified DESC,name COLLATE NOCASE",
+        FileSort::DateModifiedAsc => "(modified IS NULL),modified ASC,name COLLATE NOCASE",
+    };
+    let (total, rows) = if let Some(pid) = parent_id {
+        let total: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM file WHERE snapshot=?1 AND parent_id=?2",
+            params![id, pid],
+            |r| r.get(0),
+        )?;
+        let sql = format!(
+            "SELECT name,bytes,modified,attrs FROM file
+             WHERE snapshot=?1 AND parent_id=?2
+             ORDER BY {order}
+             LIMIT ?3 OFFSET ?4"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![id, pid, limit, offset], |row| {
+                let name: String = row.get(0)?;
+                let bytes: Option<i64> = row.get(1)?;
+                let modified: Option<i64> = row.get(2)?;
+                let attrs: Option<i64> = row.get(3)?;
+                Ok(NativeRow {
+                    path: dir_path.join(name),
+                    bytes,
+                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                    modified,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        (total, rows)
+    } else {
+        let total: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM file WHERE snapshot=?1 AND parent_id IS NULL",
+            [id],
+            |r| r.get(0),
+        )?;
+        let sql = format!(
+            "SELECT name,bytes,modified,attrs FROM file
+             WHERE snapshot=?1 AND parent_id IS NULL
+             ORDER BY {order}
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![id, limit, offset], |row| {
+                let name: String = row.get(0)?;
+                let bytes: Option<i64> = row.get(1)?;
+                let modified: Option<i64> = row.get(2)?;
+                let attrs: Option<i64> = row.get(3)?;
+                Ok(NativeRow {
+                    path: dir_path.join(name),
+                    bytes,
+                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                    modified,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        (total, rows)
+    };
+    Ok((dir_path.to_string_lossy().into_owned(), total, rows))
+}
+
+fn is_scope_root(dir: &Path, scope: &str) -> bool {
+    dir.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(scope.trim_end_matches(['\\', '/']))
+}
+
+pub fn direct_files_ext(
+    conn: &Connection,
+    id: i64,
+    dir: &Path,
+    ext: &str,
+    max: u32,
+) -> Result<(u32, Vec<NativeRow>)> {
+    files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    let parent_id = if is_scope_root(dir, &info.scope) {
+        None
+    } else {
+        match locate_directory(conn, id, &dir.to_string_lossy(), true) {
+            Ok(found) => Some(found.id),
+            Err(e) if matches!(e.code, "node_missing" | "ambiguous_path") => {
+                return Ok((0, Vec::new()));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+    let suffix_len = dot_ext.len() as i64;
+    let (total, rows) = if let Some(pid) = parent_id {
+        let total: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM file
+             WHERE snapshot=?1 AND parent_id=?2 AND lower(substr(name,-?3))=?4",
+            params![id, pid, suffix_len, dot_ext],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT name,bytes,modified,attrs FROM file
+             WHERE snapshot=?1 AND parent_id=?2 AND lower(substr(name,-?3))=?4
+             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE
+             LIMIT ?5",
+        )?;
+        let rows = stmt
+            .query_map(params![id, pid, suffix_len, dot_ext, max], |row| {
+                let name: String = row.get(0)?;
+                let bytes: Option<i64> = row.get(1)?;
+                let modified: Option<i64> = row.get(2)?;
+                let attrs: Option<i64> = row.get(3)?;
+                Ok(NativeRow {
+                    path: dir.join(name),
+                    bytes,
+                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                    modified,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        (total, rows)
+    } else {
+        let total: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM file
+             WHERE snapshot=?1 AND parent_id IS NULL AND lower(substr(name,-?2))=?3",
+            params![id, suffix_len, dot_ext],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT name,bytes,modified,attrs FROM file
+             WHERE snapshot=?1 AND parent_id IS NULL AND lower(substr(name,-?2))=?3
+             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![id, suffix_len, dot_ext, max], |row| {
+                let name: String = row.get(0)?;
+                let bytes: Option<i64> = row.get(1)?;
+                let modified: Option<i64> = row.get(2)?;
+                let attrs: Option<i64> = row.get(3)?;
+                Ok(NativeRow {
+                    path: dir.join(name),
+                    bytes,
+                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                    modified,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        (total, rows)
+    };
+    Ok((total, rows))
+}
+
+pub fn subtree_files(
+    conn: &Connection,
+    id: i64,
+    dir: &Path,
+    max: u32,
+) -> Result<(u32, Vec<NativeRow>)> {
+    files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    if is_scope_root(dir, &info.scope) {
+        let total: u32 =
+            conn.query_row("SELECT COUNT(*) FROM file WHERE snapshot=?1", [id], |r| {
+                r.get(0)
+            })?;
+        let mut stmt = conn.prepare(
+            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             WHERE f.snapshot=?1
+             ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![id, max], |row| {
+                let native: Option<Vec<u8>> = row.get(0)?;
+                let name: String = row.get(1)?;
+                let bytes: Option<i64> = row.get(2)?;
+                let modified: Option<i64> = row.get(3)?;
+                let attrs: Option<i64> = row.get(4)?;
+                Ok(NativeRow {
+                    path: joined_file_path(&info.scope, native.as_deref(), &name),
+                    bytes,
+                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                    modified,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        return Ok((total, rows));
+    }
+    let root_id = match locate_directory(conn, id, &dir.to_string_lossy(), true) {
+        Ok(found) => found.id,
+        Err(e) if matches!(e.code, "node_missing" | "ambiguous_path") => {
+            return Ok((0, Vec::new()));
+        }
+        Err(e) => return Err(e),
+    };
+    let total: u32 = conn.query_row(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT id FROM directory WHERE snapshot=?1 AND id=?2
+             UNION ALL
+             SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
+         )
+         SELECT COUNT(*) FROM file f JOIN sub ON f.parent_id=sub.id WHERE f.snapshot=?1",
+        params![id, root_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE sub(id,native) AS (
+             SELECT id,native FROM directory WHERE snapshot=?1 AND id=?2
+             UNION ALL
+             SELECT d.id,d.native FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
+         )
+         SELECT sub.native,f.name,f.bytes,f.modified,f.attrs
+         FROM file f JOIN sub ON f.parent_id=sub.id
+         WHERE f.snapshot=?1
+         ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![id, root_id, max], |row| {
+            let native: Vec<u8> = row.get(0)?;
+            let name: String = row.get(1)?;
+            let bytes: Option<i64> = row.get(2)?;
+            let modified: Option<i64> = row.get(3)?;
+            let attrs: Option<i64> = row.get(4)?;
+            Ok(NativeRow {
+                path: decode(&native).join(name),
+                bytes,
+                attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+                modified,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((total, rows))
+}
+
+pub fn rollup_targets(conn: &Connection, id: i64) -> Result<RollupSizes> {
+    files::bind(conn, id)?;
+    let capacity = snapshot(conn, id)?.count.min(MAX_ROWS) as usize;
+    read_rollup_targets(conn, id, capacity)
 }
 
 pub fn publish_rollup(
@@ -1243,6 +1716,7 @@ pub fn publish_rollup(
     if info.revision != revision || !info.can_rollup() {
         return Err(Error::new("snapshot_stale", "快照在汇总期间已变化"));
     }
+    let detached = files::file(conn, id)?.is_some();
     files::revise(
         conn,
         &info,
@@ -1259,9 +1733,16 @@ pub fn publish_rollup(
                     update.execute(params![size.node_id, bytes, id, size.unknown_files == 0])?;
                 }
             }
+            if detached {
+                save_class_summary(tx, id)?;
+                save_software_summary(tx, id)?;
+                save_project_summary(tx, id)?;
+                save_insight_summary(tx, id)?;
+            }
             Ok(tx.query_row("SELECT COUNT(*) FROM main.directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial')",[id],|r|r.get::<_,i64>(0))?)
         },
         |tx, missing| {
+            clear_main_cache(tx, id)?;
             tx.execute("UPDATE snapshot SET size_indexed=1,revision=revision+1,
             size_source=CASE WHEN size_source='none' THEN 'everything_file_rollup' ELSE size_source END,
             missing_size_count=?2 WHERE id=?1",params![id,missing])?;
@@ -1363,10 +1844,15 @@ pub fn reclassify(
             )?;
             if detached {
                 capture::Counts::read(tx, "main")?.save(tx, "main")?;
+                save_class_summary(tx, id)?;
+                save_software_summary(tx, id)?;
+                save_project_summary(tx, id)?;
+                save_insight_summary(tx, id)?;
             }
             Ok(())
         },
         |tx, ()| {
+            clear_main_cache(tx, id)?;
             tx.execute("DELETE FROM candidate WHERE snapshot=?1", [id])?;
             tx.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [id])?;
             search_blocks::advance(tx, id, info.revision)?;
@@ -1601,7 +2087,7 @@ fn directory_filter(
     Ok((sql, args))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUsage {
     path: String,
@@ -1611,41 +2097,53 @@ pub struct ProjectUsage {
     bytes: Option<String>,
 }
 
-pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<ProjectUsage>> {
-    files::bind(conn, id)?;
-    let info = snapshot(conn, id)?;
-    if info.revision != revision || info.state != "complete" {
-        return Err(Error::new("snapshot_stale", "请重新选择完整快照"));
+fn compute_project_usage(conn: &Connection, id: i64, schema: &str) -> Result<Vec<ProjectUsage>> {
+    let hint = if schema == "main" && has_schema_index(conn, "main", "directory_purpose")? {
+        "INDEXED BY directory_purpose"
+    } else if schema != "main" && has_schema_index(conn, schema, "directory_purpose_size")? {
+        "INDEXED BY directory_purpose_size"
+    } else {
+        "NOT INDEXED"
+    };
+    // 不在 SQLite 中 ORDER BY，拉取后在 Rust 内存中按附加结尾分隔符的 UTF-16LE 路径排序。
+    let sql = format!(
+        "SELECT id,native,bytes,size_state FROM {schema}.directory {hint}
+         WHERE snapshot=?1 AND purpose IN ('dependency_store','build_output')"
+    );
+    let mut entries = Vec::<(Vec<u8>, i64, Option<u64>, bool)>::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let node: i64 = row.get(0)?;
+            let mut native: Vec<u8> = row.get(1)?;
+            native.extend_from_slice(&[92, 0]);
+            let bytes: Option<u64> = row.get(2)?;
+            let partial = bytes.is_none() || row.get::<_, String>(3)? == "partial";
+            entries.push((native, node, bytes, partial));
+        }
     }
-    // 只使用快照中的原始路径，不探测项目文件。按前缀排序后跳过已覆盖的子树。
-    let mut stmt = conn.prepare(
-        "SELECT id,native,bytes,size_state FROM directory
-         WHERE snapshot=?1 AND purpose IN ('dependency_store','build_output')
-         ORDER BY CAST(native||X'5C00' AS BLOB),id",
-    )?;
-    let mut rows = stmt.query([id])?;
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut projects = HashMap::<PathBuf, (i64, usize, bool, Option<u128>)>::new();
     let mut covered = Vec::new();
-    while let Some(row) = rows.next()? {
-        let mut native: Vec<u8> = row.get(1)?;
+    for (path_with_sep, node, bytes, partial) in entries {
+        let native = &path_with_sep[..path_with_sep.len() - 2];
         if !covered.is_empty() && native.starts_with(&covered) {
             continue;
         }
-        let path = decode(&native);
+        let path = decode(native);
         let Some(parent) = path.parent() else {
             continue;
         };
         let entry = projects
             .entry(parent.to_owned())
-            .or_insert((row.get(0)?, 0, false, None));
+            .or_insert((node, 0, false, None));
         entry.1 += 1;
-        let bytes = row.get::<_, Option<u64>>(2)?;
-        entry.2 |= bytes.is_none() || row.get::<_, String>(3)? == "partial";
+        entry.2 |= partial;
         if let Some(bytes) = bytes {
             *entry.3.get_or_insert(0) += u128::from(bytes);
         }
-        native.extend_from_slice(&[92, 0]);
-        covered = native;
+        covered = path_with_sep;
     }
     // 已按父项目汇总，各组相互独立。限长堆只保存展示所需的前一百名。
     let mut top = std::collections::BinaryHeap::new();
@@ -1668,6 +2166,49 @@ pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<Pr
             },
         )
         .collect())
+}
+
+pub(super) fn save_project_summary(conn: &Connection, id: i64) -> Result<()> {
+    let payload = compute_project_usage(conn, id, "main")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.project_summary(
+             slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO main.project_summary(slot,version,value) VALUES(1,?1,?2)",
+        params![PROJECT_CACHE_VER, wire(&payload)?],
+    )?;
+    Ok(())
+}
+
+pub fn project_usage(conn: &Connection, id: i64, revision: u32) -> Result<Vec<ProjectUsage>> {
+    let schema = files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    if info.revision != revision || info.state != "complete" {
+        return Err(Error::new("snapshot_stale", "请重新选择完整快照"));
+    }
+    if schema != "main" && has_schema_table(conn, &schema, "project_summary")? {
+        let raw: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT value FROM {schema}.project_summary WHERE slot=1 AND version=?1"
+                ),
+                [PROJECT_CACHE_VER],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cached) = raw.and_then(|s| serde_json::from_str(&s).ok()) {
+            return Ok(cached);
+        }
+    }
+    if let Some(cached) =
+        read_main_cache::<Vec<ProjectUsage>>(conn, id, PROJECT_CACHE_KIND, PROJECT_CACHE_VER)?
+    {
+        return Ok(cached);
+    }
+    let result = compute_project_usage(conn, id, &schema)?;
+    write_main_cache(conn, &info, PROJECT_CACHE_KIND, PROJECT_CACHE_VER, &result);
+    Ok(result)
 }
 
 pub fn page(
@@ -1706,24 +2247,56 @@ fn page_from(
         ));
     }
     let offset = cursor.map_or(0, |c| c.offset);
+    let mut force_no_ids_first = false;
     let index = if view.parent.is_some() || view.mode == Mode::Branch {
         match view.sort {
             Sort::Name => " INDEXED BY directory_parent_name",
             Sort::Largest => " INDEXED BY directory_parent_size",
             _ => "",
         }
-    } else if schema != "main"
-        && (view.mode != Mode::All
+    } else if schema != "main" {
+        let simple_sort = view.sort == Sort::Largest
+            && view.search.trim().is_empty()
+            && view.software.is_none()
+            && view.purpose.is_none()
+            && view.system_scope.is_none()
+            && view.deletability.is_none()
+            && !view.system_only
+            && !view.missing_size;
+        if simple_sort
+            && view.mode == Mode::Junk
+            && view.junk_class.is_none()
+            && has_schema_index(conn, &schema, "directory_junk_size")?
+        {
+            force_no_ids_first = true;
+            " INDEXED BY directory_junk_size"
+        } else if simple_sort
+            && view.mode == Mode::Junk
+            && view.junk_class.is_some()
+            && has_schema_index(conn, &schema, "directory_junk_class_size")?
+        {
+            force_no_ids_first = true;
+            " INDEXED BY directory_junk_class_size"
+        } else if simple_sort
+            && view.mode == Mode::Development
+            && has_schema_index(conn, &schema, "directory_purpose_size")?
+            && has_schema_index(conn, &schema, "directory_attribution")?
+        {
+            ""
+        } else if view.mode != Mode::All
             || view.purpose.is_some()
             || view.system_scope.is_some()
             || view.junk_class.is_some()
             || view.deletability.is_some()
             || view.system_only
             || view.missing_size
-            || view.software.is_some())
-    {
-        // 罕见分类按大小逐行回表会重复读取大量页。按库内行序过滤后只排序命中的行。
-        " NOT INDEXED"
+            || view.software.is_some()
+        {
+            // 罕见分类按大小逐行回表会重复读取大量页。按库内行序过滤后只排序命中的行。
+            " NOT INDEXED"
+        } else {
+            ""
+        }
     } else {
         ""
     };
@@ -1851,8 +2424,9 @@ fn page_from(
         query(
             index,
             matching,
-            offset >= SEARCH_WINDOW
-                || (schema != "main" && view.mode != Mode::Branch && view.parent.is_none()),
+            !force_no_ids_first
+                && (offset >= SEARCH_WINDOW
+                    || (schema != "main" && view.mode != Mode::Branch && view.parent.is_none())),
         )?
     };
     let next = more.then(|| Cursor {
@@ -2017,7 +2591,7 @@ pub fn save_annotation(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub snapshot: Snapshot,
@@ -2030,12 +2604,47 @@ pub struct Summary {
     pub software_purposes: HashMap<String, Vec<PurposeUsage>>,
     pub coverage: &'static str,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedSoftwareSummary {
+    groups: Vec<(String, String, u32)>,
+    group_bytes: Vec<GroupBytes>,
+    software_purposes: HashMap<String, Vec<PurposeUsage>>,
+    snapshot_registered: Vec<String>,
+    path_only: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedClassSummary {
+    system_scope: Vec<(SystemScope, u32)>,
+    junk_class: Vec<(JunkClass, u32)>,
+    deletability: Vec<(Deletability, u32)>,
+    top_candidate_bytes: Option<String>,
+    top_candidate_count: u32,
+    top_candidates_missing_size: u32,
+}
+
 pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
     if software {
         phase("owners_start");
     }
     let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
+    if software
+        && let Some(cached) = read_software_summary_cache(conn, id, &schema, &info)?
+    {
+        phase("owners_end");
+        return Ok(Summary {
+            snapshot: info,
+            groups: cached.groups,
+            group_bytes: cached.group_bytes,
+            path_only: cached.path_only,
+            snapshot_registered: cached.snapshot_registered,
+            registered: HashMap::new(),
+            catalog_incomplete: false,
+            software_purposes: cached.software_purposes,
+            coverage: COVERAGE,
+        });
+    }
     let mut group_bytes = Vec::new();
     let mut software_purposes = HashMap::new();
     let groups = if software {
@@ -2059,6 +2668,32 @@ pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
         stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let snapshot_registered: Vec<String> = if software {
+        conn.prepare("SELECT DISTINCT product FROM owner_map WHERE source LIKE 'uninstall:%' OR source LIKE 'package:%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let path_only: Vec<String> = if software {
+        conn.prepare(
+            "SELECT product FROM (SELECT source,product FROM owner_map UNION ALL SELECT source,product FROM scoped_owner) GROUP BY product HAVING MIN(source LIKE 'path:%')=1",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    if software && info.state == "complete" {
+        let payload = PersistedSoftwareSummary {
+            groups: groups.clone(),
+            group_bytes: group_bytes.clone(),
+            software_purposes: software_purposes.clone(),
+            snapshot_registered: snapshot_registered.clone(),
+            path_only: path_only.clone(),
+        };
+        write_main_cache(conn, &info, SOFTWARE_CACHE_KIND, SOFTWARE_CACHE_VER, &payload);
+    }
     if software {
         phase("owners_end");
     }
@@ -2069,21 +2704,8 @@ pub fn summary(conn: &Connection, id: i64, software: bool) -> Result<Summary> {
         software_purposes,
         registered: HashMap::new(),
         catalog_incomplete: false,
-        snapshot_registered: if software {
-            conn.prepare("SELECT DISTINCT product FROM owner_map WHERE source LIKE 'uninstall:%' OR source LIKE 'package:%'")?
-                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        } else {
-            Vec::new()
-        },
-        path_only: if software {
-            conn.prepare(
-                "SELECT product FROM (SELECT source,product FROM owner_map UNION ALL SELECT source,product FROM scoped_owner) GROUP BY product HAVING MIN(source LIKE 'path:%')=1",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-        } else {
-            Vec::new()
-        },
+        snapshot_registered,
+        path_only,
         coverage: COVERAGE,
     })
 }
@@ -2097,37 +2719,151 @@ struct SoftwareUsage {
     title: String,
     count: u32,
     total: Option<u128>,
-    purposes: HashMap<String, (u32, Option<u128>)>,
+    purposes: HashMap<u32, (u32, Option<u128>)>,
 }
 
 // 按路径而非按产品维护祖先栈，跨产品嵌套时也只分配一次。
 struct UsageFrame {
     path: Vec<u8>,
-    product: String,
-    purpose: String,
+    prod_idx: u32,
+    purp_idx: u32,
     remaining: u128,
 }
 
 impl UsageFrame {
-    fn finish(self, groups: &mut HashMap<String, SoftwareUsage>) {
-        let group = groups.get_mut(&self.product).expect("known product");
+    fn finish(self, groups: &mut [SoftwareUsage]) {
+        let group = &mut groups[self.prod_idx as usize];
         *group.total.get_or_insert(0) += self.remaining;
         let bucket = group
             .purposes
-            .get_mut(&self.purpose)
+            .get_mut(&self.purp_idx)
             .expect("known purpose");
         *bucket.1.get_or_insert(0) += self.remaining;
     }
 }
 
-impl SoftwareUsage {
-    fn breakdown(self) -> Vec<PurposeUsage> {
-        let mut items: Vec<_> = self.purposes.into_iter().collect();
-        items.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
-        items
+struct SoftwareSizedRow {
+    path: Vec<u8>,
+    node: i64,
+    prod_idx: u32,
+    purp_idx: u32,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct SoftwareAggregator {
+    prod_ids: HashMap<String, u32>,
+    products: Vec<String>,
+    purp_ids: HashMap<String, u32>,
+    purposes: Vec<String>,
+    usage: Vec<SoftwareUsage>,
+    sized: Vec<SoftwareSizedRow>,
+}
+
+impl SoftwareAggregator {
+    fn add(
+        &mut self,
+        product: &str,
+        title: &str,
+        purpose: &str,
+        node: i64,
+        bytes: Option<u64>,
+        mut native: Vec<u8>,
+    ) {
+        let prod_idx = if let Some(&idx) = self.prod_ids.get(product) {
+            idx
+        } else {
+            let idx = self.products.len() as u32;
+            self.products.push(product.to_owned());
+            self.prod_ids.insert(product.to_owned(), idx);
+            self.usage.push(SoftwareUsage::default());
+            idx
+        };
+        let purp_idx = if let Some(&idx) = self.purp_ids.get(purpose) {
+            idx
+        } else {
+            let idx = self.purposes.len() as u32;
+            self.purposes.push(purpose.to_owned());
+            self.purp_ids.insert(purpose.to_owned(), idx);
+            idx
+        };
+        let group = &mut self.usage[prod_idx as usize];
+        if group.count == 0 || title < group.title.as_str() {
+            group.title.clear();
+            group.title.push_str(title);
+        }
+        group.count += 1;
+        group.purposes.entry(purp_idx).or_default().0 += 1;
+        if let Some(bytes) = bytes {
+            native.extend_from_slice(&[92, 0]);
+            self.sized.push(SoftwareSizedRow {
+                path: native,
+                node,
+                prod_idx,
+                purp_idx,
+                bytes,
+            });
+        }
+    }
+
+    fn finish(mut self) -> (Vec<GroupBytes>, HashMap<String, Vec<PurposeUsage>>) {
+        // A trailing separator sorts each known ancestor immediately before its descendants.
+        // native 是 UTF-16LE。以原始路径和反斜杠的字节排序，避免 App 与 app 的子树交错。
+        self.sized
+            .sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.node.cmp(&b.node)));
+        let mut ancestors = Vec::<UsageFrame>::new();
+        for row in self.sized {
+            while ancestors.last().is_some_and(|frame| {
+                row.path.len() <= frame.path.len() || !row.path.starts_with(&frame.path)
+            }) {
+                ancestors.pop().unwrap().finish(&mut self.usage);
+            }
+            // 递归大小已包含子项。将子目录的份额从最近的已知父项转给子项用途。
+            // 快照大小不一致时最多分配父项余额，避免兄弟目录合计超过父目录。
+            let mut remaining = u128::from(row.bytes);
+            if let Some(parent) = ancestors.last_mut() {
+                remaining = remaining.min(parent.remaining);
+                parent.remaining -= remaining;
+            }
+            ancestors.push(UsageFrame {
+                path: row.path,
+                prod_idx: row.prod_idx,
+                purp_idx: row.purp_idx,
+                remaining,
+            });
+        }
+        for frame in ancestors {
+            frame.finish(&mut self.usage);
+        }
+        let mut groups = Vec::with_capacity(self.usage.len());
+        let mut breakdown = HashMap::with_capacity(self.usage.len());
+        for (prod_key, group) in self.products.into_iter().zip(self.usage) {
+            groups.push((prod_key.clone(), group.title, group.count, group.total));
+            let mut items: Vec<_> = group
+                .purposes
+                .into_iter()
+                .map(|(purp_idx, (count, bytes))| (self.purposes[purp_idx as usize].clone(), count, bytes))
+                .collect();
+            items.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            breakdown.insert(
+                prod_key,
+                items
+                    .into_iter()
+                    .map(|(purpose, count, bytes)| (purpose, count, bytes.map(|v| v.to_string())))
+                    .collect(),
+            );
+        }
+        groups.sort_unstable_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let group_bytes = groups
             .into_iter()
-            .map(|(purpose, (count, bytes))| (purpose, count, bytes.map(|v| v.to_string())))
-            .collect()
+            .map(|(id, name, count, total)| (id, name, count, total.map(|bytes| bytes.to_string())))
+            .collect();
+        (group_bytes, breakdown)
     }
 }
 
@@ -2136,74 +2872,297 @@ fn software_group_bytes(
     id: i64,
     breakdown: &mut HashMap<String, Vec<PurposeUsage>>,
 ) -> Result<Vec<GroupBytes>> {
-    // A trailing separator sorts each known ancestor immediately before its descendants.
-    // native 是 UTF-16LE。以原始路径和反斜杠的字节排序，避免 App 与 app 的子树交错。
+    // CROSS JOIN 强制以 software_owner 为驱动表按主键点查 directory，避免误走 directory_search 和落盘排序。
     let mut stmt = conn.prepare(
-        "SELECT m.product,m.title,CASE WHEN d.size_state<>'partial' THEN d.bytes END,CAST(d.native||X'5C00' AS BLOB) AS path,m.node,d.purpose
-         FROM software_owner m JOIN directory d ON d.id=m.node WHERE d.snapshot=?1 ORDER BY path,m.node",
+        "SELECT m.product,m.title,CASE WHEN d.size_state<>'partial' THEN d.bytes END,d.native,m.node,d.purpose
+         FROM software_owner m CROSS JOIN directory d ON d.id=m.node WHERE d.snapshot=?1",
     )?;
+    let mut agg = SoftwareAggregator::default();
     let mut rows = stmt.query([id])?;
-    let mut usage = HashMap::<String, SoftwareUsage>::new();
-    let mut ancestors = Vec::<UsageFrame>::new();
     while let Some(row) = rows.next()? {
         let product: String = row.get(0)?;
         let title: String = row.get(1)?;
+        let bytes: Option<u64> = row.get(2)?;
+        let native: Vec<u8> = row.get(3)?;
+        let node: i64 = row.get(4)?;
         let purpose: String = row.get(5)?;
-        let group = usage.entry(product.clone()).or_default();
-        if group.count == 0 || title < group.title {
-            group.title = title;
-        }
-        group.count += 1;
-        group.purposes.entry(purpose.clone()).or_default().0 += 1;
-        let Some(bytes) = row.get::<_, Option<u64>>(2)? else {
-            continue;
-        };
-        let path: Vec<u8> = row.get(3)?;
-        while ancestors
-            .last()
-            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
-        {
-            ancestors.pop().unwrap().finish(&mut usage);
-        }
-        // 递归大小已包含子项。将子目录的份额从最近的已知父项转给子项用途。
-        // 快照大小不一致时最多分配父项余额，避免兄弟目录合计超过父目录。
-        let mut remaining = u128::from(bytes);
-        if let Some(parent) = ancestors.last_mut() {
-            remaining = remaining.min(parent.remaining);
-            parent.remaining -= remaining;
-        }
-        ancestors.push(UsageFrame {
-            path,
-            product,
-            purpose,
-            remaining,
-        });
+        agg.add(&product, &title, &purpose, node, bytes, native);
     }
-    for frame in ancestors {
-        frame.finish(&mut usage);
-    }
-    let mut groups = Vec::with_capacity(usage.len());
-    for (product, mut group) in usage {
-        groups.push((
-            product.clone(),
-            std::mem::take(&mut group.title),
-            group.count,
-            group.total,
-        ));
-        breakdown.insert(product, group.breakdown());
-    }
-    groups.sort_unstable_by(|a, b| {
-        b.3.cmp(&a.3)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    Ok(groups
-        .into_iter()
-        .map(|(id, name, count, total)| (id, name, count, total.map(|bytes| bytes.to_string())))
-        .collect())
+    let (groups, map) = agg.finish();
+    *breakdown = map;
+    Ok(groups)
 }
-#[derive(Serialize)]
+
+fn resolve_owner_candidates(
+    candidates: &[(String, String, String)],
+    scores: Option<&HashMap<String, u8>>,
+) -> Option<(String, String)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let first_prod = &candidates[0].1;
+    if candidates.iter().all(|c| &c.1 == first_prod) {
+        let title = candidates
+            .iter()
+            .map(|c| c.2.as_str())
+            .min()
+            .unwrap_or_default();
+        return Some((first_prod.clone(), title.to_owned()));
+    }
+    let mut per_product: HashMap<&str, (u8, &str)> = HashMap::new();
+    for (source, product, title) in candidates {
+        let score = scores
+            .and_then(|map| map.get(source.as_str()).copied())
+            .unwrap_or(0);
+        per_product
+            .entry(product.as_str())
+            .and_modify(|(best_score, best_title)| {
+                if score > *best_score {
+                    *best_score = score;
+                }
+                if title.as_str() < *best_title {
+                    *best_title = title.as_str();
+                }
+            })
+            .or_insert((score, title.as_str()));
+    }
+    let mut best_score = 0_u8;
+    let mut best_count = 0_usize;
+    let mut best_product = "";
+    let mut best_title = "";
+    for (product, (score, title)) in per_product {
+        if best_count == 0 || score > best_score {
+            best_score = score;
+            best_count = 1;
+            best_product = product;
+            best_title = title;
+        } else if score == best_score {
+            best_count += 1;
+        }
+    }
+    if best_count == 1 {
+        Some((best_product.to_owned(), best_title.to_owned()))
+    } else {
+        Some(("shared:review".to_owned(), "归属待核对".to_owned()))
+    }
+}
+
+fn parse_candidate_scores(value: &str) -> Result<HashMap<String, u8>> {
+    #[derive(Deserialize)]
+    struct RawCandidate {
+        id: String,
+        #[serde(default)]
+        level: String,
+    }
+    #[derive(Deserialize)]
+    struct RawExplanation {
+        #[serde(default)]
+        candidates: Vec<RawCandidate>,
+    }
+    let parsed: RawExplanation = serde_json::from_str(value)?;
+    let mut map = HashMap::with_capacity(parsed.candidates.len());
+    for c in parsed.candidates {
+        let score = match c.level.as_str() {
+            "strong_evidence" => 3,
+            "supported" => 2,
+            "heuristic" => 1,
+            _ => 0,
+        };
+        map.entry(c.id)
+            .and_modify(|s| {
+                if score > *s {
+                    *s = score;
+                }
+            })
+            .or_insert(score);
+    }
+    Ok(map)
+}
+
+pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
+    struct EvidenceEntry {
+        statics: Vec<(String, String, String)>,
+        scoped: Vec<(String, &'static str)>,
+        resolved: Option<(String, String)>,
+        scores: Option<HashMap<String, u8>>,
+    }
+    let mut evidences: HashMap<i64, EvidenceEntry> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT evidence,software,name FROM main.evidence_candidate WHERE snapshot=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let ev_id: i64 = row.get(0)?;
+            let source: String = row.get(1)?;
+            let label: String = row.get(2)?;
+            let entry = evidences.entry(ev_id).or_insert_with(|| EvidenceEntry {
+                statics: Vec::new(),
+                scoped: Vec::new(),
+                resolved: None,
+                scores: None,
+            });
+            if let Some(vendor) = crate::ownership::scoped_vendor(&source, &label) {
+                entry.scoped.push((source, vendor));
+            } else if let Some((product, title)) = crate::ownership::identity(&source, &label) {
+                entry.statics.push((source, product, title));
+            }
+        }
+    }
+    let mut need_json = HashSet::new();
+    for (&ev_id, entry) in &mut evidences {
+        if entry.scoped.is_empty() {
+            if entry.statics.is_empty() {
+                continue;
+            }
+            let first = &entry.statics[0].1;
+            if entry.statics.iter().all(|c| &c.1 == first) {
+                entry.resolved = resolve_owner_candidates(&entry.statics, None);
+            } else {
+                need_json.insert(ev_id);
+            }
+        } else {
+            need_json.insert(ev_id);
+        }
+    }
+    if !need_json.is_empty() {
+        let mut stmt =
+            conn.prepare("SELECT id,value FROM main.explanation WHERE snapshot=?1")?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let ev_id: i64 = row.get(0)?;
+            if !need_json.contains(&ev_id) {
+                continue;
+            }
+            let value: String = row.get(1)?;
+            let scores = parse_candidate_scores(&value)?;
+            if let Some(entry) = evidences.get_mut(&ev_id) {
+                if entry.scoped.is_empty() {
+                    entry.resolved = resolve_owner_candidates(&entry.statics, Some(&scores));
+                } else {
+                    entry.scores = Some(scores);
+                }
+            }
+        }
+    }
+    let mut agg = SoftwareAggregator::default();
+    let mut seen_evidences: HashSet<i64> = HashSet::new();
+    let mut registered_set: HashSet<String> = HashSet::new();
+    let mut product_path_only: HashMap<String, bool> = HashMap::new();
+    let mut combined: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id,attribution,CASE WHEN size_state<>'partial' THEN bytes END,native,purpose,search
+             FROM main.directory NOT INDEXED WHERE snapshot=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let node: i64 = row.get(0)?;
+            let ev_id: i64 = row.get(1)?;
+            let Some(entry) = evidences.get(&ev_id) else {
+                continue;
+            };
+            if seen_evidences.insert(ev_id) {
+                for (source, product, _) in &entry.statics {
+                    if source.starts_with("uninstall:") || source.starts_with("package:") {
+                        registered_set.insert(product.clone());
+                    }
+                    let is_path = source.starts_with("path:");
+                    product_path_only
+                        .entry(product.clone())
+                        .and_modify(|flag| *flag &= is_path)
+                        .or_insert(is_path);
+                }
+            }
+            let owner = if entry.scoped.is_empty() {
+                entry.resolved.clone()
+            } else {
+                let search: String = row.get(5)?;
+                combined.clear();
+                combined.extend(entry.statics.iter().cloned());
+                for (source, vendor) in &entry.scoped {
+                    if let Some((product, title)) = crate::ownership::scoped_product(vendor, &search)
+                    {
+                        let is_path = source.starts_with("path:");
+                        product_path_only
+                            .entry(product.clone())
+                            .and_modify(|flag| *flag &= is_path)
+                            .or_insert(is_path);
+                        combined.push((source.clone(), product, title));
+                    }
+                }
+                resolve_owner_candidates(&combined, entry.scores.as_ref())
+            };
+            let Some((product, title)) = owner else {
+                continue;
+            };
+            let bytes: Option<u64> = row.get(2)?;
+            let native: Vec<u8> = row.get(3)?;
+            let purpose: String = row.get(4)?;
+            agg.add(&product, &title, &purpose, node, bytes, native);
+        }
+    }
+    let (group_bytes, software_purposes) = agg.finish();
+    let mut groups: Vec<_> = group_bytes
+        .iter()
+        .map(|(key, name, n, _)| (key.clone(), name.clone(), *n))
+        .collect();
+    groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+    let mut snapshot_registered: Vec<String> = registered_set.into_iter().collect();
+    snapshot_registered.sort();
+    let mut path_only: Vec<String> = product_path_only
+        .into_iter()
+        .filter_map(|(product, only_path)| only_path.then_some(product))
+        .collect();
+    path_only.sort();
+    let payload = PersistedSoftwareSummary {
+        groups,
+        group_bytes,
+        software_purposes,
+        snapshot_registered,
+        path_only,
+    };
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.software_summary(
+             slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO main.software_summary(slot,version,value) VALUES(1,?1,?2)",
+        params![SOFTWARE_CACHE_VER, wire(&payload)?],
+    )?;
+    Ok(())
+}
+pub fn snapshot_registered_products(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    files::bind(conn, id)?;
+    let mut products = HashSet::new();
+    let mut collect_from = |sql: &str| -> Result<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let label: String = row.get(1)?;
+            if crate::ownership::scoped_vendor(&source, &label).is_none()
+                && let Some((product, _)) = crate::ownership::identity(&source, &label)
+            {
+                products.insert(product);
+            }
+        }
+        Ok(())
+    };
+    collect_from(
+        "SELECT DISTINCT software,name FROM candidate
+         WHERE snapshot=?1 AND (software LIKE 'uninstall:%' OR software LIKE 'package:%')",
+    )?;
+    if supported_version(conn)? >= 8 {
+        collect_from(
+            "SELECT DISTINCT software,name FROM evidence_candidate
+             WHERE snapshot=?1 AND (software LIKE 'uninstall:%' OR software LIKE 'package:%')",
+        )?;
+    }
+    Ok(products.into_iter().collect())
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassificationSummary {
     pub snapshot: Snapshot,
@@ -2334,8 +3293,9 @@ mod size_tests {
                     path: path.into(), bytes: Some(bytes), attributes: None, modified: None,
                 }).collect();
             insert(conn,id,prepare(r"C:\",rows,&Rules::load(&catalog)?,&[Path::new(r"D:\Test")])?)?;
-            finish(conn,id,"complete")?;
+            // 发布后后台线程即可预热汇总，归属数据必须先就绪。
             conn.execute("INSERT INTO candidate SELECT snapshot,id,name,name FROM directory WHERE snapshot=?1",[id])?;
+            finish(conn,id,"complete")?;
             Ok(id)
         }).unwrap();
         let file = db.home.join("inventory.sqlite3");
@@ -3409,8 +4369,18 @@ fn classification_counts<T: serde::de::DeserializeOwned>(
 }
 
 pub fn software_group_ids(conn: &Connection, id: i64) -> Result<(Snapshot, HashSet<String>)> {
+    let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
     info.require_current()?;
+    if let Some(cached) = read_software_summary_cache(conn, id, &schema, &info)? {
+        let ids = cached
+            .groups
+            .into_iter()
+            .map(|(product, ..)| product)
+            .filter(|p| p != "shared:review")
+            .collect();
+        return Ok((info, ids));
+    }
     prepare_owners(conn, &info)?;
     let mut stmt =
         conn.prepare("SELECT DISTINCT product FROM software_owner WHERE product<>'shared:review'")?;
@@ -3420,10 +4390,162 @@ pub fn software_group_ids(conn: &Connection, id: i64) -> Result<(Snapshot, HashS
     Ok((info, ids))
 }
 
+fn has_schema_table(conn: &Connection, schema: &str, name: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name=?1"
+        ))?
+        .exists([name])?)
+}
+
+fn has_main_table(conn: &Connection, name: &str) -> Result<bool> {
+    has_schema_table(conn, "main", name)
+}
+
+fn read_main_cache<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    id: i64,
+    kind: &str,
+    version: u32,
+) -> Result<Option<T>> {
+    if !has_main_table(conn, "snapshot_cache")? {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .prepare_cached(
+            "SELECT value FROM main.snapshot_cache WHERE snapshot=?1 AND kind=?2 AND version=?3",
+        )?
+        .query_row(params![id, kind, version], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+fn write_main_cache<T: Serialize>(
+    conn: &Connection,
+    info: &Snapshot,
+    kind: &str,
+    version: u32,
+    payload: &T,
+) {
+    if conn.is_readonly("main").unwrap_or(true) {
+        return;
+    }
+    let Ok(true) = has_main_table(conn, "snapshot_cache") else {
+        return;
+    };
+    let Ok(value) = serde_json::to_string(payload) else {
+        return;
+    };
+    // 预热期间可能已完成补算或重新识别，写入时原子核对快照版本。
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "INSERT OR REPLACE INTO main.snapshot_cache(snapshot,kind,version,value)
+         SELECT id,?2,?3,?4 FROM main.snapshot WHERE id=?1 AND revision=?5 AND state='complete'",
+    ) {
+        let _ = stmt.execute(params![info.id, kind, version, value, info.revision]);
+    }
+}
+
+fn clear_main_cache(conn: &Connection, id: i64) -> Result<()> {
+    if has_main_table(conn, "snapshot_cache")? {
+        conn.prepare_cached("DELETE FROM main.snapshot_cache WHERE snapshot=?1")?
+            .execute([id])?;
+    }
+    Ok(())
+}
+
+fn read_software_summary_cache(
+    conn: &Connection,
+    id: i64,
+    schema: &str,
+    info: &Snapshot,
+) -> Result<Option<PersistedSoftwareSummary>> {
+    if schema != "main" && has_schema_table(conn, schema, "software_summary")? {
+        let raw: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT value FROM {schema}.software_summary WHERE slot=1 AND version=?1"
+                ),
+                [SOFTWARE_CACHE_VER],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(value) = raw.and_then(|s| serde_json::from_str(&s).ok()) {
+            return Ok(Some(value));
+        }
+    }
+    if info.state == "complete" {
+        return read_main_cache(conn, id, SOFTWARE_CACHE_KIND, SOFTWARE_CACHE_VER);
+    }
+    Ok(None)
+}
+
+fn has_schema_index(conn: &Connection, schema: &str, name: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {schema}.sqlite_master WHERE type='index' AND name=?1"
+        ))?
+        .exists([name])?)
+}
+
+pub(super) fn save_class_summary(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.class_summary(
+             slot INTEGER PRIMARY KEY, count INTEGER NOT NULL, bytes TEXT, missing INTEGER NOT NULL);",
+    )?;
+    let (count, bytes, missing) = class_totals(conn, id, "main")?;
+    conn.execute(
+        "INSERT OR REPLACE INTO main.class_summary(slot,count,bytes,missing) VALUES(1,?1,?2,?3)",
+        params![count, bytes, missing],
+    )?;
+    Ok(())
+}
+
 pub fn classification_summary(conn: &Connection, id: i64) -> Result<ClassificationSummary> {
     phase("classification_start");
     let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
+    if schema == "main" {
+        if info.state == "complete"
+            && let Some(cached) =
+                read_main_cache::<PersistedClassSummary>(conn, id, CLASS_CACHE_KIND, CLASS_CACHE_VER)?
+        {
+            phase("classification_end");
+            return Ok(ClassificationSummary {
+                snapshot: info,
+                system_scope: cached.system_scope,
+                junk_class: cached.junk_class,
+                deletability: cached.deletability,
+                top_candidate_bytes: cached.top_candidate_bytes,
+                top_candidate_count: cached.top_candidate_count,
+                top_candidates_missing_size: cached.top_candidates_missing_size,
+            });
+        }
+        let (count, bytes, missing) = class_totals(conn, id, &schema)?;
+        let system_scope = classification_counts(conn, id, "system_scope", &schema)?;
+        let junk_class = classification_counts(conn, id, "junk_class", &schema)?;
+        let deletability = classification_counts(conn, id, "deletability", &schema)?;
+        if info.state == "complete" {
+            let persisted = PersistedClassSummary {
+                system_scope: system_scope.clone(),
+                junk_class: junk_class.clone(),
+                deletability: deletability.clone(),
+                top_candidate_bytes: bytes.clone(),
+                top_candidate_count: count,
+                top_candidates_missing_size: missing,
+            };
+            write_main_cache(conn, &info, CLASS_CACHE_KIND, CLASS_CACHE_VER, &persisted);
+        }
+        phase("classification_end");
+        return Ok(ClassificationSummary {
+            snapshot: info,
+            system_scope,
+            junk_class,
+            deletability,
+            top_candidate_bytes: bytes,
+            top_candidate_count: count,
+            top_candidates_missing_size: missing,
+        });
+    }
     // 文件名随内容变更，备注不影响分类。只留最近一份汇总数字。
     let generation = files::file(conn, id)?;
     let cached = conn
@@ -3436,7 +4558,48 @@ pub fn classification_summary(conn: &Connection, id: i64) -> Result<Classificati
     let (count, bytes, missing) = if let Some(totals) = cached {
         totals
     } else {
-        let totals = class_totals(conn, id)?;
+        let persisted = if has_schema_table(conn, &schema, "class_summary")? {
+            conn.query_row(
+                &format!("SELECT count,bytes,missing FROM {schema}.class_summary WHERE slot=1"),
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, u32>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let persisted = match persisted {
+            Some(totals) => Some(totals),
+            None if info.state == "complete" => read_main_cache::<(u32, Option<String>, u32)>(
+                conn,
+                id,
+                CLASS_TOTALS_CACHE_KIND,
+                CLASS_CACHE_VER,
+            )?,
+            None => None,
+        };
+        let totals = match persisted {
+            Some(totals) => totals,
+            None => {
+                let computed = class_totals(conn, id, &schema)?;
+                if info.state == "complete" {
+                    write_main_cache(
+                        conn,
+                        &info,
+                        CLASS_TOTALS_CACHE_KIND,
+                        CLASS_CACHE_VER,
+                        &computed,
+                    );
+                }
+                computed
+            }
+        };
         if let Some(name) = generation {
             conn.execute(
                 "INSERT OR REPLACE INTO class_totals VALUES(1,?1,?2,?3,?4)",
@@ -3458,7 +4621,7 @@ pub fn classification_summary(conn: &Connection, id: i64) -> Result<Classificati
     Ok(result)
 }
 
-fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)> {
+fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<(u32, Option<String>, u32)> {
     struct Frame {
         path: Vec<u8>,
         bytes: Option<u64>,
@@ -3467,17 +4630,37 @@ fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)
         child_sum: u128,
         child_missing: u32,
     }
-    // 按附加结尾分隔符的 UTF-16LE 路径排序，在 O(树深度) 栈内存中流式排除含受保护子目录的候选。
-    let mut stmt = conn.prepare(
-        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
-                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
+    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")? {
+        "INDEXED BY directory_snapshot_id"
+    } else {
+        "NOT INDEXED"
+    };
+    // 不在 SQLite 中 ORDER BY，避免误走 directory_search 索引和落盘临时 B-tree 排序。
+    // 拉取后在 Rust 内存中按附加结尾分隔符的 UTF-16LE 路径排序，流式排除含受保护子目录的候选。
+    let sql = format!(
+        "SELECT native,
                 deletability='do_not_delete' AS is_prot,
                 CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes
-         FROM directory WHERE snapshot=?1 AND (deletability='do_not_delete' OR (system_scope<>'system_core'
+         FROM {schema}.directory {index_hint}
+         WHERE snapshot=?1 AND (deletability='do_not_delete' OR (system_scope<>'system_core'
            AND junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-           AND deletability IN ('deletable','conditional_delete','official_tool_only')))
-         ORDER BY p ASC, is_prot DESC",
-    )?;
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')))"
+    );
+    let mut entries = Vec::<(Vec<u8>, bool, Option<u64>)>::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let mut path: Vec<u8> = row.get(0)?;
+            if !path.ends_with(&[92, 0]) {
+                path.extend_from_slice(&[92, 0]);
+            }
+            let is_prot = row.get::<_, i64>(1)? != 0;
+            let bytes: Option<u64> = row.get(2)?;
+            entries.push((path, is_prot, bytes));
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let mut stack = Vec::<Frame>::new();
     let mut sum = 0_u128;
     let (mut count, mut missing) = (0_u32, 0_u32);
@@ -3505,10 +4688,7 @@ fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)
             *missing += m;
         }
     };
-    let mut rows = stmt.query([id])?;
-    while let Some(row) = rows.next()? {
-        let path: Vec<u8> = row.get(0)?;
-        let is_prot: i64 = row.get(1)?;
+    for (path, is_prot, bytes) in entries {
         while stack
             .last()
             .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
@@ -3516,7 +4696,7 @@ fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)
             let frame = stack.pop().unwrap();
             pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
         }
-        if is_prot != 0 {
+        if is_prot {
             for frame in stack.iter_mut().rev() {
                 if frame.excluded {
                     break;
@@ -3526,7 +4706,7 @@ fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)
         } else {
             stack.push(Frame {
                 path,
-                bytes: row.get(2)?,
+                bytes,
                 excluded: false,
                 child_count: 0,
                 child_sum: 0,
@@ -3543,13 +4723,13 @@ fn class_totals(conn: &Connection, id: i64) -> Result<(u32, Option<String>, u32)
         missing,
     ))
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InsightCandidateMeta {
     pub id: i64,
     pub path: String,
     pub bytes: Option<u64>,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct InsightTier {
     pub count: u32,
     pub missing: u32,
@@ -3582,10 +4762,7 @@ impl InsightTier {
     }
 }
 
-/// Streams non-overlapping candidate directories (excluding ancestors of do_not_delete items)
-/// for regret-tiered Storage Insights without double-counting nested subdirectories.
-pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, [InsightTier; 2])> {
-    files::bind(conn, id)?;
+fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Result<[InsightTier; 2]> {
     struct Frame {
         id: i64,
         path: Vec<u8>,
@@ -3595,44 +4772,89 @@ pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, 
         excluded: bool,
         children: [InsightTier; 2],
     }
-    let info = snapshot(conn, id)?;
+    struct RawEntry {
+        path: Vec<u8>,
+        is_prot: bool,
+        id: i64,
+        text_path: String,
+        bytes: Option<u64>,
+        low_risk_cache: bool,
+    }
     // 同名软件合并可替换候选 ID，快照里的内置规则作用域仍会保留。
     // 只有明确命中的本地代码与 GPU 缓存进入低风险层。按去重后的解释记录核验，避免逐目录解析 JSON。
-    let mut stmt = conn.prepare(
-        "SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
-                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
-                1 AS is_prot, id, native, NULL AS bytes, 0 AS low_risk_cache
-         FROM directory WHERE snapshot=?1 AND deletability='do_not_delete'
-         UNION ALL
-         SELECT CASE WHEN length(native)>=2 AND substr(native,length(native)-1)=X'5C00'
-                     THEN native ELSE CAST(native||X'5C00' AS BLOB) END AS p,
-                0 AS is_prot, id, native,
-                CASE WHEN size_state<>'partial' THEN bytes END AS bytes,
-                (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable'
-                 AND attribution IN (
-                    SELECT e.id FROM explanation e
-                    WHERE e.snapshot=?1 AND e.value->>'riskLevel'='low'
-                    AND json_array_length(e.value,'$.conflicts')=0
-                    AND e.value->>'purposeLevel'='supported'
-                    AND length(trim(e.value->>'precondition'))>0
-                    AND NOT EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
-                        WHERE j.value->>'kind'='custom_rule')
-                    AND EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
-                        WHERE j.value->>'kind'='rule' AND j.value->>'scope' IN (
-                            'LocalAppData/Google/Chrome/User Data/*/Code Cache',
-                            'LocalAppData/Google/Chrome/User Data/*/GPUCache',
-                            'LocalAppData/Microsoft/Edge/User Data/*/Code Cache',
-                            'LocalAppData/Microsoft/Edge/User Data/*/GPUCache',
-                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/Code Cache',
-                            'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/GPUCache',
-                            'LocalAppData/Opera Software/Opera Stable/GPUCache'))
-                 )) AS low_risk_cache
-         FROM directory WHERE snapshot=?1 AND system_scope<>'system_core'
-           AND deletability IN ('deletable','conditional_delete','official_tool_only')
-           AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-                OR purpose IN ('dependency_store','build_output'))
-         ORDER BY p ASC, is_prot DESC",
-    )?;
+    let low_risk_evidences: HashSet<i64> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT e.id FROM {schema}.explanation e
+             WHERE e.snapshot=?1 AND e.value->>'riskLevel'='low'
+             AND json_array_length(e.value,'$.conflicts')=0
+             AND e.value->>'purposeLevel'='supported'
+             AND length(trim(e.value->>'precondition'))>0
+             AND NOT EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                 WHERE j.value->>'kind'='custom_rule')
+             AND EXISTS (SELECT 1 FROM json_each(e.value,'$.evidence') j
+                 WHERE j.value->>'kind'='rule' AND j.value->>'scope' IN (
+                     'LocalAppData/Google/Chrome/User Data/*/Code Cache',
+                     'LocalAppData/Google/Chrome/User Data/*/GPUCache',
+                     'LocalAppData/Microsoft/Edge/User Data/*/Code Cache',
+                     'LocalAppData/Microsoft/Edge/User Data/*/GPUCache',
+                     'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/Code Cache',
+                     'LocalAppData/BraveSoftware/Brave-Browser/User Data/*/GPUCache',
+                     'LocalAppData/Opera Software/Opera Stable/GPUCache'))"
+        ))?;
+        stmt.query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")? {
+        "INDEXED BY directory_snapshot_id"
+    } else {
+        "NOT INDEXED"
+    };
+    // 单次扫描 + Rust 内存排序，避免 UNION ALL 与落盘临时 B-tree 排序。
+    let sql = format!(
+        "SELECT id, native, attribution,
+                deletability='do_not_delete' AS is_prot,
+                (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable') AS maybe_low_risk,
+                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes
+         FROM {schema}.directory {index_hint}
+         WHERE snapshot=?1 AND (deletability='do_not_delete'
+           OR (system_scope<>'system_core'
+               AND deletability IN ('deletable','conditional_delete','official_tool_only')
+               AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                    OR purpose IN ('dependency_store','build_output'))))"
+    );
+    let mut entries = Vec::<RawEntry>::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let node_id: i64 = row.get(0)?;
+            let mut path: Vec<u8> = row.get(1)?;
+            let is_prot = row.get::<_, i64>(3)? != 0;
+            let text_path = if is_prot {
+                String::new()
+            } else {
+                decode(&path).to_string_lossy().into_owned()
+            };
+            if !path.ends_with(&[92, 0]) {
+                path.extend_from_slice(&[92, 0]);
+            }
+            let attribution: i64 = row.get(2)?;
+            let maybe_low_risk = row.get::<_, i64>(4)? != 0;
+            let low_risk_cache = !is_prot && maybe_low_risk && low_risk_evidences.contains(&attribution);
+            let bytes = row
+                .get::<_, Option<i64>>(5)?
+                .and_then(|v| u64::try_from(v).ok());
+            entries.push(RawEntry {
+                path,
+                is_prot,
+                id: node_id,
+                text_path,
+                bytes,
+                low_risk_cache,
+            });
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| b.is_prot.cmp(&a.is_prot)));
     let mut stack = Vec::<Frame>::new();
     let mut out = Default::default();
     let pop_frame = |frame: Frame, stack: &mut Vec<Frame>, out: &mut [InsightTier; 2]| {
@@ -3649,18 +4871,14 @@ pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, 
             });
         }
     };
-    let mut rows = stmt.query([id])?;
-    while let Some(row) = rows.next()? {
-        let path: Vec<u8> = row.get(0)?;
-        let is_prot: i64 = row.get(1)?;
-        while stack
-            .last()
-            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
-        {
+    for entry in entries {
+        while stack.last().is_some_and(|frame| {
+            entry.path.len() <= frame.path.len() || !entry.path.starts_with(&frame.path)
+        }) {
             let frame = stack.pop().unwrap();
             pop_frame(frame, &mut stack, &mut out);
         }
-        if is_prot != 0 {
+        if entry.is_prot {
             for frame in stack.iter_mut().rev() {
                 if frame.excluded {
                     break;
@@ -3668,17 +4886,12 @@ pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, 
                 frame.excluded = true;
             }
         } else {
-            let native: Vec<u8> = row.get(3)?;
-            let text_path = decode(&native).to_string_lossy().into_owned();
-            let bytes = row
-                .get::<_, Option<i64>>(4)?
-                .and_then(|v| u64::try_from(v).ok());
             stack.push(Frame {
-                id: row.get(2)?,
-                path,
-                text_path,
-                bytes,
-                low_risk_cache: row.get(5)?,
+                id: entry.id,
+                path: entry.path,
+                text_path: entry.text_path,
+                bytes: entry.bytes,
+                low_risk_cache: entry.low_risk_cache,
                 excluded: false,
                 children: Default::default(),
             });
@@ -3687,7 +4900,69 @@ pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, 
     while let Some(frame) = stack.pop() {
         pop_frame(frame, &mut stack, &mut out);
     }
+    Ok(out)
+}
+
+pub(super) fn save_insight_summary(conn: &Connection, id: i64) -> Result<()> {
+    let payload = compute_insight_candidates(conn, id, "main")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.insight_summary(
+             slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO main.insight_summary(slot,version,value) VALUES(1,?1,?2)",
+        params![INSIGHT_CACHE_VER, wire(&payload)?],
+    )?;
+    Ok(())
+}
+
+/// Streams non-overlapping candidate directories (excluding ancestors of do_not_delete items)
+/// for regret-tiered Storage Insights without double-counting nested subdirectories.
+pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, [InsightTier; 2])> {
+    let schema = files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    if schema != "main" && has_schema_table(conn, &schema, "insight_summary")? {
+        let raw: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT value FROM {schema}.insight_summary WHERE slot=1 AND version=?1"
+                ),
+                [INSIGHT_CACHE_VER],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cached) = raw.and_then(|s| serde_json::from_str(&s).ok()) {
+            return Ok((info, cached));
+        }
+    }
+    if info.state == "complete"
+        && let Some(cached) =
+            read_main_cache::<[InsightTier; 2]>(conn, id, INSIGHT_CACHE_KIND, INSIGHT_CACHE_VER)?
+    {
+        return Ok((info, cached));
+    }
+    let out = compute_insight_candidates(conn, id, &schema)?;
+    if info.state == "complete" {
+        write_main_cache(conn, &info, INSIGHT_CACHE_KIND, INSIGHT_CACHE_VER, &out);
+    }
     Ok((info, out))
+}
+
+pub(super) fn warm_missing_caches(conn: &Connection) -> Result<()> {
+    let targets = conn
+        .prepare(
+            "SELECT id,revision FROM snapshot WHERE current=1 AND state='complete' ORDER BY id DESC",
+        )?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, rev) in targets {
+        let _ = classification_summary(conn, id);
+        let _ = summary(conn, id, true);
+        let _ = project_usage(conn, id, rev);
+        let _ = insight_candidates_meta(conn, id);
+        let _ = files::release(conn);
+    }
+    Ok(())
 }
 
 pub fn directories_by_ids(
@@ -3874,7 +5149,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            10
+            11
         );
         assert_eq!(snapshot(&conn, id).unwrap().missing_size_count, 1);
         let migrated = classification_summary(&conn, id).unwrap();
@@ -3888,7 +5163,8 @@ mod tests {
                 .deletability,
             Deletability::Unknown
         );
-        conn.execute_batch("UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete',system_scope='third_party'
+        conn.execute_batch("DELETE FROM snapshot_cache;
+            UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete',system_scope='third_party'
             WHERE name NOT IN ('protected','Cache');
             UPDATE directory SET junk_class='core_data',deletability='do_not_delete',system_scope='system_core'
             WHERE name IN ('protected','Cache');").unwrap();
@@ -4614,7 +5890,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            10
+            11
         );
         let has_search_index: bool = conn
             .query_row(
@@ -4641,7 +5917,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE snapshot (id INTEGER PRIMARY KEY, state TEXT, finished INTEGER, revision INTEGER);
              INSERT INTO snapshot VALUES (1, 'collecting', NULL, 14);
-             PRAGMA user_version=11;",
+             PRAGMA user_version=12;",
         )
         .unwrap();
         drop(conn);
@@ -4664,5 +5940,511 @@ mod tests {
             )
             .unwrap();
         assert!(!has_search_index);
+    }
+
+    #[test]
+    fn snapshot_registered_products_matches_summary() {
+        let home = TestDir::new("registered-products-helper");
+        let mut conn = initialize(&home.0.join("db.sqlite3")).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.records.push(crate::software::SoftwareRecord {
+            id: "uninstall:demo-app".into(),
+            name: "Demo App".into(),
+            publisher: None,
+            version: Some("1.0".into()),
+            sources: vec!["uninstall".into()],
+            installation: None,
+            location: Some(PathBuf::from(r"C:\Apps\Demo")),
+        });
+        let rules = Rules::with_custom(Arc::new(catalog), vec![], true).unwrap();
+        let rows = vec![NativeRow {
+            path: PathBuf::from(r"C:\Apps\Demo"),
+            bytes: Some(4096),
+            attributes: None,
+            modified: None,
+        }];
+        let prepared = prepare("C:\\", rows, &rules, &[]).unwrap();
+        insert(&mut conn, id, prepared).unwrap();
+        finish(&mut conn, id, "complete").unwrap();
+
+        let mut expected = summary(&conn, id, true).unwrap().snapshot_registered;
+        let mut actual = snapshot_registered_products(&conn, id).unwrap();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert!(!actual.is_empty());
+    }
+
+    #[test]
+    fn stored_file_queries_and_rollup_work_offline() {
+        let home = TestDir::new("stored-files");
+        let mut conn = initialize(&home.0.join("db.sqlite3")).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", false, true, None).unwrap();
+        let rules = Rules::with_custom(Arc::new(Catalog::default()), vec![], true).unwrap();
+        let dirs = vec![
+            NativeRow {
+                path: PathBuf::from(r"C:\Downloads"),
+                bytes: None,
+                attributes: None,
+                modified: None,
+            },
+            NativeRow {
+                path: PathBuf::from(r"C:\Downloads\Sub"),
+                bytes: None,
+                attributes: None,
+                modified: None,
+            },
+        ];
+        let prepared = prepare("C:\\", dirs, &rules, &[]).unwrap();
+        insert(&mut conn, id, prepared).unwrap();
+        finish(&mut conn, id, "complete").unwrap();
+        let dl = find_directory(&conn, id, r"C:\Downloads").unwrap().id;
+        let sub = find_directory(&conn, id, r"C:\Downloads\Sub").unwrap().id;
+        let files = vec![
+            StoredFile {
+                parent_id: None,
+                name: "root.bin".into(),
+                bytes: Some(2 * 1024 * 1024),
+                modified: Some(1_700_000_000_000),
+                attrs: Some(0x20),
+            },
+            StoredFile {
+                parent_id: Some(dl),
+                name: "Setup.MSI".into(),
+                bytes: Some(3 * 1024 * 1024),
+                modified: Some(1_690_000_000_000),
+                attrs: Some(0x20),
+            },
+            StoredFile {
+                parent_id: Some(sub),
+                name: "tiny.txt".into(),
+                bytes: Some(512),
+                modified: Some(1_695_000_000_000),
+                attrs: Some(0x20),
+            },
+        ];
+        assert_eq!(insert_files(&mut conn, id, &files, true).unwrap(), 3);
+        assert!(has_files(&conn, id).unwrap());
+        let large = large_files(&conn, id, 10).unwrap();
+        assert_eq!(large.len(), 3);
+        assert_eq!(large[0].path, r"C:\Downloads\Setup.MSI");
+        let (path, total, page) = direct_files(&conn, id, Some(dl), FileSort::SizeDesc, 0, 10).unwrap();
+        assert_eq!(path, r"C:\Downloads");
+        assert_eq!((total, page.len()), (1, 1));
+        assert_eq!(page[0].path, PathBuf::from(r"C:\Downloads\Setup.MSI"));
+        let (msi_total, msi) = direct_files_ext(&conn, id, Path::new(r"C:\Downloads"), "msi", 10).unwrap();
+        assert_eq!((msi_total, msi.len()), (1, 1));
+        let (sub_total, sub_rows) = subtree_files(&conn, id, Path::new(r"C:\Downloads"), 10).unwrap();
+        assert_eq!((sub_total, sub_rows.len()), (2, 2));
+        let rolled = rollup_from_stored_files(&conn, id).unwrap().unwrap();
+        apply_main_inline_rollup(&mut conn, id, rolled).unwrap();
+        let updated = find_directory(&conn, id, r"C:\Downloads").unwrap();
+        assert_eq!(updated.bytes.as_deref(), Some((3 * 1024 * 1024 + 512).to_string().as_str()));
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let large_plan = explain(&format!(
+            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             WHERE f.snapshot={id} AND f.bytes>=1048576
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE LIMIT 100"
+        ));
+        assert!(large_plan.contains("file_large"), "{large_plan}");
+        let direct_plan = explain(&format!(
+            "SELECT name,bytes,modified,attrs FROM file
+             WHERE snapshot={id} AND parent_id={dl}
+             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE LIMIT 100"
+        ));
+        assert!(direct_plan.contains("file_parent_size"), "{direct_plan}");
+    }
+
+    #[test]
+    fn detached_snapshot_uses_junk_index_and_persists_class_summary() {
+        let home = TestDir::new("detached-class-summary");
+        let path = home.0.join("inventory.sqlite3");
+        let mut conn = initialize(&path).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let rules = Rules::with_custom(Arc::new(Catalog::default()), vec![], true).unwrap();
+        let batch1 = prepare(
+            "C:\\",
+            vec![NativeRow {
+                path: PathBuf::from(r"C:\Temp\a"),
+                bytes: Some(4096),
+                attributes: None,
+                modified: None,
+            }],
+            &rules,
+            &[],
+        )
+        .unwrap();
+        let preview = insert(&mut conn, id, batch1).unwrap();
+        let mut cap = Capture::open(&home.0, id, preview).unwrap();
+        let batch2 = prepare(
+            "C:\\",
+            vec![NativeRow {
+                path: PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp\cache1"),
+                bytes: Some(8192),
+                attributes: None,
+                modified: None,
+            }],
+            &rules,
+            &[],
+        )
+        .unwrap();
+        cap.append(batch2).unwrap();
+        cap.publish("complete", 3, |_| Ok(())).unwrap();
+        files::release(&conn).unwrap();
+
+        let schema = files::bind(&conn, id).unwrap();
+        assert_ne!(schema, "main");
+        let plan: String = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM {schema}.directory d INDEXED BY directory_junk_size
+                 WHERE d.snapshot={id}
+                 AND d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                 ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id LIMIT 100"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(plan.contains("directory_junk_size"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+
+        let expected = class_totals(&conn, id, &schema).unwrap();
+        let summary = classification_summary(&conn, id).unwrap();
+        assert_eq!(summary.top_candidate_count, expected.0);
+        assert_eq!(summary.top_candidate_bytes, expected.1);
+        assert_eq!(summary.top_candidates_missing_size, expected.2);
+    }
+
+    #[test]
+    fn detached_snapshot_persists_software_summary_matching_live_owners() {
+        let home = TestDir::new("detached-software-summary");
+        let path = home.0.join("inventory.sqlite3");
+        let mut conn = initialize(&path).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.records.push(crate::software::SoftwareRecord {
+            id: "uninstall:demo-app".into(),
+            name: "DemoApp".into(),
+            publisher: None,
+            version: Some("1.0".into()),
+            sources: vec!["uninstall".into()],
+            installation: None,
+            location: Some(PathBuf::from(r"C:\Apps\DemoApp")),
+        });
+        let rules = Rules::with_custom(Arc::new(catalog), vec![], true).unwrap();
+        let batch1 = prepare(
+            "C:\\",
+            vec![
+                NativeRow {
+                    path: PathBuf::from(r"C:\Apps\DemoApp"),
+                    bytes: Some(1000),
+                    attributes: None,
+                    modified: None,
+                },
+                NativeRow {
+                    path: PathBuf::from(r"C:\Apps\DemoApp\Cache"),
+                    bytes: Some(300),
+                    attributes: None,
+                    modified: None,
+                },
+                NativeRow {
+                    path: PathBuf::from(r"C:\Apps\DemoApp\Empty"),
+                    bytes: None,
+                    attributes: None,
+                    modified: None,
+                },
+            ],
+            &rules,
+            &[],
+        )
+        .unwrap();
+        let preview = insert(&mut conn, id, batch1).unwrap();
+        let mut cap = Capture::open(&home.0, id, preview).unwrap();
+        let batch2 = prepare(
+            "C:\\",
+            vec![
+                NativeRow {
+                    path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\JetBrains\PyCharm2024.3\options"),
+                    bytes: Some(500),
+                    attributes: None,
+                    modified: None,
+                },
+                NativeRow {
+                    path: PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp\cache1"),
+                    bytes: Some(200),
+                    attributes: None,
+                    modified: None,
+                },
+                NativeRow {
+                    path: PathBuf::from(r"C:\Projects\CustomTool\Cache"),
+                    bytes: Some(400),
+                    attributes: None,
+                    modified: None,
+                },
+            ],
+            &rules,
+            &[],
+        )
+        .unwrap();
+        cap.append(batch2).unwrap();
+        let info = cap.publish("complete", 3, |_| Ok(())).unwrap();
+        files::release(&conn).unwrap();
+
+        // Compare persisted summary against live prepare_owners + software_group_bytes.
+        let cached = summary(&conn, id, true).unwrap();
+        let owner_rows: i64 = conn
+            .query_row("SELECT count(*) FROM owner_snapshot", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner_rows, 0, "persisted software_summary should bypass prepare_owners");
+
+        prepare_owners(&conn, &info).unwrap();
+        let mut live_purposes = HashMap::new();
+        let live_groups = software_group_bytes(&conn, id, &mut live_purposes).unwrap();
+        let mut live_counts: Vec<_> = live_groups
+            .iter()
+            .map(|(k, n, c, _)| (k.clone(), n.clone(), *c))
+            .collect();
+        live_counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+        let live_registered: HashSet<String> = conn
+            .prepare("SELECT DISTINCT product FROM owner_map WHERE source LIKE 'uninstall:%' OR source LIKE 'package:%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let live_path_only: HashSet<String> = conn
+            .prepare("SELECT product FROM (SELECT source,product FROM owner_map UNION ALL SELECT source,product FROM scoped_owner) GROUP BY product HAVING MIN(source LIKE 'path:%')=1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        assert_eq!(cached.group_bytes, live_groups);
+        assert_eq!(cached.groups, live_counts);
+        assert_eq!(cached.software_purposes, live_purposes);
+        assert_eq!(
+            cached.snapshot_registered.into_iter().collect::<HashSet<_>>(),
+            live_registered
+        );
+        assert_eq!(
+            cached.path_only.into_iter().collect::<HashSet<_>>(),
+            live_path_only
+        );
+
+        let (_, cached_ids) = software_group_ids(&conn, id).unwrap();
+        let live_ids: HashSet<String> = live_groups
+            .into_iter()
+            .map(|g| g.0)
+            .filter(|p| p != "shared:review")
+            .collect();
+        assert_eq!(cached_ids, live_ids);
+
+        // Verify rollup refreshes persisted software_summary.
+        let mut sizes = rollup_targets(&conn, id).unwrap();
+        let empty = sizes.get_mut(Path::new(r"C:\Apps\DemoApp\Empty")).unwrap();
+        empty.known_sum = 77;
+        empty.known_files = 1;
+        publish_rollup(&mut conn, id, info.revision, sizes).unwrap();
+        let after_rollup = summary(&conn, id, true).unwrap();
+        let demo = after_rollup
+            .group_bytes
+            .iter()
+            .find(|g| g.1 == "DemoApp")
+            .unwrap();
+        assert_eq!(demo.3.as_deref(), Some("1000"));
+
+        // Verify reclassify refreshes persisted software_summary.
+        let custom = crate::settings::CustomRule {
+            id: "r1".into(),
+            enabled: true,
+            software_name: "MyCustomTool".into(),
+            software_category: SoftwareCategory::Development,
+            match_type: crate::settings::CustomMatchType::PathPrefix,
+            root: None,
+            pattern: r"C:\Projects\CustomTool".into(),
+            apply_to_children: true,
+            purpose: Purpose::Cache,
+            system_scope: SystemScope::ThirdParty,
+            junk_class: JunkClass::RebuildableCache,
+            deletability: Deletability::ConditionalDelete,
+            risk_level: RiskLevel::Low,
+            summary: "test".into(),
+            impact: "test".into(),
+            precondition: Some("test".into()),
+            updated_at: 0,
+        };
+        let new_rules = Rules::with_custom(Arc::new(Catalog::default()), vec![custom], true).unwrap();
+        reclassify(&mut conn, id, &new_rules, |_| Ok(()), || Ok(())).unwrap();
+        let after_reclass = summary(&conn, id, true).unwrap();
+        assert!(
+            after_reclass
+                .group_bytes
+                .iter()
+                .any(|g| g.1 == "MyCustomTool" && g.3.as_deref() == Some("400")),
+            "{:?}",
+            after_reclass.group_bytes
+        );
+        // Verify project_summary and insight_summary were persisted in the detached snapshot.
+        let schema = files::bind(&conn, id).unwrap();
+        assert!(has_schema_table(&conn, &schema, "project_summary").unwrap());
+        assert!(has_schema_table(&conn, &schema, "insight_summary").unwrap());
+        let rev = snapshot(&conn, id).unwrap().revision;
+        let cached_projects = project_usage(&conn, id, rev).unwrap();
+        let live_projects = compute_project_usage(&conn, id, &schema).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cached_projects).unwrap(),
+            serde_json::to_value(&live_projects).unwrap()
+        );
+        let (_, cached_insights) = insight_candidates_meta(&conn, id).unwrap();
+        let live_insights = compute_insight_candidates(&conn, id, &schema).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cached_insights).unwrap(),
+            serde_json::to_value(&live_insights).unwrap()
+        );
+    }
+
+    #[test]
+    fn main_snapshot_caches_classification_and_software_summary_and_invalidates() {
+        let home = TestDir::new("main-snapshot-cache");
+        let path = home.0.join("inventory.sqlite3");
+        let mut conn = initialize(&path).unwrap();
+        let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
+        let cache_rule = crate::settings::CustomRule {
+            id: "cache-test".into(),
+            enabled: true,
+            software_name: "CacheApp".into(),
+            software_category: SoftwareCategory::Utility,
+            match_type: crate::settings::CustomMatchType::PathPrefix,
+            root: None,
+            pattern: r"C:\CacheRoot".into(),
+            apply_to_children: true,
+            purpose: Purpose::Cache,
+            system_scope: SystemScope::ThirdParty,
+            junk_class: JunkClass::RebuildableCache,
+            deletability: Deletability::ConditionalDelete,
+            risk_level: RiskLevel::Low,
+            summary: "test".into(),
+            impact: "test".into(),
+            precondition: None,
+            updated_at: 0,
+        };
+        let rules = Rules::with_custom(Arc::new(Catalog::default()), vec![cache_rule], true).unwrap();
+        let batch = prepare(
+            "C:\\",
+            vec![
+                NativeRow {
+                    path: PathBuf::from(r"C:\CacheRoot\cache1"),
+                    bytes: Some(4096),
+                    attributes: None,
+                    modified: None,
+                },
+                NativeRow {
+                    path: PathBuf::from(r"C:\CacheRoot\cache2"),
+                    bytes: None,
+                    attributes: None,
+                    modified: None,
+                },
+            ],
+            &rules,
+            &[],
+        )
+        .unwrap();
+        insert(&mut conn, id, batch).unwrap();
+        let info = finish(&mut conn, id, "complete").unwrap();
+
+        // Background prewarm should populate all 4 summary caches without any user click.
+        warm_missing_caches(&conn).unwrap();
+        let warmed_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM main.snapshot_cache WHERE snapshot=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(warmed_count, 4);
+
+        let class_1 = classification_summary(&conn, id).unwrap();
+        assert_eq!(class_1.top_candidate_count, 2);
+        assert_eq!(class_1.top_candidates_missing_size, 1);
+        assert_eq!(class_1.top_candidate_bytes.as_deref(), Some("4096"));
+        let soft_1 = summary(&conn, id, true).unwrap();
+        let cached_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM main.snapshot_cache WHERE snapshot=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached_count, 4);
+
+        // Fresh connection should hit main.snapshot_cache without running prepare_owners.
+        let fresh = initialize(&path).unwrap();
+        let soft_2 = summary(&fresh, id, true).unwrap();
+        let owner_rows: i64 = fresh
+            .query_row("SELECT count(*) FROM owner_snapshot", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner_rows, 0);
+        assert_eq!(soft_2.group_bytes, soft_1.group_bytes);
+        let class_2 = classification_summary(&fresh, id).unwrap();
+        assert_eq!(class_2.top_candidate_bytes, class_1.top_candidate_bytes);
+        assert_eq!(class_2.top_candidate_count, class_1.top_candidate_count);
+        drop(fresh);
+
+        // Read-only connection should read cache cleanly without failing on write.
+        let ro = open_readonly(&home.0).unwrap();
+        let class_ro = classification_summary(&ro, id).unwrap();
+        assert_eq!(class_ro.top_candidate_bytes, class_1.top_candidate_bytes);
+        let soft_ro = summary(&ro, id, true).unwrap();
+        assert_eq!(soft_ro.group_bytes, soft_1.group_bytes);
+        drop(ro);
+
+        // Rollup invalidates cache and refreshes values.
+        let old_summary = read_software_summary_cache(&conn, id, "main", &info)
+            .unwrap()
+            .unwrap();
+        let mut sizes = rollup_targets(&conn, id).unwrap();
+        let c2 = sizes
+            .get_mut(Path::new(r"C:\CacheRoot\cache2"))
+            .unwrap();
+        c2.known_sum = 2048;
+        c2.known_files = 1;
+        publish_rollup(&mut conn, id, info.revision, sizes).unwrap();
+        // 模拟旧版本的预热任务晚于补算提交，不能重新填入已失效的汇总。
+        write_main_cache(&conn, &info, SOFTWARE_CACHE_KIND, SOFTWARE_CACHE_VER, &old_summary);
+        let after_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM main.snapshot_cache WHERE snapshot=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_count, 0);
+        let class_3 = classification_summary(&conn, id).unwrap();
+        assert_eq!(class_3.top_candidates_missing_size, 0);
+        assert_eq!(class_3.top_candidate_bytes.as_deref(), Some("6144"));
+
+        // Reclassify invalidates cache.
+        reclassify(&mut conn, id, &rules, |_| Ok(()), || Ok(())).unwrap();
+        let after_reclass: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM main.snapshot_cache WHERE snapshot=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_reclass, 0);
     }
 }

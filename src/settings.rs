@@ -59,7 +59,7 @@ impl Default for AppSettings {
             unit: Unit::Auto,
             percent_basis: PercentBasis::Parent,
             default_sort: Sort::Largest,
-            show_files: true,
+            show_files: false,
             inspector_open: true,
             snapshots_per_drive: 3,
             path_software_inference: true,

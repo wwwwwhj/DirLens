@@ -62,6 +62,8 @@ pub(super) fn refresh(path: &std::path::Path) -> crate::model::Result<()> {
          PRAGMA temp_store=FILE; PRAGMA cache_size=-4096;",
     )?;
     configure_writer(&conn)?;
+    super::prepare_owner_tables(&conn)?;
+    let _ = super::warm_missing_caches(&conn);
     let pending = conn
         .prepare(
             "SELECT s.id FROM snapshot s LEFT JOIN directory_search_index i ON i.snapshot=s.id

@@ -39,8 +39,8 @@ pub enum Work {
     Large,
     Software,
     Compare(growth::SnapshotRef, growth::SnapshotRef, String),
-    Refresh(String, Option<i64>, Filter),
-    Page(Load, Filter),
+    Refresh(u64, String, Option<i64>, Filter),
+    Page(u64, Load, Filter),
     Start(Task, String),
     Cancel(u32),
     Inspect(u64, Box<Entry>, bool),
@@ -71,7 +71,7 @@ pub enum Event {
     PathTrend(String, Vec<(String, Option<String>)>),
     Compared(growth::Comparison),
     Connection(ProviderStatus, Vec<DriveInfo>),
-    Rows(Option<Snapshot>, Load, Vec<Item>),
+    Rows(u64, Option<Snapshot>, Load, Vec<Item>),
     Progress(Job),
     Inspection(u64, Result<Box<Inspection>>),
     Saved(Snapshot, Box<Detail>),
@@ -187,6 +187,37 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
         });
     }
     let mut snapshot: Option<Snapshot> = None;
+    let mut summary_cache: Option<(i64, u32, db::Summary)> = None;
+    let mut class_cache: Option<(i64, u32, db::ClassificationSummary)> = None;
+    let mut projects_cache: Option<(i64, u32, Vec<serde_json::Value>)> = None;
+    let get_summary =
+        |svc: &Service, s: &Snapshot, cache: &mut Option<(i64, u32, db::Summary)>| -> Result<db::Summary> {
+            if let Some((cid, crev, cached)) = cache.as_ref()
+                && *cid == s.id
+                && *crev == s.revision
+            {
+                return Ok(cached.clone());
+            }
+            let id = s.id;
+            let loaded = svc.db.read(move |c| db::summary(c, id, true))?;
+            *cache = Some((s.id, s.revision, loaded.clone()));
+            Ok(loaded)
+        };
+    let get_classification = |svc: &Service,
+                              s: &Snapshot,
+                              cache: &mut Option<(i64, u32, db::ClassificationSummary)>|
+     -> Result<db::ClassificationSummary> {
+        if let Some((cid, crev, cached)) = cache.as_ref()
+            && *cid == s.id
+            && *crev == s.revision
+        {
+            return Ok(cached.clone());
+        }
+        let id = s.id;
+        let loaded = svc.db.read(move |c| db::classification_summary(c, id))?;
+        *cache = Some((s.id, s.revision, loaded.clone()));
+        Ok(loaded)
+    };
     for work in rx {
         let result = (|| -> Result<Option<Event>> {
             let current = || {
@@ -197,28 +228,40 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
             Ok(Some(match work {
                 Work::Admin(request) => Event::Admin(crate::admin::handle(&svc, request)?),
                 Work::Classify => {
-                    let id = current()?.id;
-                    Event::Classified(Box::new(
-                        svc.db.read(move |c| db::classification_summary(c, id))?,
-                    ))
+                    let s = current()?;
+                    Event::Classified(Box::new(get_classification(&svc, s, &mut class_cache)?))
                 }
                 Work::Projects => {
                     let s = current()?;
-                    let (id, rev) = (s.id, s.revision);
-                    let data = svc.db.read(move |conn| db::project_usage(conn, id, rev))?;
-                    Event::Projects(
-                        data.into_iter()
+                    let values = if let Some((cid, crev, cached)) = projects_cache.as_ref()
+                        && *cid == s.id
+                        && *crev == s.revision
+                    {
+                        cached.clone()
+                    } else {
+                        let (id, rev) = (s.id, s.revision);
+                        let data = svc.db.read(move |conn| db::project_usage(conn, id, rev))?;
+                        let built: Vec<serde_json::Value> = data
+                            .into_iter()
                             .map(serde_json::to_value)
-                            .collect::<std::result::Result<_, _>>()?,
-                    )
+                            .collect::<std::result::Result<_, _>>()?;
+                        projects_cache = Some((id, rev, built.clone()));
+                        built
+                    };
+                    Event::Projects(values)
                 }
-                Work::Residue(base, check) => Event::Residue(crate::analysis::residue(
-                    &svc,
-                    current()?,
-                    base,
-                    check,
-                    fixture,
-                )?),
+                Work::Residue(base, check) => {
+                    let s = current()?;
+                    let summary = get_summary(&svc, s, &mut summary_cache)?;
+                    Event::Residue(crate::analysis::residue(
+                        &svc,
+                        s,
+                        &summary,
+                        base,
+                        check,
+                        fixture,
+                    )?)
+                }
                 Work::Diagnose => Event::Connection(svc.provider(), svc.drives()),
                 Work::Preferences(request) => Event::Preferences(match request {
                     None => svc.preferences.settings()?,
@@ -249,7 +292,9 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                 }
                 Work::Large => Event::Large(svc.large_files(current()?.id)?),
                 Work::Software => {
-                    Event::Software(Box::new(crate::catalog::read(&svc, current()?)?))
+                    let s = current()?;
+                    let summary = get_summary(&svc, s, &mut summary_cache)?;
+                    Event::Software(Box::new(crate::catalog::from_summary(&svc, summary)?))
                 }
                 Work::PathTrend(path) => {
                     let s = current()?;
@@ -293,7 +338,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Event::PathTrend(path, points)
                 }
                 Work::Insights => Event::Insights(Box::new(svc.storage_insights(current()?.id)?)),
-                Work::Refresh(scope, preview, filter) => {
+                Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
                         notify(Event::Connection(svc.provider(), svc.drives()));
                     }
@@ -309,9 +354,9 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         Some(s) => filter.read(&svc, s, &Load::Root)?,
                         None => Vec::new(),
                     };
-                    Event::Rows(snapshot.clone(), Load::Root, rows)
+                    Event::Rows(epoch, snapshot.clone(), Load::Root, rows)
                 }
-                Work::Page(load, filter) => {
+                Work::Page(epoch, load, filter) => {
                     let snap = current()?;
                     if matches!(load, Load::Root)
                         && filter.mode == db::Mode::Junk
@@ -319,18 +364,34 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         && filter.junk.is_none()
                         && filter.query.is_empty()
                     {
-                        let id = snap.id;
-                        notify(Event::Summary(Box::new(
-                            svc.db.read(move |c| db::classification_summary(c, id))?,
-                        )));
+                        notify(Event::Summary(Box::new(get_classification(
+                            &svc,
+                            snap,
+                            &mut class_cache,
+                        )?)));
                     }
                     let rows = filter.read(&svc, snap, &load)?;
-                    Event::Rows(snapshot.clone(), load, rows)
+                    Event::Rows(epoch, snapshot.clone(), load, rows)
                 }
-                Work::Inspect(token, e, check_processes) => Event::Inspection(
-                    token,
-                    current().and_then(|s| inspect(&svc, s, &e, check_processes)),
-                ),
+                Work::Inspect(token, e, check_processes) => {
+                    if check_processes
+                        && let Some(snap) = snapshot.clone()
+                    {
+                        let svc = svc.clone();
+                        let notify = notify.clone();
+                        std::thread::spawn(move || {
+                            notify(Event::Inspection(
+                                token,
+                                inspect(&svc, &snap, &e, true),
+                            ));
+                        });
+                        return Ok(None);
+                    }
+                    Event::Inspection(
+                        token,
+                        current().and_then(|s| inspect(&svc, s, &e, check_processes)),
+                    )
+                }
                 Work::Start(task, scope) => {
                     match task {
                         Task::Catalog => svc.refresh_catalog()?,

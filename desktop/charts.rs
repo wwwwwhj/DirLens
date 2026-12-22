@@ -1,99 +1,315 @@
 use crate::{
-    space::{COLORS, split},
+    space::split,
+    theme::{self, Palette},
     zh::*,
 };
-use cpui::{Color, Font, Rect, Sizing, Ui};
+use cpui::{Color, ColorStop, Font, GradientShape, Painter, Rect, Sizing, StrokeStyle, Ui};
 use dir_lens::settings::Unit;
 
+pub struct TreemapItem<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+    pub weight: f64,
+    pub detail: String,
+    pub pct: Option<f64>,
+}
+
+pub struct TreemapEvent {
+    pub clicked: Option<usize>,
+    pub double_clicked: Option<usize>,
+}
+
+fn fit_text(p: &Painter<'_>, font: Font, text: &str, max_w: f32) -> Option<String> {
+    if max_w <= 6.0 {
+        return None;
+    }
+    if p.measure(font, text) <= max_w {
+        return Some(text.to_owned());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 1 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        if p.measure(font, &candidate) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        None
+    } else {
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
 pub fn trend(ui: &mut Ui<'_>, points: &[(String, Option<String>)], unit: &Unit) {
+    let p = Palette::of(&ui.theme());
     let peak = points
         .iter()
         .filter_map(|(_, v)| v.as_ref()?.parse::<f64>().ok())
         .fold(1., f64::max);
-    ui.scroll()
+    ui.column()
         .w_fill()
-        .h((points.len() as f32 * 30. + 12.).min(146.))
+        .bg(p.card)
+        .bordered()
+        .shadow_sm()
+        .rounded(10)
+        .p(12)
         .gap(6)
         .children(|ui| {
-            for (title, val) in points {
-                ui.row().w_fill().gap(10).h(24).children(|ui| {
-                    ui.text(title).w(208);
-                    if let Some(n) = val.as_ref().and_then(|v| v.parse::<f64>().ok()) {
-                        ui.progress(n / peak).w_fill();
-                    } else {
-                        ui.text("无可比数据").muted().w_fill();
+            ui.scroll()
+                .w_fill()
+                .h((points.len() as f32 * 28. + 8.).min(144.))
+                .gap(6)
+                .children(|ui| {
+                    for (idx, (title, val)) in points.iter().enumerate() {
+                        ui.row().w_fill().gap(10).h(22).children(|ui| {
+                            ui.text(title).text_sm().tabular_nums(true).w(204);
+                            if let Some(n) = val.as_ref().and_then(|v| v.parse::<f64>().ok()) {
+                                theme::meter_bar(
+                                    ui,
+                                    ("trend", idx),
+                                    n / peak,
+                                    Sizing::FILL,
+                                    6.,
+                                    theme::MeterKind::Relative,
+                                );
+                            } else {
+                                ui.text("无可比数据").text_sm().muted().w_fill();
+                            }
+                            ui.row().w(108).justify_end().children(|ui| {
+                                ui.text(amount(val.as_deref(), unit))
+                                    .text_sm()
+                                    .tabular_nums(true);
+                            });
+                        });
                     }
-                    ui.text(amount(val.as_deref(), unit)).w(116);
                 });
-            }
         });
 }
-pub fn treemap(ui: &mut Ui<'_>, items: &[(&str, f64, String)]) -> Option<usize> {
+
+pub fn treemap_canvas(
+    ui: &mut Ui<'_>,
+    key: &'static str,
+    items: &[TreemapItem<'_>],
+    selected: Option<usize>,
+    show_footer: bool,
+    hint: &str,
+) -> TreemapEvent {
+    let t = ui.theme();
+    let pal = Palette::of(&t);
     let weights: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.1 > 0.)
-        .map(|(i, v)| (i, v.1))
+        .filter(|(_, v)| v.weight > 0.)
+        .map(|(i, v)| (i, v.weight))
         .collect();
     if weights.is_empty() {
-        ui.text("没有已知的非零占用。").muted();
-        return None;
+        ui.empty("没有已知的非零占用")
+            .icon(cpui::IconName::HardDrive)
+            .description("大小缺失时可从目录树点击「补算」。");
+        return TreemapEvent {
+            clicked: None,
+            double_clicked: None,
+        };
     }
+    let last_hover: Option<usize> = ui.local((key, "hover"), || None);
+    let hover_amt: Vec<f32> = items
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            ui.animate_with(
+                (key, "h", i),
+                if last_hover == Some(i) { 1.0 } else { 0.0 },
+                theme::motion_fast(),
+            )
+        })
+        .collect();
     let mouse = ui.pointer();
-    let mut click = None;
+    let mut clicked = None;
+    let mut double_clicked = None;
     let mut hovered = None;
     ui.canvas(Sizing::FILL, Sizing::FILL)
         .track_pointer()
         .paint(|p| {
             let (w, h) = p.size();
             let r = p.response();
-            let a = r.rect();
+            let area = r.rect();
+            let white = Color::hex(0xFFFFFF);
+            let sub_white = Color::hex(0xFFFFFF).alpha(0.86);
+            let stroke_col = Color::hex(0xFFFFFF).alpha(0.92);
             split(&weights, Rect::new(0., 0., w, h), &mut |i, b| {
-                if b.w < 3. || b.h < 3. {
+                if b.w < 4. || b.h < 4. {
                     return;
                 }
+                let inset = Rect::new(b.x + 1.5, b.y + 1.5, (b.w - 3.).max(1.), (b.h - 3.).max(1.));
                 let over = r.hovered()
                     && mouse.is_some_and(|(x, y)| {
-                        x >= a.x + b.x
-                            && x < a.x + b.x + b.w
-                            && y >= a.y + b.y
-                            && y < a.y + b.y + b.h
+                        let (lx, ly) = (x - area.x, y - area.y);
+                        lx >= b.x && lx < b.x + b.w && ly >= b.y && ly < b.y + b.h
                     });
                 if over {
                     hovered = Some(i);
-                    if r.clicked() {
-                        click = Some(i);
+                    if r.double_clicked() {
+                        double_clicked = Some(i);
+                    } else if r.clicked() {
+                        clicked = Some(i);
                     }
                 }
-                let bg = Color::hex(COLORS[i % COLORS.len()]);
-                let white = Color::hex(0xffffff);
-                p.rounded(
-                    Rect::new(b.x + 1., b.y + 1., b.w - 2., b.h - 2.),
-                    5.,
-                    if over { bg.mix(white, 0.18) } else { bg },
+                let is_sel = selected == Some(i);
+                let (top_base, bot_base) = pal.treemap_stops(i);
+                let lift = (hover_amt[i] * 0.14) + if is_sel { 0.08 } else { 0.0 };
+                let top = top_base.mix(white, lift);
+                let bot = bot_base.mix(white, lift * 0.7);
+                let radius = 6.0_f32.min(inset.w / 3.0).min(inset.h / 3.0);
+                p.fill_gradient(
+                    inset,
+                    radius,
+                    GradientShape::Linear(155.0),
+                    &[ColorStop::new(top, 0.0), ColorStop::new(bot, 1.0)],
                 );
-                let (name, _, detail) = &items[i];
-                let f = Font::ui(13.).bold();
-                if b.h > 28. && b.w > 54. {
-                    let name = name.rsplit('\\').next().unwrap_or(name);
-                    let mut label = name.to_string();
-                    if p.measure(f, &label) > b.w - 14. {
-                        label = name.chars().take((b.w / 16.) as usize - 2).collect();
-                        label.push('…');
-                    }
-                    if p.measure(f, &label) < b.w - 12. {
-                        p.text(f, (b.x + 7., b.y + 6.), label, white);
-                    }
-                    if b.h > 50. && p.measure(f, detail) < b.w - 14. {
-                        p.text(f, (b.x + 7., b.y + 27.), detail, white);
+                // 选中项绘精致亮边，非选中悬停项绘微弱高光边。
+                if is_sel || hover_amt[i] > 0.05 {
+                    let mut border = cpui::Path::new();
+                    border
+                        .move_to(inset.x + radius, inset.y)
+                        .line_to(inset.x + inset.w - radius, inset.y)
+                        .quad_to(
+                            inset.x + inset.w,
+                            inset.y,
+                            inset.x + inset.w,
+                            inset.y + radius,
+                        )
+                        .line_to(inset.x + inset.w, inset.y + inset.h - radius)
+                        .quad_to(
+                            inset.x + inset.w,
+                            inset.y + inset.h,
+                            inset.x + inset.w - radius,
+                            inset.y + inset.h,
+                        )
+                        .line_to(inset.x + radius, inset.y + inset.h)
+                        .quad_to(
+                            inset.x,
+                            inset.y + inset.h,
+                            inset.x,
+                            inset.y + inset.h - radius,
+                        )
+                        .line_to(inset.x, inset.y + radius)
+                        .quad_to(inset.x, inset.y, inset.x + radius, inset.y)
+                        .close();
+                    let col = if is_sel {
+                        stroke_col
+                    } else {
+                        white.alpha(0.45 * hover_amt[i])
+                    };
+                    p.stroke_path(&border, StrokeStyle::new(if is_sel { 2.0 } else { 1.2 }), col);
+                }
+                if inset.h < 28. || inset.w < 46. {
+                    return;
+                }
+                let item = &items[i];
+                let display_name = item.name.rsplit('\\').next().unwrap_or(item.name);
+                let title_size = if inset.w > 220. && inset.h > 88. {
+                    15.5
+                } else {
+                    12.5
+                };
+                let title_font = Font::ui(title_size).bold();
+                if let Some(label) = fit_text(p, title_font, display_name, inset.w - 16.) {
+                    p.text(title_font, (inset.x + 8., inset.y + 7.), label, white);
+                }
+                if inset.h >= 50. {
+                    let meta_font = Font::ui(11.5);
+                    let max_meta_w = inset.w - 16.;
+                    let full = item
+                        .pct
+                        .map(|ratio| format!("{} · {}", item.detail, theme::short_pct(ratio)));
+                    // 优先显示完整「大小 · 占比」，放不下时退回完整「大小」，绝不截断单位。
+                    let chosen = full
+                        .as_deref()
+                        .filter(|s| p.measure(meta_font, s) <= max_meta_w)
+                        .or_else(|| {
+                            (p.measure(meta_font, &item.detail) <= max_meta_w)
+                                .then_some(item.detail.as_str())
+                        });
+                    if let Some(text) = chosen {
+                        p.text(
+                            meta_font,
+                            (inset.x + 8., inset.y + title_size + 13.),
+                            text,
+                            sub_white,
+                        );
                     }
                 }
             });
         });
-    let detail = hovered.map_or_else(
-        || "悬停查看完整名称及数值".to_owned(),
-        |i| format!("{}   ·   {}", items[i].0, items[i].2),
-    );
-    ui.text(&detail).w_fill().truncate().tooltip(&detail);
-    click
+    ui.local_mut((key, "hover"), || None, |h| *h = hovered);
+    if show_footer {
+        let active = hovered.or(selected);
+        ui.row()
+            .w_fill()
+            .px(10)
+            .py(6)
+            .gap(8)
+            .rounded(8)
+            .bg(pal.card)
+            .border(1, t.border)
+            .children(|ui| {
+                if let Some(i) = active.filter(|&i| i < items.len()) {
+                    let item = &items[i];
+                    theme::swatch(ui, pal.treemap_swatch(i), 10.);
+                    ui.text(item.path)
+                        .text_sm()
+                        .font_medium()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(item.path);
+                    ui.text(&item.detail)
+                        .text_sm()
+                        .font_semibold()
+                        .tabular_nums(true);
+                    if let Some(ratio) = item.pct {
+                        theme::pill(ui, theme::short_pct(ratio), (pal.selected_bg, pal.accent_fg));
+                    }
+                } else {
+                    ui.text(hint).text_sm().muted();
+                }
+            });
+    }
+    TreemapEvent {
+        clicked,
+        double_clicked,
+    }
+}
+
+pub fn treemap(ui: &mut Ui<'_>, items: &[(&str, f64, String)]) -> Option<usize> {
+    let total: f64 = items.iter().filter(|v| v.1 > 0.).map(|v| v.1).sum();
+    let wrapped: Vec<TreemapItem<'_>> = items
+        .iter()
+        .map(|(name, weight, detail)| TreemapItem {
+            name,
+            path: name,
+            weight: *weight,
+            detail: detail.clone(),
+            pct: (total > 0. && *weight > 0.).then_some(*weight / total),
+        })
+        .collect();
+    treemap_canvas(
+        ui,
+        "chart_tm",
+        &wrapped,
+        None,
+        true,
+        "悬停查看详情 · 点击区块查看对应项",
+    )
+    .clicked
 }

@@ -10,9 +10,11 @@ mod inspector;
 mod maintenance;
 mod preferences;
 mod space;
+mod theme;
 use dir_lens::settings::AppSettings;
+use theme::style;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Tree,
     Junk,
@@ -29,14 +31,22 @@ mod view;
 mod worker;
 mod zh;
 
-use cpui::{App, Appearance, Color, Locale, Options, Theme, Ui};
+use cpui::{App, Appearance, Locale, Options, Theme, Tone, Ui};
 use dir_lens::{model::*, service::Job};
 use inspector::Editor;
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
+
+pub(crate) struct SavedList {
+    pub tree: Tree,
+    pub focus: Option<String>,
+    pub search: String,
+    pub picked: bool,
+}
 use tree::{Item, Load, Tree};
 use worker::{Event, Inspection, Task, Work};
 
@@ -50,7 +60,11 @@ struct Lens {
     snap: Option<Snapshot>,
     job: Option<Job>,
     tree: Tree,
+    tree_loaded: bool,
+    list_cache: HashMap<Tab, SavedList>,
     pending: bool,
+    tree_gen: u64,
+    expanding: HashSet<i64>,
     refresh_after_read: bool,
     failed: bool,
     notice: String,
@@ -68,6 +82,9 @@ struct Lens {
     appearance: Option<Appearance>,
     reveal: bool,
     panel: bool,
+    panel_width: f32,
+    tab_at: Instant,
+    toasts: Vec<(String, Tone)>,
     picked: bool,
     token: u64,
     inspect_at: Option<Instant>,
@@ -89,7 +106,11 @@ impl Lens {
             snap: None,
             job: None,
             tree: Tree::default(),
+            tree_loaded: false,
+            list_cache: HashMap::new(),
             pending: false,
+            tree_gen: 0,
+            expanding: HashSet::new(),
             refresh_after_read: false,
             failed: false,
             notice: String::new(),
@@ -107,6 +128,9 @@ impl Lens {
             appearance: None,
             reveal: false,
             panel: true,
+            panel_width: 360.0,
+            tab_at: Instant::now() - Duration::from_secs(1),
+            toasts: Vec::new(),
             picked: false,
             token: 0,
             inspect_at: None,
@@ -132,6 +156,21 @@ impl Lens {
         self.snap
             .as_ref()
             .is_some_and(|s| s.require_current().is_ok())
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>, tone: Tone) {
+        let msg = msg.into();
+        if !msg.is_empty() {
+            self.toasts.push((msg, tone));
+        }
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>, tone: Tone) {
+        let msg = msg.into();
+        self.notice = msg.clone();
+        if !msg.is_empty() {
+            self.toasts.push((msg, tone));
+        }
     }
 
     fn send(&mut self, work: Work) {
@@ -180,19 +219,50 @@ impl Lens {
         self.search.clear();
     }
 
+    pub(crate) fn save_list_tab(&mut self, tab: Tab) {
+        if tab.list() && !self.pending && self.tree_loaded {
+            let tree = std::mem::take(&mut self.tree);
+            self.tree_loaded = false;
+            let focus = self.focus.take();
+            let search = std::mem::take(&mut self.search);
+            let picked = std::mem::take(&mut self.picked);
+            self.list_cache.insert(
+                tab,
+                SavedList {
+                    tree,
+                    focus,
+                    search,
+                    picked,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn clear_list_cache(&mut self) {
+        self.list_cache.clear();
+    }
+
     fn refresh(&mut self, preview: Option<i64>) {
-        self.tab = Tab::Tree;
+        // 确认框由设置页处理，后台刷新切走页面会让 Esc 和取消按钮失效。
+        if self.admin.confirm.is_none() {
+            self.tab = Tab::Tree;
+        }
         self.space = Default::default();
         self.analysis = Default::default();
         self.history = Default::default();
+        self.clear_list_cache();
         self.browse.clear_trail();
         self.reset();
         self.selected(false);
         self.snap = None;
+        self.tree_gen += 1;
+        self.tree_loaded = false;
+        self.expanding.clear();
+        self.tree.cache.clear();
         self.tree.rows.clear();
-        self.tree.files = 0;
         self.tree.selected = 0;
         self.send(Work::Refresh(
+            self.tree_gen,
             self.scope.clone(),
             preview,
             self.tree.filter.clone(),
@@ -200,33 +270,39 @@ impl Lens {
     }
 
     fn load(&mut self, load: Load) {
-        if matches!(load, Load::Root) {
-            self.selected(false);
-            self.tree.rows.clear();
-            self.tree.files = 0;
-            self.tree.selected = 0;
+        let filter = self.tree.filter.clone();
+        match load {
+            Load::Root => {
+                self.tree_gen += 1;
+                self.tree_loaded = false;
+                self.expanding.clear();
+                self.tree.cache.clear();
+                self.selected(false);
+                self.tree.rows.clear();
+                self.tree.selected = 0;
+                self.send(Work::Page(self.tree_gen, load, filter));
+            }
+            Load::Children(id) => {
+                if !self.expanding.insert(id) {
+                    return;
+                }
+                if self.tx.send(Work::Page(self.tree_gen, load, filter)).is_err() {
+                    self.failed = true;
+                    self.expanding.clear();
+                    self.notice = "后台服务已退出，请重启。".into();
+                }
+            }
+            Load::Directories(_) | Load::Files(..) => {
+                self.send(Work::Page(self.tree_gen, load, filter));
+            }
         }
-        let mut filter = self.tree.filter.clone();
-        if self.job.is_some() {
-            filter.files = false;
-        }
-        self.send(Work::Page(load, filter));
     }
 
     fn activate(&mut self) {
-        if self.job.is_some()
-            && matches!(
-                self.tree.rows.get(self.tree.selected).map(|r| &r.item),
-                Some(Item::More(Load::Files(..), _))
-            )
-        {
-            return;
-        }
         self.selected(true);
         if let Some(load) = self.tree.activate() {
             self.load(load);
         }
-        self.reveal = true;
     }
 
     fn task(&mut self, kind: Task) {
@@ -265,7 +341,7 @@ impl Lens {
             }
             Event::Preferences(p) => {
                 if self.dirty {
-                    self.notice = "设置已更新".into();
+                    self.notify("设置已更新", Tone::Success);
                 }
                 self.dirty = false;
                 self.appearance = Some(match p.theme {
@@ -274,7 +350,6 @@ impl Lens {
                     dir_lens::settings::Theme::System => Appearance::System,
                 });
                 self.panel = p.inspector_open;
-                self.tree.filter.files = p.show_files;
                 self.tree.filter.sort = p.default_sort.clone();
                 self.prefs = p;
                 self.refresh(None);
@@ -314,15 +389,32 @@ impl Lens {
                 self.provider = Some(p);
                 self.drives = drives;
             }
-            Event::Rows(s, load, rows) => {
-                let more = matches!(load, Load::Files(..) | Load::Directories(_));
+            Event::Rows(epoch, s, load, rows) => {
+                let is_children = if let Load::Children(id) = load {
+                    self.expanding.remove(&id);
+                    true
+                } else {
+                    false
+                };
+                if epoch != self.tree_gen {
+                    if !is_children {
+                        self.pending = false;
+                    }
+                    return;
+                }
                 self.snap = s;
-                self.pending = false;
-                if !matches!(load, Load::Root) {
+                if !is_children {
+                    self.pending = false;
+                }
+                let more = matches!(load, Load::Files(..) | Load::Directories(_));
+                let root = matches!(load, Load::Root);
+                if !root {
                     self.notice.clear();
                 }
-                let root = matches!(load, Load::Root);
                 self.tree.apply(load, rows);
+                if root {
+                    self.tree_loaded = true;
+                }
                 if root
                     && self.tree.filter.exact.is_some()
                     && self.tree.rows.first().and_then(|r| r.entry()).is_some()
@@ -334,23 +426,29 @@ impl Lens {
                 if more {
                     self.selected(true);
                 }
-                self.reveal = true;
+                if !is_children {
+                    self.reveal = true;
+                }
             }
             Event::Progress(job) => {
                 if job.finished.is_some() {
-                    self.notice = if job.state == "cancelled" {
-                        "已取消，保留上一份完整快照".into()
+                    let (msg, tone) = if job.state == "cancelled" {
+                        ("已取消，保留上一份完整快照".into(), Tone::Warning)
                     } else if let Some(e) = job.error {
-                        e.to_string()
+                        (e.to_string(), Tone::Danger)
                     } else {
-                        format!(
-                            "任务完成 · {:.2} 秒",
-                            (job.finished.unwrap_or(job.started) - job.started) as f64 / 1000.
+                        (
+                            format!(
+                                "任务完成 · {:.2} 秒",
+                                (job.finished.unwrap_or(job.started) - job.started) as f64 / 1000.
+                            ),
+                            Tone::Success,
                         )
                     };
+                    self.notify(msg, tone);
                     self.job = None;
                     // 发布可能与正在读取的子页并发。先消费旧响应，避免用旧行号更新新的根列表。
-                    if self.pending {
+                    if self.pending || !self.expanding.is_empty() {
                         self.refresh_after_read = true;
                     } else {
                         self.refresh(None);
@@ -380,6 +478,8 @@ impl Lens {
                 self.editor = None;
                 self.drafts
                     .retain(|draft| draft.snap != s.id || draft.node != d.directory.id);
+                self.tree.cache.clear();
+                self.clear_list_cache();
                 // 标注更新快照代次，但名称、父子关系及本页排序不变。
                 for row in &mut self.tree.rows {
                     if let Item::More(Load::Directories(c), _) = &mut row.item {
@@ -399,7 +499,7 @@ impl Lens {
                 }
                 self.snap = Some(s);
                 self.selected(true);
-                self.notice = "本地标注已保存".into();
+                self.notify("本地标注已保存", Tone::Success);
             }
             Event::RuleSaved => {
                 self.admin.rules = None;
@@ -410,7 +510,7 @@ impl Lens {
                 } else {
                     self.selected(true);
                 }
-                self.notice = "解释已保存，可点「重新识别」更新快照".into();
+                self.notify("解释已保存，可点「重新识别」更新快照", Tone::Success);
             }
             Event::Opened => {
                 self.pending = false;
@@ -418,15 +518,17 @@ impl Lens {
             }
             Event::Error(e) => {
                 self.pending = false;
-                self.notice = e.to_string();
+                self.expanding.clear();
+                self.notify(e.to_string(), Tone::Danger);
             }
             Event::Fatal(e) => {
                 self.pending = false;
+                self.expanding.clear();
                 self.failed = true;
-                self.notice = e.to_string();
+                self.notify(e.to_string(), Tone::Danger);
             }
         }
-        if self.refresh_after_read && !self.pending && !self.failed {
+        if self.refresh_after_read && !self.pending && self.expanding.is_empty() && !self.failed {
             self.refresh_after_read = false;
             self.refresh(None);
         }
@@ -441,7 +543,11 @@ impl App for Lens {
             return false;
         }
         if !self.failed
-            && (self.editor.is_some() || self.job.is_some() || self.pending || self.dirty)
+            && (self.editor.is_some()
+                || self.job.is_some()
+                || self.pending
+                || !self.expanding.is_empty()
+                || self.dirty)
         {
             self.notice = "请先完成或取消当前任务和编辑，再关闭窗口。".into();
             false
@@ -479,12 +585,6 @@ impl App for Lens {
             }
         }
     }
-}
-
-fn style(t: Theme) -> Theme {
-    t.with_font_size(13.)
-        .with_radius(8.)
-        .with_accent(Color::hex(0x125FBD))
 }
 
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

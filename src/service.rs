@@ -434,6 +434,7 @@ impl Service {
                 .unwrap_or_else(|| Error::new("provider_not_ready", status.state)));
         }
         let size = status.folder_size == Some(true);
+        let file_size = status.file_size == Some(true);
         let attrs = status.attributes == Some(true);
         let date_modified = status.date_modified == Some(true);
         let source = if self.fixture {
@@ -610,11 +611,151 @@ impl Service {
                     if !self.fixture {
                         verify_mount(scope, &mounted)?;
                     }
+                    self.collect_inventory_files(
+                        snapshot,
+                        scope,
+                        size,
+                        file_size,
+                        attrs,
+                        date_modified,
+                        cancel,
+                        staged,
+                    )?;
                     return Ok(());
                 };
                 page = prefetched.unwrap_or_else(read_page)?;
             }
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_inventory_files(
+        &self,
+        snapshot: i64,
+        scope: &str,
+        folder_size: bool,
+        file_size: bool,
+        attrs: bool,
+        date_modified: bool,
+        cancel: &Arc<AtomicBool>,
+        staged: &mut Option<db::Capture>,
+    ) -> Result<()> {
+        let mut sizes = if let Some(capture) = staged.as_ref() {
+            capture.rollup_targets()?
+        } else {
+            self.db.read(move |conn| db::rollup_targets(conn, snapshot))?
+        };
+        sizes.build_parent_links();
+        let inline_rollup = !self.fixture && !folder_size && file_size;
+        let mut end: u32 = 0;
+        let mut prev_page = HashSet::new();
+        let mut cur_page = HashSet::new();
+        let mut scratch = String::new();
+        let mut last_parent: Option<(PathBuf, Option<i64>, Option<usize>)> = None;
+        let mut stored_batch = Vec::new();
+        for _ in 0..ROLLUP_MAX_PAGES {
+            check_rollup_cancel(cancel)?;
+            let offset = end.saturating_sub(ROLLUP_OVERLAP);
+            let batch = if self.fixture {
+                fixture_rollup(scope)
+            } else {
+                self.sdk.query_all_files(
+                    scope,
+                    offset,
+                    file_size,
+                    attrs,
+                    date_modified,
+                    cancel.clone(),
+                )?
+            };
+            let next = if self.fixture {
+                None
+            } else {
+                next_page_end(end, offset, &batch)
+            };
+            stored_batch.clear();
+            stored_batch.reserve(batch.rows.len());
+            for row in batch.rows {
+                check_rollup_cancel(cancel)?;
+                if !in_scope(scope, &row.path) {
+                    continue;
+                }
+                let Some(file_name) = row.path.file_name() else {
+                    continue;
+                };
+                let Some(parent) = row.path.parent() else {
+                    continue;
+                };
+                let (directory, nearest) = match &last_parent {
+                    Some((cached, dir, near)) if cached.as_path() == parent => (*dir, *near),
+                    _ => {
+                        let exact = sizes.find_exact(parent, &mut scratch);
+                        let dir = exact.map(|idx| sizes.node_id(idx));
+                        let near = exact.or_else(|| sizes.find_nearest(parent, &mut scratch));
+                        last_parent = Some((parent.to_owned(), dir, near));
+                        (dir, near)
+                    }
+                };
+                let key = (
+                    directory,
+                    directory.is_none().then(|| parent.to_owned()),
+                    file_name.to_owned(),
+                );
+                let seen = prev_page.contains(&key);
+                if cur_page.insert(key) && !seen {
+                    if inline_rollup
+                        && let Some(idx) = nearest
+                    {
+                        sizes.add_file_at(idx, row.bytes)?;
+                    }
+                    if directory.is_some() || same_scope_root(parent, scope) {
+                        stored_batch.push(db::StoredFile {
+                            parent_id: directory,
+                            name: file_name.to_string_lossy().into_owned(),
+                            bytes: row.bytes,
+                            modified: row.modified,
+                            attrs: row.attributes,
+                        });
+                    }
+                }
+            }
+            if !stored_batch.is_empty() {
+                if let Some(capture) = staged.as_mut() {
+                    capture.append_files(&stored_batch)?;
+                } else {
+                    let rows = std::mem::take(&mut stored_batch);
+                    self.db
+                        .write_task(move |conn| db::insert_files(conn, snapshot, &rows, false))?;
+                }
+            }
+            let Some(next_end) = next else {
+                let complete = self.fixture || offset.saturating_add(batch.received) >= batch.total;
+                if let Some(capture) = staged.as_mut() {
+                    capture.mark_files_complete(complete);
+                    if inline_rollup && complete {
+                        sizes.propagate_to_ancestors()?;
+                        capture.apply_inline_rollup(sizes)?;
+                    }
+                } else {
+                    self.db
+                        .write_task(move |conn| db::insert_files(conn, snapshot, &[], complete))?;
+                    if inline_rollup && complete {
+                        sizes.propagate_to_ancestors()?;
+                        self.db.write_task(move |conn| {
+                            db::apply_main_inline_rollup(conn, snapshot, sizes)
+                        })?;
+                    }
+                }
+                return Ok(());
+            };
+            end = next_end;
+            std::mem::swap(&mut prev_page, &mut cur_page);
+            cur_page.clear();
+        }
+        if let Some(capture) = staged.as_mut() {
+            capture.mark_files_complete(false);
+        }
+        Ok(())
     }
     pub fn snapshots(&self, scope: String) -> Result<Vec<Snapshot>> {
         let mounted = if self.fixture {
@@ -696,39 +837,7 @@ impl Service {
     }
 
     pub fn large_files(&self, id: i64) -> Result<Vec<LargeFileItem>> {
-        let (info, root) = self
-            .db
-            .read(move |conn| db::directory_path(conn, id, None))?;
-        let mut batch = if self.fixture {
-            fixture_rollup(&info.scope)
-        } else {
-            let status = self.provider();
-            let date_modified = status.date_modified == Some(true);
-            let attributes = status.attributes == Some(true);
-            self.sdk.largest_files(&root, date_modified, attributes)?
-        };
-        let latest = self.db.call(move |conn| db::snapshot(conn, id))?;
-        latest.require_current()?;
-        if latest.revision != info.revision || latest.volume_id != info.volume_id {
-            return Err(Error::new("snapshot_stale", "快照已更新，请重新读取文件"));
-        }
-        verify_volume(&latest)?;
-        batch.rows.sort_by_key(|row| std::cmp::Reverse(row.bytes));
-        let mut files = Vec::new();
-        for row in batch.rows {
-            if !in_scope(&info.scope, &row.path) || row.path.file_name().is_none() {
-                return Err(Error::new("sdk_scope", "SDK 返回了卷范围以外的文件"));
-            }
-            if let Some(bytes) = row.bytes.filter(|size| *size > 0) {
-                files.push(LargeFileItem {
-                    path: row.path.to_string_lossy().into_owned(),
-                    bytes: bytes.to_string(),
-                    modified: row.modified,
-                    attributes: row.attributes,
-                });
-            }
-        }
-        Ok(files)
+        self.db.read(move |conn| db::large_files(conn, id, 1000))
     }
 
     pub fn inspect_entry_runtime(
@@ -802,20 +911,48 @@ impl Service {
         let inputs = self.db.read(move |conn| {
             crate::insights::load_snapshot_insight_inputs(conn, snapshot_id, &catalog_for_db)
         })?;
-        let status = self.provider();
-        let sdk_ready = status.state == "ready";
-        let date_modified = status.date_modified == Some(true);
-        let attributes = status.attributes == Some(true);
-        let sdk = (!self.fixture && sdk_ready).then_some(&self.sdk);
         Ok(crate::insights::build_storage_insights(
             inputs,
             &catalog,
-            sdk,
-            sdk_ready,
-            date_modified,
-            attributes,
+            None,
+            true,
+            true,
+            true,
             self.fixture,
         ))
+    }
+
+    pub fn local_directory_files(
+        &self,
+        id: i64,
+        node: Option<i64>,
+        sort: FileSort,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Option<FilePage>> {
+        if !(1..=200).contains(&limit) {
+            return Err(Error::new("limits", "每页文件数必须在 1 到 200 之间"));
+        }
+        let loaded = self.db.read(move |conn| {
+            if !db::has_files(conn, id)? {
+                return Ok(None);
+            }
+            Ok(Some(db::direct_files(conn, id, node, sort, offset, limit)?))
+        })?;
+        let Some((parent_path, total, rows)) = loaded else {
+            return Ok(None);
+        };
+        let batch = Batch {
+            received: rows.len() as u32,
+            total,
+            rows,
+        };
+        let catalog = self.catalog()?;
+        let rules = self.rules(&catalog)?;
+        let page = batch.file_page(Path::new(&parent_path), offset, |path, attrs| {
+            rules.explain_file(path, attrs)
+        })?;
+        Ok(Some(page))
     }
 
     pub fn directory_files(
@@ -826,6 +963,9 @@ impl Service {
         offset: u32,
         limit: u32,
     ) -> Result<FilePage> {
+        if let Some(page) = self.local_directory_files(id, node, sort, offset, limit)? {
+            return Ok(page);
+        }
         if !(1..=200).contains(&limit) {
             return Err(Error::new("limits", "每页文件数必须在 1 到 200 之间"));
         }
@@ -919,6 +1059,18 @@ impl Service {
         }
         checked_scope(&info.scope)?;
         verify_volume(&info)?;
+        if let Some(sizes) = self
+            .db
+            .read(move |conn| db::rollup_from_stored_files(conn, snapshot_id))?
+        {
+            if !self.begin_publish(id, cancel) {
+                return check_rollup_cancel(cancel);
+            }
+            let mut writer = self.snapshot_writer()?;
+            db::publish_rollup(&mut writer, snapshot_id, info.revision, sizes)?;
+            self.db.refresh_search();
+            return Ok(());
+        }
         let status = self.provider();
         if !self.fixture && (status.state != "ready" || status.file_size != Some(true)) {
             return Err(status.error.unwrap_or_else(|| {
@@ -1322,6 +1474,13 @@ fn inventory_next(
         ));
     }
     Ok(next)
+}
+
+fn same_scope_root(parent: &Path, scope: &str) -> bool {
+    parent
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(scope.trim_end_matches(['\\', '/']))
 }
 
 fn next_page_end(previous_end: u32, offset: u32, batch: &Batch) -> Option<u32> {

@@ -114,11 +114,55 @@ pub fn label<T: PartialEq>(list: &[(T, &'static str)], key: T) -> &'static str {
         .map_or("未知", |(_, v)| *v)
 }
 
+pub const STALE_HALF_YEAR_MS: i64 = 180 * 24 * 60 * 60 * 1000;
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 pub fn date(value: Option<i64>) -> String {
     value.and_then(DateTime::from_timestamp_millis).map_or_else(
         || "--".into(),
         |d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
     )
+}
+
+pub fn short_date(value: Option<i64>) -> String {
+    value.and_then(DateTime::from_timestamp_millis).map_or_else(
+        || "--".into(),
+        |d| d.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+    )
+}
+
+pub fn stale_half_years(value: Option<i64>, now_ms: i64) -> Option<u32> {
+    let ts = value?;
+    if ts <= 0 || now_ms.saturating_sub(ts) < STALE_HALF_YEAR_MS {
+        return None;
+    }
+    let days = (now_ms - ts) / 86_400_000;
+    if days < 365 {
+        Some(1)
+    } else {
+        Some(((days * 2) / 365).max(2) as u32)
+    }
+}
+
+pub fn stale_badge(value: Option<i64>, now_ms: i64) -> Option<String> {
+    let steps = stale_half_years(value, now_ms)?;
+    Some(match steps {
+        1 => "半年未更".into(),
+        n if n % 2 == 0 => format!("{}年未更", n / 2),
+        n => format!("{}.5年未更", n / 2),
+    })
+}
+
+pub fn stale_half_year(value: Option<i64>, now_ms: i64) -> Option<String> {
+    let steps = stale_half_years(value, now_ms)?;
+    Some(match steps {
+        1 => "超过半年未更新".into(),
+        n if n % 2 == 0 => format!("超过 {} 年未更新", n / 2),
+        n => format!("超过 {}.5 年未更新", n / 2),
+    })
 }
 
 pub fn bytes(s: Option<&str>) -> String {
