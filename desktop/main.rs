@@ -553,6 +553,31 @@ impl Lens {
     }
 }
 
+fn set_taskbar_icon(ui: &Ui<'_>) {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON, WM_SETICON},
+    };
+
+    let Ok(RawWindowHandle::Win32(window)) = ui.window_handle().map(|h| h.as_raw()) else {
+        return;
+    };
+    let hwnd = HWND(window.hwnd.get() as _);
+    // CPUI 只设置了标题栏图标。复用由窗口持有的 256 像素图标，供任务栏与 Alt+Tab 使用。
+    unsafe {
+        let icon = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None);
+        if icon.0 != 0 {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0)),
+            );
+        }
+    }
+}
+
 impl App for Lens {
     fn close_requested(&mut self, _: cpui::Window) -> bool {
         if !self.failed && !self.drafts.is_empty() && !self.busy() {
@@ -575,6 +600,7 @@ impl App for Lens {
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if let Some((home, fixture, rx, tx)) = self.start.take() {
+            set_taskbar_icon(ui);
             let wake = ui.waker();
             std::thread::spawn(move || worker::run(home, fixture, rx, tx, wake));
             self.send(Work::Preferences(None));

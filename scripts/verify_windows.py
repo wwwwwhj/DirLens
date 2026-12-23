@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import win32api
+import win32con
 from PIL import ImageChops
 
 from benchmark import win, out, prepare
@@ -33,6 +34,8 @@ def displays(h):
     user.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     ctx = user.GetWindowDpiAwarenessContext(h)
     assert user.AreDpiAwarenessContextsEqual(ctx, ctypes.c_void_p(-4)), "未启用 PerMonitorV2"
+    for size in (win32con.ICON_SMALL, win32con.ICON_BIG):
+        assert win.gui.SendMessage(h, win32con.WM_GETICON, size, 0), f"窗口图标缺失 {size=}"
     monitors = win32api.EnumDisplayMonitors()
     # 仅移动当前验收进程的窗口，不修改系统缩放和屏幕排列。
     trace = []
