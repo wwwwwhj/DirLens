@@ -1,4 +1,5 @@
 mod download;
+mod notes;
 mod proxy;
 #[cfg(test)]
 mod tests;
@@ -350,9 +351,7 @@ impl Lens {
                 ui.column().w_fill().p(22).rounded(12).bordered().shadow_sm()
                     .bg(p.card).gap(18).disabled(locked).children(|ui| {
                     ui.row().w_fill().gap(16).children(|ui| {
-                        ui.row().size(56, 56).center().rounded(15).bg(t.accent).children(|ui| {
-                            ui.icon(Icon::Folders).size(32).text_color(t.accent_foreground);
-                        });
+                        ui.image(&crate::APP_ICON).size(68, 68);
                         ui.column().gap(5).children(|ui| {
                             ui.row().gap(10).children(|ui| {
                                 ui.text("DirLens 目录镜").text_size(21).font_semibold();
@@ -459,8 +458,15 @@ impl Lens {
                 r.package.size as f64 / 1048576.
             ))
             .font_semibold();
-            ui.scroll().max_h(280).w(480).children(|ui| {
-                ui.text(&r.notes).selectable();
+            // 小窗口中给下载进度和错误提示留出空间，避免操作按钮被挤出弹窗。
+            let reserve = if !u.message.is_empty() || u.progress.is_some() {
+                360.
+            } else {
+                270.
+            };
+            let height = (ui.window_size().1 - reserve).clamp(160., 360.);
+            ui.scroll().max_h(height).w(480).gap(6).children(|ui| {
+                notes::show(ui, &r.notes);
             });
             ui.separator();
             ui.text("重启后更新程序，保留快照、设置、自定义规则和 Everything。")

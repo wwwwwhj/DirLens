@@ -607,6 +607,10 @@ impl App for Lens {
     }
 }
 
+static APP_ICON: std::sync::LazyLock<cpui::Bitmap> = std::sync::LazyLock::new(|| {
+    cpui::Bitmap::from_png(include_bytes!("../assets/icon.png")).expect("内置图标无效")
+});
+
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn main() {
     if let Err(error) = run() {
@@ -655,6 +659,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         dir_lens::storage::import_original(&source, &home)?;
     }
     let options = Options::new("DirLens 目录镜")
+        .icon(APP_ICON.clone())
         .size(1400, 880)
         .min_size(760, 580)
         .locale(Locale::zh_cn())
