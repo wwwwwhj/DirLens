@@ -76,7 +76,6 @@ pub fn root() -> io::Result<PathBuf> {
 #[serde(default)]
 pub struct Preferences {
     pub automatic: bool,
-    pub preview: bool,
     pub skipped: Option<String>,
     pub checked: u64,
 }
@@ -85,7 +84,6 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             automatic: true,
-            preview: VERSION.contains("-preview."),
             skipped: None,
             checked: 0,
         }
@@ -102,14 +100,9 @@ impl Preferences {
     }
 }
 
-pub fn version(s: &str) -> Option<Version> {
+pub fn stable_version(s: &str) -> Option<Version> {
     let v = Version::parse(s).ok()?;
-    if !v.build.is_empty()
-        || (!v.pre.is_empty() && v.pre.strip_prefix("preview.")?.parse::<u32>().ok()? == 0)
-    {
-        return None;
-    }
-    Some(v)
+    (v.pre.is_empty() && v.build.is_empty()).then_some(v)
 }
 
 #[derive(Deserialize)]
@@ -165,18 +158,13 @@ impl Release {
 
     fn parse(json: &[u8], mode: Distribution) -> Result<Self> {
         let m: Manifest = serde_json::from_slice(json)?;
-        let v = version(&m.version).ok_or_else(|| error("更新版本号无效"))?;
+        let v = stable_version(&m.version).ok_or_else(|| error("更新版本号无效"))?;
         let (package, suffix) = match mode {
             Distribution::Portable => (m.packages.windows.portable, ".zip"),
             Distribution::Setup => (m.packages.windows.setup, "-setup.exe"),
         };
         if v <= Version::parse(VERSION).unwrap()
-            || m.channel
-                != if v.pre.is_empty() {
-                    "stable"
-                } else {
-                    "preview"
-                }
+            || m.channel != "stable"
             || package.file != format!("dir-lens-{v}-windows-x64{suffix}")
             || !(1..=128 << 20).contains(&package.size)
             || package.sha256.len() != 64

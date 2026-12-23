@@ -21,13 +21,13 @@ struct Entry {
     draft: bool,
 }
 
-fn latest(entries: Vec<Entry>, preview: bool) -> Option<String> {
-    let current = version(VERSION)?;
+fn latest(entries: Vec<Entry>) -> Option<String> {
+    let current = semver::Version::parse(VERSION).ok()?;
     entries
         .into_iter()
-        .filter(|e| !e.draft && (preview || !e.prerelease))
-        .filter_map(|e| version(e.tag_name.strip_prefix('v')?))
-        .filter(|v| v > &current && (preview || v.pre.is_empty()))
+        .filter(|e| !e.draft && !e.prerelease)
+        .filter_map(|e| stable_version(e.tag_name.strip_prefix('v')?))
+        .filter(|v| v > &current)
         .max()
         .map(|v| v.to_string())
 }
@@ -38,13 +38,13 @@ struct Offer {
     sig: Vec<u8>,
 }
 
-fn check(preview: bool, mode: Distribution) -> Result<Option<Offer>> {
+fn check(mode: Distribution) -> Result<Option<Offer>> {
     let bytes = http::download(
         "https://api.github.com/repos/wwwwwhj/DirLens/releases?per_page=100",
         8 << 20,
         |_| {},
     )?;
-    let Some(tag) = latest(serde_json::from_slice(&bytes)?, preview) else {
+    let Some(tag) = latest(serde_json::from_slice(&bytes)?) else {
         return Ok(None);
     };
     let url = format!("{RELEASES}/download/v{tag}/update.json");
@@ -95,9 +95,8 @@ impl Updates {
         self.offer = None;
         self.bytes = None;
         self.message.clear();
-        let preview = self.prefs.preview;
         std::thread::spawn(move || {
-            let result = (|| check(preview, Distribution::detect(&root()?)?))();
+            let result = (|| check(Distribution::detect(&root()?)?))();
             let _ = tx.send(Event::Checked(result, manual));
         });
     }
@@ -288,17 +287,9 @@ impl Lens {
             .gap(10)
             .disabled(u.rx.is_some())
             .children(|ui| {
-                let previous = (u.prefs.automatic, u.prefs.preview);
+                let previous = u.prefs.automatic;
                 ui.switch(&mut u.prefs.automatic, "启动时自动检查更新（每天最多一次）");
-                ui.switch(&mut u.prefs.preview, "接收预览版更新");
-                if previous.1 != u.prefs.preview {
-                    u.offer = None;
-                    u.bytes = None;
-                    u.message.clear();
-                    u.prefs.checked = 0;
-                    u.prefs.skipped = None;
-                }
-                if previous != (u.prefs.automatic, u.prefs.preview) {
+                if previous != u.prefs.automatic {
                     u.save();
                 }
             });
@@ -405,22 +396,22 @@ impl Lens {
 }
 
 #[test]
-fn update_channels_use_numeric_preview_order_and_skip_drafts() {
-    let entries = || {
-        serde_json::from_str(
-            r#"[
-        {"tag_name":"v99.0.0-preview.10","prerelease":true,"draft":false},
-        {"tag_name":"v99.0.0-preview.2","prerelease":true,"draft":false},
-        {"tag_name":"v98.1.0","prerelease":false,"draft":false},
+fn update_from_preview_keeps_preferences_and_only_offers_stable_releases() {
+    let prefs: Preferences =
+        serde_json::from_str(r#"{"automatic":false,"preview":true,"checked":123,"skipped":null}"#)
+            .unwrap();
+    assert!(!prefs.automatic);
+    assert_eq!(prefs.checked, 123);
+    let entries = serde_json::from_str(
+        r#"[
+        {"tag_name":"v99.0.0-preview.10","prerelease":false,"draft":false},
+        {"tag_name":"v99.0.0","prerelease":true,"draft":false},
+        {"tag_name":"v98.10.0","prerelease":false,"draft":false},
+        {"tag_name":"v98.2.0","prerelease":false,"draft":false},
         {"tag_name":"v100.0.0","prerelease":false,"draft":true},
         {"tag_name":"v99.1.0-beta.2","prerelease":false,"draft":false}
     ]"#,
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        latest(entries(), true).as_deref(),
-        Some("99.0.0-preview.10")
-    );
-    assert_eq!(latest(entries(), false).as_deref(), Some("98.1.0"));
+    )
+    .unwrap();
+    assert_eq!(latest(entries).as_deref(), Some("98.10.0"));
 }

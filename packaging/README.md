@@ -23,7 +23,7 @@ if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
 
 首次发布前用 `gh auth status --hostname github.com` 检查 [GitHub CLI](https://cli.github.com/) 登录状态。未登录时运行 `gh auth login --hostname github.com`，使用有 DirLens 仓库写入权限的账号。
 
-1. 在 `Cargo.toml` 设置版本号，例如 `0.9.0-preview.3` 或 `0.9.0`。运行 `cargo check` 同步 `Cargo.lock`，完成测试。
+1. 在 `Cargo.toml` 设置更高的正式版本号，例如 `1.0.1`。运行 `cargo check` 同步 `Cargo.lock`，完成测试。
 2. 提交改动并按平时的方式将提交同步到 GitHub。脚本不会提交代码或执行 Git 推送。工作区必须干净，当前提交必须能在 `wwwwwhj/DirLens` 查到。
 3. 在项目根目录运行以下命令。说明会同时显示在 GitHub 和应用内更新弹窗。
 
@@ -45,7 +45,7 @@ if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
 
 私钥默认位于 `$HOME\.dirlens-signing\update.pem`，也可用 `-Key` 指定。请独立安全备份私钥，勿放入仓库或分发。脚本会检查私钥是否匹配编译时内置的 `packaging/update-public.hex`。编译器未加入 PATH 时可用 `-Compiler` 指定 ISCC.exe。`-Offline` 仅控制 Cargo 构建，和 `-Publish` 一起使用时仍会访问 GitHub。
 
-客户端只接受更高版本的签名清单。签名覆盖两个包的名称、大小、SHA-256、版本、通道和更新说明。签名私钥与 Windows Authenticode 证书独立。已有用户依赖内置公钥，直接替换它会让旧客户端无法接收新签名。
+从 1.0.0 起，客户端只接受更高正式版本的签名清单。签名覆盖两个包的名称、大小、SHA-256、版本、通道和更新说明。签名私钥与 Windows Authenticode 证书独立。已有用户依赖内置公钥，直接替换它会让旧客户端无法接收新签名。
 
 ## 更新兼容性
 
