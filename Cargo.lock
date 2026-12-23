@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "dir-lens"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "cpui",

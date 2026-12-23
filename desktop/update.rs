@@ -1,4 +1,5 @@
 mod download;
+mod icon;
 mod notes;
 mod proxy;
 #[cfg(test)]
@@ -249,8 +250,10 @@ impl Lens {
             }
             if let Ok(app) = root() {
                 let work = app.join(WORK);
-                if work.join("finished").is_file() {
-                    let _ = cleanup(&work);
+                if work.join("finished").is_file() && cleanup(&work).is_ok() {
+                    // 本次升级由旧版更新器执行，新程序首次启动时再通知资源管理器。
+                    let exe = app.join("dir-lens.exe");
+                    let _ = std::thread::Builder::new().spawn(move || icon::refresh(&exe));
                 }
                 if u.prefs.automatic
                     && !cfg!(test)
