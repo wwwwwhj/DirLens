@@ -21,4 +21,4 @@ $vendor = New-Item -ItemType Directory -Path (Join-Path $release 'vendor/everyth
 foreach ($file in 'Everything64.dll', 'LICENSE.txt', 'NOTICE.md') {
     Copy-Item -LiteralPath (Join-Path $sdk $file) -Destination $vendor.FullName
 }
-Get-Item -LiteralPath (Join-Path $release 'dir-lens.exe'), (Join-Path $release 'dir-lens-cli.exe')
+Get-Item -LiteralPath (Join-Path $release 'dir-lens.exe'), (Join-Path $release 'dir-lens-cli.exe'), (Join-Path $release 'dir-lens-updater.exe')

@@ -434,6 +434,7 @@ fn run_cli(args: CliArgs) -> Result<Option<String>> {
         _ => {}
     }
 
+    dir_lens::update::ensure_idle()?;
     let storage_paths = storage::resolve_readonly_data_dir(args.data_dir)?;
     let value: serde_json::Value = match args.command {
         Command::Status => build_status_json(&storage_paths)?,

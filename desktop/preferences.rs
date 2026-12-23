@@ -13,6 +13,20 @@ use windows::{
 
 const EVERYTHING_URL: &str = "https://www.voidtools.com/";
 
+pub fn open_url(url: &str) -> bool {
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
+}
+
 impl Lens {
     pub fn open_settings(&mut self, section: Section) {
         self.admin.form = self.prefs.clone();
@@ -137,6 +151,16 @@ impl Lens {
                             .text_sm()
                             .muted();
                     });
+                ui.column()
+                    .w_fill()
+                    .p(20)
+                    .rounded(10)
+                    .bordered()
+                    .shadow_sm()
+                    .bg(p.card)
+                    .gap(12)
+                    .disabled(locked)
+                    .children(|ui| self.update_settings(ui));
             });
     }
 
@@ -219,23 +243,12 @@ impl Lens {
                             .icon(Icon::ExternalLink)
                             .tooltip("在默认浏览器中打开 Everything 官网")
                             .clicked()
+                            && !open_url(EVERYTHING_URL)
                         {
-                            let result = unsafe {
-                                ShellExecuteW(
-                                    None,
-                                    w!("open"),
-                                    &HSTRING::from(EVERYTHING_URL),
-                                    None,
-                                    None,
-                                    SW_SHOWNORMAL,
-                                )
-                            };
-                            if result.0 as isize <= 32 {
-                                self.notify(
-                                    "无法打开 Everything 官网，请检查默认浏览器设置。",
-                                    Tone::Danger,
-                                );
-                            }
+                            self.notify(
+                                "无法打开 Everything 官网，请检查默认浏览器设置。",
+                                Tone::Danger,
+                            );
                         }
                     });
             });

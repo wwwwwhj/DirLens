@@ -7,11 +7,13 @@ mod catalog;
 mod charts;
 mod client;
 mod history;
+mod http;
 mod inspector;
 mod maintenance;
 mod preferences;
 mod space;
 mod theme;
+mod update;
 use admin::Section;
 use dir_lens::settings::AppSettings;
 use theme::style;
@@ -59,6 +61,7 @@ struct Lens {
     drives: Vec<DriveInfo>,
     provider: Option<ProviderStatus>,
     client: client::Client,
+    updates: update::Updates,
     snap: Option<Snapshot>,
     job: Option<Job>,
     tree: Tree,
@@ -101,6 +104,7 @@ impl Lens {
         let (out, rx) = mpsc::channel();
         Self {
             client: Default::default(),
+            updates: update::Updates::new(&home),
             start: Some((home, fixture, incoming, out)),
             tx,
             rx,
@@ -591,6 +595,7 @@ impl App for Lens {
             ui.set_appearance(a);
         }
         self.poll_client(ui);
+        self.poll_updates(ui);
         self.draw(ui);
         if let Some(t) = self.inspect_at {
             if t > Instant::now() {
@@ -618,6 +623,7 @@ fn main() {
 }
 
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    dir_lens::update::ensure_idle()?;
     let mut args = std::env::args_os().skip(1);
     let mut source = None;
     let mut custom = None;
@@ -634,7 +640,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Err("支持的参数为 --data-dir 或 --import-from".into());
         }
     }
-    // 常规启动只使用程序旁的独立目录，额外数据源必须显式指定。
+    // 便携版仍只使用程序旁的独立目录，额外数据源必须显式指定。
     let home = match std::env::var_os("DIR_LENS_ACCEPTANCE_DIR") {
         Some(p) if PathBuf::from(&p).is_absolute() && PathBuf::from(&p).is_dir() => {
             PathBuf::from(p)

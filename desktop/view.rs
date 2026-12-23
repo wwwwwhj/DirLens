@@ -209,6 +209,9 @@ impl Lens {
                         self.selected(self.picked);
                     }
                 }
+                if self.updates.available() && ui.button("有新版本").small().clicked() {
+                    ui.open_dialog("dirlens_update");
+                }
                 if ui
                     .button("全局设置")
                     .icon(Icon::Gear)
@@ -1045,6 +1048,7 @@ impl Lens {
         }
         self.confirm_dialog(ui);
         self.install_dialog(ui);
+        self.update_dialog(ui);
         ui.set_toast_position(ToastPosition::BottomRight);
         ui.set_toast_insets(cpui::Edges {
             bottom: 42.0,

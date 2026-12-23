@@ -12,3 +12,4 @@ pub mod service;
 pub mod settings;
 pub mod software;
 pub mod storage;
+pub mod update;

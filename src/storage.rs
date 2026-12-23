@@ -100,7 +100,8 @@ pub struct ReadonlyStoragePaths {
 
 // 快捷方式和终端的工作目录可能不同，桌面端和 CLI 始终以各自的 exe 为准。
 pub fn default_home() -> std::io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("data"))
+    let root = crate::update::root()?;
+    crate::update::Distribution::detect(&root)?.home(&root)
 }
 
 /// Resolves the active DirLens config & data directory purely read-only (no locks, no writes, no dir creation).

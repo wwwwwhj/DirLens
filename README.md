@@ -29,15 +29,23 @@ DirLens 读取 [Everything](https://www.voidtools.com/) 已有的文件索引，
 
 ## 快速开始
 
-1. **打开目录镜**。从 [Releases](https://github.com/wwwwwhj/DirLens/releases) 下载 Windows x64 便携包，完整解压到可写目录，运行 `dir-lens.exe`。请保留 `vendor\everything` 目录。
+1. **打开目录镜**。从 [Releases](https://github.com/wwwwwhj/DirLens/releases) 选择 Windows x64 安装包（`-setup.exe`）或便携包（`.zip`）。安装版默认只为当前用户安装。便携版请完整解压到可写目录，运行 `dir-lens.exe`，保留 `vendor\everything` 目录和更新程序。
 2. **连接 Everything**。已有完整版可直接启动，也可以选择已有的 `Everything.exe`。首次使用可点击「安装便携版」，下载 [Everything 1.4.1.1032 x64 多语言完整版](https://www.voidtools.com/Everything-1.4.1.1032.x64.zip)。首次索引时请在 Everything 中确认权限。
 3. **采集快照**。等默认实例的索引就绪后，选择驱动器并点击「采集快照」。再次采集后，可在「历史对比」查看变化。
 
 点击右上角齿轮打开「全局设置」，无需先选择驱动器或连接 Everything。保存或放弃更改后，点击「返回」或按 Alt + ← 回到原来的视图。
 
+## 应用内更新
+
+在「全局设置 → 常规设置 → 关于与更新」中检查更新。默认启动时每天最多自动检查一次，可随时关闭。预览版默认接收预览版和正式版，关闭「接收预览版更新」后只提示更高的正式版。自动检查只请求 GitHub 的公开发布信息，不上传目录或快照。
+
+选择「下载更新」，确认后点击「重启并更新」。请先保存编辑、完成或取消数据迁移并退出 CLI。便携版会在原目录替换发布文件，安装版会调用安装程序。若更新意外中断，关闭程序后按提示运行程序目录中的 `.dirlens-update\runner.exe` 重试。
+
+**从旧便携版首次升级**时，请关闭目录镜和 CLI，把新版便携包内层文件夹中的内容覆盖到原来 `dir-lens.exe` 所在的位置。保留原有 `data`、`tools` 和自定义文件，不要把旧数据复制到新目录。后续即可在应用内更新。安装版请使用独立目录，不会自动接管原便携版数据。
+
 ## 数据与迁移
 
-快照和设置默认保存在程序旁的 `data` 目录。Everything 便携版默认安装到 `tools\Everything`，也可另选位置。
+便携版的快照和设置默认保存在程序旁的 `data` 目录，安装版默认使用 `%LOCALAPPDATA%\DirLens`。两种版本均沿用原有数据迁移指引。Everything 便携版默认安装到 `tools\Everything`，也可另选位置。
 
 在「历史对比 → 快照管理」中可以移除当前驱动器的单份历史快照。「全局设置 → 数据维护」可查看所有驱动器的标注草稿，也可清除所有驱动器的分析缓存。
 
@@ -55,6 +63,8 @@ DirLens 读取 [Everything](https://www.voidtools.com/) 已有的文件索引，
 ```
 
 构建产物还包含只读命令行工具 `dir-lens-cli.exe`，支持 JSON 输出。运行 `dir-lens-cli.exe --help` 查看命令，或参考 [Agent 使用指南](skills/dir-lens/SKILL.md)。
+
+安装包、便携包和签名更新清单的生成方法见[发布指南](packaging/README.md)。
 
 ## 主要依赖
 

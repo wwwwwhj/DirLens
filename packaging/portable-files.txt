@@ -1,0 +1,17 @@
+README.md
+LICENSE
+THIRD_PARTY_NOTICES.txt
+llms.txt
+assets/readme/directory-details.png
+assets/readme/history.png
+assets/readme/space-dark.png
+assets/readme/space.png
+skills/dir-lens/SKILL.md
+skills/dir-lens/references/windows.md
+vendor/everything/Everything64.dll
+vendor/everything/LICENSE.txt
+vendor/everything/NOTICE.md
+portable.flag
+dir-lens-cli.exe
+dir-lens-updater.exe
+dir-lens.exe

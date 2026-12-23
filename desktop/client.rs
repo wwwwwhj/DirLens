@@ -172,7 +172,7 @@ fn checked_file(path: &Path) -> Result<fs::File> {
         .share_mode(FILE_SHARE_READ.0)
         .open(path)?;
     let pinned = file.metadata()?.len() == 2_272_424
-        && portable::sha256(&fs::read(path)?)? == portable::EXE_SHA256;
+        && dir_lens::update::sha256(&fs::read(path)?) == portable::EXE_SHA256;
     if !(pinned || trusted_signature(path) && is_everything(path)) {
         return Err(Error::new(
             "client",

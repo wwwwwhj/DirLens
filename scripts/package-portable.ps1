@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Release = 'target/release',
     [string]$Output = 'artifacts',
     [string]$SupplementalRules
@@ -9,7 +9,7 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 $release = (Resolve-Path -LiteralPath $Release).Path
 $outputDir = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($Output, (Get-Location).Path)).FullName
 $version = & (Join-Path $PSScriptRoot 'release-version.ps1')
-foreach ($binary in 'dir-lens.exe','dir-lens-cli.exe') {
+foreach ($binary in 'dir-lens.exe','dir-lens-cli.exe','dir-lens-updater.exe') {
     if ((Get-Item -LiteralPath (Join-Path $release $binary)).VersionInfo.ProductVersion -cne $version) {
         throw "$binary 版本与 Cargo.toml 不符。"
     }
@@ -20,23 +20,21 @@ $work = [IO.Directory]::CreateDirectory((Join-Path (Get-Location) '.work')).Full
 $temporary = (New-Item -ItemType Directory -Path (Join-Path $work "portable-$([guid]::NewGuid().ToString('N'))")).FullName
 try {
     $stage = Join-Path $temporary $name
-    $resources = Join-Path $stage 'vendor/everything'
-    [IO.Directory]::CreateDirectory($resources) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $release 'dir-lens.exe') -Destination $stage
-    Copy-Item -LiteralPath (Join-Path $release 'dir-lens-cli.exe') -Destination $stage
+    foreach ($file in Get-Content -LiteralPath 'packaging/portable-files.txt' -Encoding utf8) {
+        $from = if ($file -like '*.exe' -or $file -like 'vendor/*') {
+            Join-Path $release $file
+        } elseif ($file -eq 'portable.flag') {
+            'packaging/portable.flag'
+        } else {
+            $file
+        }
+        $dest = Join-Path $stage $file
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $dest)) | Out-Null
+        Copy-Item -LiteralPath $from -Destination $dest
+    }
     if ((& (Join-Path $stage 'dir-lens-cli.exe') --version) -cne "dir-lens-cli $version") {
         throw 'CLI 版本与发布版本不符。'
     }
-    foreach ($file in 'Everything64.dll','LICENSE.txt','NOTICE.md') {
-        Copy-Item -LiteralPath (Join-Path $release "vendor/everything/$file") -Destination $resources
-    }
-    Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.txt' -Destination $stage
-    Copy-Item -LiteralPath 'assets/readme' -Destination (Join-Path $stage 'assets/readme') -Recurse
-    Copy-Item -LiteralPath llms.txt -Destination $stage
-    $skill = Join-Path $stage 'skills/dir-lens'
-    [IO.Directory]::CreateDirectory((Join-Path $skill 'references')) | Out-Null
-    Copy-Item -LiteralPath 'skills/dir-lens/SKILL.md' -Destination $skill
-    Copy-Item -LiteralPath 'skills/dir-lens/references/windows.md' -Destination (Join-Path $skill 'references')
     if ($SupplementalRules) {
         Copy-Item -LiteralPath $SupplementalRules -Destination (Join-Path $stage 'supplemental-rules.json')
     }

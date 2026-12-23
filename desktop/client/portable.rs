@@ -1,19 +1,11 @@
 use dir_lens::model::{Error, Result};
+use dir_lens::update::sha256;
 use std::{
-    ffi::c_void,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
-use windows::{
-    Win32::{
-        Networking::WinInet::*,
-        Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
-        Storage::FileSystem::MoveFileW,
-    },
-    core::{HSTRING, PCWSTR, w},
-};
+use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
 
 pub const VERSION: &str = "1.4.1.1032";
 pub fn download_url() -> String {
@@ -24,124 +16,6 @@ const ZIP_SIZE: usize = 1_906_504;
 const ZIP_SHA256: &str = "698df475ec44e638f66f1b6a32d28fea613cec78d3b6310e6abe53431eeb940c";
 pub(super) const EXE_SHA256: &str =
     "f191f756996a14a11e5445fa7103d302efd510cf2fbf920e6c0c8ed51d512e36";
-
-pub(super) fn sha256(bytes: &[u8]) -> Result<String> {
-    let mut hash = [0; 32];
-    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) }
-        .ok()
-        .map_err(|e| Error::new("checksum", e.to_string()))?;
-    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-struct Handle(*mut c_void);
-impl Handle {
-    fn new(raw: *mut c_void) -> windows::core::Result<Self> {
-        if raw.is_null() {
-            Err(windows::core::Error::from_thread())
-        } else {
-            Ok(Self(raw))
-        }
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = InternetCloseHandle(self.0);
-        }
-    }
-}
-
-fn download(progress: impl Fn(u8)) -> Result<Vec<u8>> {
-    let start = Instant::now();
-    let mut bytes = Vec::with_capacity(ZIP_SIZE);
-    let mut percent = 0;
-    let http = |e| {
-        Error::new(
-            "download",
-            format!("无法从 voidtools 下载，请检查网络后重试。{e}"),
-        )
-    };
-    unsafe {
-        // 桌面下载使用当前用户的 Windows 网络设置，包括手动代理和 PAC。
-        let session = Handle::new(InternetOpenW(
-            w!("DirLens"),
-            INTERNET_OPEN_TYPE_PRECONFIG.0,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))
-        .map_err(http)?;
-        let timeout = 30_000u32;
-        for option in [
-            INTERNET_OPTION_CONNECT_TIMEOUT,
-            INTERNET_OPTION_RECEIVE_TIMEOUT,
-        ] {
-            InternetSetOptionW(
-                Some(session.0),
-                option,
-                Some((&raw const timeout).cast()),
-                size_of::<u32>() as u32,
-            )
-            .map_err(http)?;
-        }
-        let url = HSTRING::from(download_url());
-        let req = Handle::new(InternetOpenUrlW(
-            session.0,
-            &url,
-            None,
-            INTERNET_FLAG_RELOAD
-                | INTERNET_FLAG_NO_CACHE_WRITE
-                | INTERNET_FLAG_NO_COOKIES
-                | INTERNET_FLAG_NO_AUTH
-                | INTERNET_FLAG_NO_UI,
-            None,
-        ))
-        .map_err(http)?;
-        let mut status = 0u32;
-        let mut len = size_of::<u32>() as u32;
-        HttpQueryInfoW(
-            req.0,
-            HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
-            Some((&raw mut status).cast()),
-            &mut len,
-            None,
-        )
-        .map_err(http)?;
-        if status != 200 {
-            return Err(Error::new(
-                "download",
-                format!("官网下载失败（HTTP {status}），请稍后重试。"),
-            ));
-        }
-        let mut chunk = [0u8; 32768];
-        loop {
-            if start.elapsed() > Duration::from_secs(90) {
-                return Err(Error::new("download", "下载超时，请重试。"));
-            }
-            let mut read = 0;
-            InternetReadFile(
-                req.0,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
-                &mut read,
-            )
-            .map_err(http)?;
-            if read == 0 {
-                break;
-            }
-            if bytes.len() + read as usize > ZIP_SIZE {
-                return Err(invalid_package());
-            }
-            bytes.extend_from_slice(&chunk[..read as usize]);
-            let next = (bytes.len() * 100 / ZIP_SIZE) as u8;
-            if next != percent {
-                percent = next;
-                progress(percent);
-            }
-        }
-    }
-    Ok(bytes)
-}
 
 fn invalid_package() -> Error {
     Error::new(
@@ -169,12 +43,12 @@ fn entry(zip: &mut &[u8], name: &[u8], limit: usize) -> Result<Vec<u8>> {
 }
 
 fn unpack(target: &Path, mut zip: &[u8]) -> Result<PathBuf> {
-    if zip.len() != ZIP_SIZE || sha256(zip)? != ZIP_SHA256 {
+    if zip.len() != ZIP_SIZE || sha256(zip) != ZIP_SHA256 {
         return Err(invalid_package());
     }
     let exe = entry(&mut zip, b"everything.exe", 4 << 20)?;
     let lang = entry(&mut zip, b"Everything.lng", 2 << 20)?;
-    if sha256(&exe)? != EXE_SHA256 {
+    if sha256(&exe) != EXE_SHA256 {
         return Err(invalid_package());
     }
     let parent = target.parent().ok_or_else(invalid_package)?;
@@ -211,7 +85,10 @@ pub fn install(target: &Path, progress: impl Fn(u8)) -> Result<PathBuf> {
             "目标目录已存在。请选择其他位置，或取消后选择已有程序。",
         ));
     }
-    unpack(target, &download(progress)?)
+    unpack(
+        target,
+        &crate::http::download(&download_url(), ZIP_SIZE, progress)?,
+    )
 }
 
 #[test]
@@ -257,7 +134,7 @@ fn verified_portable_archive() {
     assert!(checked_file(&path).is_ok());
     assert!(super::is_everything(&path));
     assert_eq!(
-        sha256(&fs::read(target.join("Everything.lng")).unwrap()).unwrap(),
+        sha256(&fs::read(target.join("Everything.lng")).unwrap()),
         "84e0ae09a9e268424ce85a85135c704c534ff60f92e150413b9df05a88979be7"
     );
     assert!(install(&target, |_| panic!("不应覆盖")).is_err());

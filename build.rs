@@ -22,6 +22,10 @@ fn main() {
         .manifest_required()
         .unwrap();
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=dir-lens-updater=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=dir-lens-updater=/MANIFESTUAC:level='asInvoker' uiAccess='false'"
+        );
         // 独立发布时没有 Tauri 帮忙嵌入 Windows 清单。
         println!("cargo:rustc-link-arg-bin=dir-lens=/MANIFEST:EMBED");
         println!(
