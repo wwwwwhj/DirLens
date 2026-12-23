@@ -23,7 +23,7 @@ if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
 
 首次发布前用 `gh auth status --hostname github.com` 检查 [GitHub CLI](https://cli.github.com/) 登录状态。未登录时运行 `gh auth login --hostname github.com`，使用有 DirLens 仓库写入权限的账号。
 
-1. 在 `Cargo.toml` 设置更高的正式版本号，例如 `1.0.1`。运行 `cargo check` 同步 `Cargo.lock`，完成测试。
+1. 在 `Cargo.toml` 设置更高的正式版本号，例如 `1.0.2`。打包和发布脚本仅接受三段数字的正式版本号。运行 `cargo check` 同步 `Cargo.lock`，完成测试。
 2. 提交改动并按平时的方式将提交同步到 GitHub。脚本不会提交代码或执行 Git 推送。工作区必须干净，当前提交必须能在 `wwwwwhj/DirLens` 查到。
 3. 在项目根目录运行以下命令。说明会同时显示在 GitHub 和应用内更新弹窗。
 
@@ -31,7 +31,7 @@ if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
 .\scripts\release.ps1 -Publish -Notes '优化空间分析性能，修复目录识别问题。'
 ```
 
-脚本会构建安装版和便携版，生成并验证 Ed25519 清单签名，核对两个包的 SHA-256，最后调用 [gh release create](https://cli.github.com/manual/gh_release_create)。若远端尚无 `v<版本号>` 标签，GitHub 会在当前提交上创建它。已有同名发布或标签指向其他提交时会停止。带 `-preview.N` 的版本标记为预发布，其他版本按正式版发布。
+脚本会构建安装版和便携版，生成并验证 Ed25519 清单签名，核对两个包的 SHA-256，最后调用 [gh release create](https://cli.github.com/manual/gh_release_create)。若远端尚无 `v<版本号>` 标签，GitHub 会在当前提交上创建它。已有同名发布或标签指向其他提交时会停止。更新清单的通道固定为 `stable`。
 
 成功后终端会输出发布链接。每次只上传六个文件，分别是本版本的 `.zip`、`-setup.exe`、`.zip.sha256`、`SHA256SUMS`、`update.json` 和 `update.json.sig`。如果上传中断，请先检查 [Releases](https://github.com/wwwwwhj/DirLens/releases) 中是否留下草稿。不要将不同构建的附件混用，也不要修改已签名的 JSON 或重新压缩 ZIP。
 

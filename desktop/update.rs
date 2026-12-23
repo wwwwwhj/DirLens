@@ -3,8 +3,12 @@ mod proxy;
 #[cfg(test)]
 mod tests;
 
-use crate::{Lens, http, zh::date};
-use cpui::{Tone, Ui};
+use crate::{
+    Lens, http,
+    theme::{self, Palette},
+    zh::date,
+};
+use cpui::{IconName as Icon, Tone, Ui};
 use dir_lens::{
     model::{Result, now},
     storage,
@@ -302,7 +306,7 @@ impl Lens {
                                     u.offer = Some(offer);
                                 }
                             } else if manual {
-                                u.message = "已是最新版本".into();
+                                self.toasts.push(("已是最新版本".into(), Tone::Success));
                             }
                         }
                         Err(e) => u.message = format!("检查更新失败，{}", e.detail),
@@ -324,88 +328,114 @@ impl Lens {
         }
     }
 
-    pub fn update_settings(&mut self, ui: &mut Ui<'_>) {
+    pub fn about_view(&mut self, ui: &mut Ui<'_>, w: f32) {
+        let t = ui.theme();
+        let p = Palette::of(&t);
+        let locked = self.pending || !self.preferences_loaded || self.failed;
         let u = &mut self.updates;
         let label = root()
-            .and_then(|p| Distribution::detect(&p))
+            .and_then(|path| Distribution::detect(&path))
             .map_or("发行标记异常", Distribution::label);
-        ui.row().w_fill().gap(10).children(|ui| {
-            ui.text("关于与更新").font_semibold();
-            ui.text(format!("DirLens {VERSION} · {label} · x64"))
-                .text_sm()
-                .muted();
-            ui.spacer();
-            if ui.button("发布记录").link().clicked() && !crate::preferences::open_url(RELEASES)
-            {
-                u.message = format!("请在浏览器中打开 {RELEASES}");
-            }
-            if ui.button("检查更新").disabled(u.rx.is_some()).clicked() {
-                u.check(true);
-            }
-        });
-        ui.separator();
-        ui.column()
-            .w_fill()
-            .gap(10)
-            .disabled(u.rx.is_some())
-            .children(|ui| {
-                let previous = u.prefs.automatic;
-                ui.switch(&mut u.prefs.automatic, "启动时自动检查更新（每天最多一次）");
-                if previous != u.prefs.automatic {
-                    u.save();
-                }
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("更新代理");
-                    ui.text_input(&mut u.proxy_input)
-                        .placeholder("本地 HTTP 代理，如 127.0.0.1:7890")
-                        .max_length(40)
-                        .w_fill();
-                    if ui.button("应用代理").clicked() {
-                        if let Some(port) = proxy::port(&u.proxy_input) {
-                            u.prefs.proxy_port = Some(port);
-                            u.proxy_input = format!("127.0.0.1:{port}");
-                            u.message.clear();
-                            u.save();
-                        } else {
-                            u.message =
-                                "请输入本地 HTTP 代理端口（1–65535）或 127.0.0.1:端口。".into();
-                        }
-                    }
-                    if ui.button("自动检测").clicked() {
-                        u.system_port = proxy::system_port();
-                        u.prefs.proxy_port = None;
-                        u.proxy_input.clear();
-                        u.message.clear();
-                        u.save();
+        ui.scroll().fill().bg(p.canvas)
+            .px(((w - 920.) / 2.).max(22.)).py(22).gap(16).children(|ui| {
+                ui.row().w_fill().children(|ui| {
+                    ui.heading("关于与更新");
+                    ui.spacer();
+                    if ui.button("发布记录").icon(Icon::ExternalLink).link().clicked()
+                        && !crate::preferences::open_url(RELEASES)
+                    {
+                        u.message = format!("请在浏览器中打开 {RELEASES}");
                     }
                 });
-                ui.text(u.proxy_label()).text_sm().muted();
+                ui.column().w_fill().p(22).rounded(12).bordered().shadow_sm()
+                    .bg(p.card).gap(18).disabled(locked).children(|ui| {
+                    ui.row().w_fill().gap(16).children(|ui| {
+                        ui.row().size(56, 56).center().rounded(15).bg(t.accent).children(|ui| {
+                            ui.icon(Icon::Folders).size(32).text_color(t.accent_foreground);
+                        });
+                        ui.column().gap(5).children(|ui| {
+                            ui.row().gap(10).children(|ui| {
+                                ui.text("DirLens 目录镜").text_size(21).font_semibold();
+                                theme::pill(ui, format!("v{VERSION}"), (p.selected_bg, p.accent_fg));
+                            });
+                            ui.text(format!("{label}   ·   Windows x64")).muted();
+                        });
+                        ui.spacer();
+                        if let Some(o) = &u.offer {
+                            if u.rx.is_none() && ui.button("重新检查").ghost().clicked() {
+                                u.check(true);
+                            } else if ui.button(format!("查看更新  {}", o.release.version))
+                                .icon(Icon::Download).primary().clicked() {
+                                ui.open_dialog(DIALOG);
+                            }
+                        } else if let Some(seconds) = u.retry_seconds() {
+                            ui.text(format!("{seconds} 秒后自动重试…")).muted();
+                        } else if u.rx.is_some() {
+                            ui.spinner();
+                            ui.text("正在检查更新…").muted();
+                        } else if ui.button("检查更新").icon(Icon::Refresh).primary().clicked() {
+                            u.check(true);
+                        }
+                    });
+                    if let Some(n) = u.progress {
+                        ui.progress(Some(n as f64 / 100.)).w_fill();
+                    }
+                    ui.separator();
+                    ui.row().w_fill().gap(10).disabled(u.rx.is_some()).children(|ui| {
+                        let previous = u.prefs.automatic;
+                        ui.switch(&mut u.prefs.automatic, "启动时自动检查更新");
+                        if previous != u.prefs.automatic {
+                            u.save();
+                        }
+                        ui.text("每天最多一次").text_sm().muted();
+                        ui.spacer();
+                        if u.prefs.checked > 0 {
+                            ui.icon(Icon::Clock).size(14).text_color(t.muted_foreground);
+                            ui.text(format!("上次检查  {}", date(Some(u.prefs.checked as i64)))).text_sm().muted();
+                        }
+                    });
+                });
+                ui.column().w_fill().p(22).rounded(12).bordered().shadow_sm()
+                    .bg(p.card).gap(14).disabled(locked || u.rx.is_some()).children(|ui| {
+                    ui.row().w_fill().gap(9).children(|ui| {
+                        ui.icon(Icon::Globe).size(18).text_color(p.accent_fg);
+                        ui.text("更新代理").text_size(15).font_semibold();
+                        ui.spacer();
+                        theme::pill(ui, u.proxy_label(), (p.selected_bg, p.accent_fg));
+                    });
+                    ui.text("仅用于应用更新。支持本机 HTTP 或混合端口，点击「自动检测」恢复系统设置。")
+                        .text_sm().muted();
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.text_input(&mut u.proxy_input)
+                            .placeholder("输入本机端口或地址，如 7897 或 127.0.0.1:7897")
+                            .max_length(40).w_fill();
+                        if ui.button("应用代理").disabled(u.proxy_input.trim().is_empty()).clicked() {
+                            if let Some(port) = proxy::port(&u.proxy_input) {
+                                u.prefs.proxy_port = Some(port);
+                                u.proxy_input = format!("127.0.0.1:{port}");
+                                u.message.clear();
+                                u.save();
+                            } else {
+                                u.message = "请输入本地 HTTP 代理端口（1–65535）或 127.0.0.1:端口。".into();
+                            }
+                        }
+                        if ui.button("自动检测").icon(Icon::Search).clicked() {
+                            u.system_port = proxy::system_port();
+                            u.prefs.proxy_port = None;
+                            u.proxy_input.clear();
+                            u.message.clear();
+                            u.save();
+                        }
+                    });
+                });
+                if !u.message.is_empty() {
+                    ui.text(&u.message).selectable().text_color(p.danger.1);
+                }
+                ui.row().w_fill().gap(7).children(|ui| {
+                    ui.icon(Icon::ShieldCheck).size(16).text_color(p.safe.1);
+                    ui.text("安装前会验证更新签名和文件完整性。检查更新不会上传快照或目录内容。").text_sm().muted();
+                });
             });
-        ui.text("代理仅用于检查和下载更新。不会上传快照或目录内容。")
-            .text_sm()
-            .muted();
-        if u.prefs.checked > 0 {
-            ui.text(format!("上次检查　{}", date(Some(u.prefs.checked as i64))))
-                .text_sm()
-                .muted();
-        }
-        if let Some(o) = &u.offer {
-            if ui
-                .button(format!("查看更新　{}", o.release.version))
-                .primary()
-                .clicked()
-            {
-                ui.open_dialog(DIALOG);
-            }
-        } else if let Some(seconds) = u.retry_seconds() {
-            ui.text(format!("检查更新暂时失败，{seconds} 秒后自动重试…"))
-                .muted();
-        } else if u.rx.is_some() {
-            ui.text("正在检查更新…").muted();
-        }
-        if !u.message.is_empty() {
-            ui.text(&u.message).text_sm().selectable();
-        }
     }
 
     pub fn update_dialog(&mut self, ui: &mut Ui<'_>) {

@@ -10,7 +10,6 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $version = & "$PSScriptRoot/release-version.ps1"
-$preview = $version.Contains('-preview.')
 
 function Get-ReleaseCommit {
     if (git status --porcelain --untracked-files=normal) {
@@ -65,7 +64,7 @@ $packages = @{portable=(Get-ReleasePackage $portable); setup=(Get-ReleasePackage
 $manifest = Join-Path $Output 'update.json'
 @{
     version = $version
-    channel = if ($preview) { 'preview' } else { 'stable' }
+    channel = 'stable'
     publishedAt = [datetime]::UtcNow.ToString('o')
     notes = $Notes
     packages = @{'windows-x64'=$packages}
@@ -87,9 +86,8 @@ if ($Publish) {
             throw "$file 与签名清单不匹配。"
         }
     }
-    $flags = if ($preview) { @('--prerelease', '--latest=false') } else { @() }
     # 只上传本次构建的六个文件，避免夹带旧版本或其他本地文件。
     $paths = $assets.FullName
     gh release create $tag --repo "github.com/$repo" --target $commit --title "DirLens $tag" `
-        "--notes=$Notes" @flags @paths
+        "--notes=$Notes" @paths
 }

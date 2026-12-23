@@ -696,6 +696,10 @@ fn categories_rules_and_dpi() {
     assert!(app.settings_dirty(), "未保存设置时不能离开");
     click(&mut app, (1018., 89.));
     assert!(!app.settings_dirty() && app.admin.form == app.prefs);
+    click(&mut app, (612., 25.));
+    assert!(app.admin.section == Some(Section::About) && !app.settings_dirty());
+    step(&mut app, None, "about");
+    dpi_dark(&mut app, 760, 580, 1., "about-dark");
     click(&mut app, (44., 27.));
     assert!(app.admin.section.is_none() && app.tab == Tab::Junk);
     assert!(app.picked && app.tree.selected == 2 && !app.pending);

@@ -62,6 +62,7 @@ pub enum Section {
     Storage,
     Connection,
     Maintenance,
+    About,
 }
 
 #[derive(Default)]
@@ -270,12 +271,15 @@ impl Lens {
                         g.item(Section::Storage, "数据目录");
                         g.item(Section::Connection, "连接与诊断");
                         g.item(Section::Maintenance, "数据维护");
+                        g.item(Section::About, "关于与更新");
                     });
                 });
                 ui.spacer();
                 if self.job.is_some() {
                     ui.spinner();
-                    ui.text("后台任务进行中").text_sm().muted();
+                    if w >= 960. {
+                        ui.text("后台任务进行中").text_sm().muted();
+                    }
                 }
             });
         ui.separator();
@@ -297,6 +301,7 @@ impl Lens {
             Section::Storage => self.storage_view(ui, &mut request, w),
             Section::Connection => self.connection_view(ui, w),
             Section::Maintenance => self.maintenance_view(ui, w),
+            Section::About => self.about_view(ui, w),
         });
         if let Some(r) = request {
             self.notice.clear();

@@ -151,16 +151,6 @@ impl Lens {
                             .text_sm()
                             .muted();
                     });
-                ui.column()
-                    .w_fill()
-                    .p(20)
-                    .rounded(10)
-                    .bordered()
-                    .shadow_sm()
-                    .bg(p.card)
-                    .gap(12)
-                    .disabled(locked)
-                    .children(|ui| self.update_settings(ui));
             });
     }
 
