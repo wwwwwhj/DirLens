@@ -78,6 +78,7 @@ pub struct Preferences {
     pub automatic: bool,
     pub skipped: Option<String>,
     pub checked: u64,
+    pub proxy_port: Option<std::num::NonZeroU16>,
 }
 
 impl Default for Preferences {
@@ -86,6 +87,7 @@ impl Default for Preferences {
             automatic: true,
             skipped: None,
             checked: 0,
+            proxy_port: None,
         }
     }
 }
@@ -125,14 +127,14 @@ struct Packages {
     setup: Package,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Clone, Deserialize, Debug)]
 pub struct Package {
     pub file: String,
     pub size: usize,
     pub sha256: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
     pub notes: String,

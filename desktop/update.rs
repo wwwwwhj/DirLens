@@ -1,3 +1,8 @@
+mod download;
+mod proxy;
+#[cfg(test)]
+mod tests;
+
 use crate::{Lens, http, zh::date};
 use cpui::{Tone, Ui};
 use dir_lens::{
@@ -11,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
@@ -38,18 +43,27 @@ struct Offer {
     sig: Vec<u8>,
 }
 
-fn check(mode: Distribution) -> Result<Option<Offer>> {
-    let bytes = http::download(
+impl Offer {
+    fn has_cache(&self, home: &Path) -> bool {
+        fs::symlink_metadata(download::partial(home, &self.release)).is_ok_and(|meta| {
+            meta.is_file() && (1..=self.release.package.size as u64).contains(&meta.len())
+        })
+    }
+}
+
+fn check(mode: Distribution, proxy: http::Proxy, waiting: impl Fn(u64)) -> Result<Option<Offer>> {
+    let get =
+        |url: &str, limit| http::retry(|| http::download(url, limit, proxy, |_| {}), &waiting);
+    let bytes = get(
         "https://api.github.com/repos/wwwwwhj/DirLens/releases?per_page=100",
         8 << 20,
-        |_| {},
     )?;
     let Some(tag) = latest(serde_json::from_slice(&bytes)?) else {
         return Ok(None);
     };
     let url = format!("{RELEASES}/download/v{tag}/update.json");
-    let json = http::download(&url, MANIFEST_LIMIT, |_| {})?;
-    let sig = http::download(&format!("{url}.sig"), 64, |_| {})?;
+    let json = get(&url, MANIFEST_LIMIT)?;
+    let sig = get(&format!("{url}.sig"), 64)?;
     let release = Release::verify(&json, &sig, mode)?;
     if release.version != tag {
         return Err(error("发布标签与更新清单不匹配。"));
@@ -60,6 +74,7 @@ fn check(mode: Distribution) -> Result<Option<Offer>> {
 enum Event {
     Checked(Result<Option<Offer>>, bool),
     Progress(u8),
+    Retry(u64),
     Downloaded(Result<Vec<u8>>),
 }
 
@@ -67,6 +82,10 @@ enum Event {
 pub struct Updates {
     home: PathBuf,
     prefs: Preferences,
+    system_port: http::Proxy,
+    proxy_input: String,
+    retry_at: Option<Instant>,
+    resumable: bool,
     initialized: bool,
     rx: Option<mpsc::Receiver<Event>>,
     offer: Option<Offer>,
@@ -89,31 +108,59 @@ impl Updates {
         }
     }
 
+    fn retry_seconds(&self) -> Option<u64> {
+        let remaining = self.retry_at?.saturating_duration_since(Instant::now());
+        (!remaining.is_zero()).then(|| remaining.as_millis().div_ceil(1000) as u64)
+    }
+
+    fn proxy_label(&self) -> String {
+        match (self.prefs.proxy_port, self.system_port) {
+            (Some(port), _) => format!("手动代理　127.0.0.1:{port}"),
+            (None, Some(port)) => format!("跟随 Windows　检测到本地代理 127.0.0.1:{port}"),
+            _ => "跟随 Windows　未检测到固定的本地 HTTP 代理".into(),
+        }
+    }
+
     fn check(&mut self, manual: bool) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.offer = None;
         self.bytes = None;
         self.message.clear();
+        let proxy = self.prefs.proxy_port;
         std::thread::spawn(move || {
-            let result = (|| check(Distribution::detect(&root()?)?))();
+            let result = (|| {
+                check(Distribution::detect(&root()?)?, proxy, |seconds| {
+                    let _ = tx.send(Event::Retry(seconds));
+                })
+            })();
             let _ = tx.send(Event::Checked(result, manual));
         });
     }
 
     fn download(&mut self) {
         let Some(offer) = &self.offer else { return };
-        let r = &offer.release;
+        let r = offer.release.clone();
         let url = format!("{RELEASES}/download/v{}/{}", r.version, r.package.file);
-        let size = r.package.size;
+        let home = self.home.clone();
+        let proxy = self.prefs.proxy_port;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.progress = Some(0);
         self.message.clear();
         std::thread::spawn(move || {
-            let result = http::download(&url, size, |n| {
-                let _ = tx.send(Event::Progress(n));
-            });
+            let result = download::package(
+                &home,
+                &r,
+                &url,
+                proxy,
+                |n| {
+                    let _ = tx.send(Event::Progress(n));
+                },
+                |seconds| {
+                    let _ = tx.send(Event::Retry(seconds));
+                },
+            );
             let _ = tx.send(Event::Downloaded(result));
         });
     }
@@ -157,6 +204,7 @@ impl Updates {
                 write(&work.join("home.json"), &serde_json::to_vec(&self.home)?)?;
             }
             cmd.current_dir(&app).spawn()?;
+            let _ = remove(&download::partial(&self.home, &offer.release));
             Ok(())
         })();
         if result.is_err() {
@@ -181,8 +229,14 @@ impl Lens {
         let u = &mut self.updates;
         if !u.initialized {
             u.initialized = true;
+            u.system_port = proxy::system_port();
             match Preferences::load(&u.home) {
-                Ok(p) => u.prefs = p,
+                Ok(p) => {
+                    if let Some(port) = p.proxy_port {
+                        u.proxy_input = format!("127.0.0.1:{port}");
+                    }
+                    u.prefs = p;
+                }
                 Err(e) => {
                     u.prefs.automatic = false;
                     u.message = e.detail;
@@ -208,17 +262,21 @@ impl Lens {
         }
         while let Some(rx) = &u.rx {
             match rx.try_recv() {
-                Ok(Event::Progress(n)) => u.progress = Some(n),
+                Ok(Event::Retry(seconds)) => {
+                    u.retry_at = Some(Instant::now() + Duration::from_secs(seconds))
+                }
+                Ok(Event::Progress(n)) => {
+                    u.retry_at = None;
+                    u.progress = Some(n);
+                }
                 Ok(Event::Downloaded(result)) => {
                     u.rx = None;
                     u.progress = None;
-                    if let Some(offer) = &u.offer {
-                        match result.and_then(|b| {
-                            offer.release.check(&b)?;
-                            Ok(b)
-                        }) {
-                            Ok(b) => u.bytes = Some(b),
-                            Err(e) => u.message = e.detail,
+                    match result {
+                        Ok(b) => u.bytes = Some(b),
+                        Err(e) => {
+                            u.resumable = u.offer.as_ref().is_some_and(|o| o.has_cache(&u.home));
+                            u.message = e.detail;
                         }
                     }
                 }
@@ -240,6 +298,7 @@ impl Lens {
                                             Tone::Success,
                                         ));
                                     }
+                                    u.resumable = offer.has_cache(&u.home);
                                     u.offer = Some(offer);
                                 }
                             } else if manual {
@@ -259,6 +318,9 @@ impl Lens {
                     u.message = "更新任务已退出，请重试。".into();
                 }
             }
+        }
+        if u.rx.is_none() {
+            u.retry_at = None;
         }
     }
 
@@ -292,8 +354,34 @@ impl Lens {
                 if previous != u.prefs.automatic {
                     u.save();
                 }
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text("更新代理");
+                    ui.text_input(&mut u.proxy_input)
+                        .placeholder("本地 HTTP 代理，如 127.0.0.1:7890")
+                        .max_length(40)
+                        .w_fill();
+                    if ui.button("应用代理").clicked() {
+                        if let Some(port) = proxy::port(&u.proxy_input) {
+                            u.prefs.proxy_port = Some(port);
+                            u.proxy_input = format!("127.0.0.1:{port}");
+                            u.message.clear();
+                            u.save();
+                        } else {
+                            u.message =
+                                "请输入本地 HTTP 代理端口（1–65535）或 127.0.0.1:端口。".into();
+                        }
+                    }
+                    if ui.button("自动检测").clicked() {
+                        u.system_port = proxy::system_port();
+                        u.prefs.proxy_port = None;
+                        u.proxy_input.clear();
+                        u.message.clear();
+                        u.save();
+                    }
+                });
+                ui.text(u.proxy_label()).text_sm().muted();
             });
-        ui.text("更新选项即时保存。仅向 GitHub 请求发布信息，不上传快照或目录内容。")
+        ui.text("代理仅用于检查和下载更新。不会上传快照或目录内容。")
             .text_sm()
             .muted();
         if u.prefs.checked > 0 {
@@ -309,6 +397,9 @@ impl Lens {
             {
                 ui.open_dialog(DIALOG);
             }
+        } else if let Some(seconds) = u.retry_seconds() {
+            ui.text(format!("检查更新暂时失败，{seconds} 秒后自动重试…"))
+                .muted();
         } else if u.rx.is_some() {
             ui.text("正在检查更新…").muted();
         }
@@ -345,9 +436,16 @@ impl Lens {
             ui.text("重启后更新程序，保留快照、设置、自定义规则和 Everything。")
                 .text_sm()
                 .muted();
+            if u.bytes.is_none() {
+                ui.text(u.proxy_label()).text_sm().muted();
+            }
             if let Some(n) = u.progress {
                 ui.progress(Some(n as f64 / 100.)).w_fill();
-                ui.text(format!("正在下载　{n}%"));
+                if let Some(seconds) = u.retry_seconds() {
+                    ui.text(format!("已下载 {n}%　{seconds} 秒后自动重试…"));
+                } else {
+                    ui.text(format!("正在下载　{n}%"));
+                }
             }
             if !u.message.is_empty() {
                 ui.alert(&u.message).danger();
@@ -363,6 +461,8 @@ impl Lens {
                 action = ui
                     .button(if u.bytes.is_some() {
                         "重启并更新"
+                    } else if u.resumable {
+                        "继续下载"
                     } else {
                         "下载更新"
                     })
@@ -372,6 +472,7 @@ impl Lens {
             });
         });
         if skip {
+            let _ = remove(&download::partial(&u.home, &o.release));
             u.prefs.skipped = Some(o.release.version.clone());
             u.offer = None;
             u.bytes = None;
@@ -402,6 +503,7 @@ fn update_from_preview_keeps_preferences_and_only_offers_stable_releases() {
             .unwrap();
     assert!(!prefs.automatic);
     assert_eq!(prefs.checked, 123);
+    assert_eq!(prefs.proxy_port, None);
     let entries = serde_json::from_str(
         r#"[
         {"tag_name":"v99.0.0-preview.10","prerelease":false,"draft":false},

@@ -87,7 +87,7 @@ pub fn install(target: &Path, progress: impl Fn(u8)) -> Result<PathBuf> {
     }
     unpack(
         target,
-        &crate::http::download(&download_url(), ZIP_SIZE, progress)?,
+        &crate::http::download(&download_url(), ZIP_SIZE, None, progress)?,
     )
 }
 
