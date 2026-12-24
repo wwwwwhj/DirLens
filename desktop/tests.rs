@@ -40,6 +40,50 @@ fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
 }
 
 #[test]
+fn window_preferences_survive_restart_and_preserve_manual_size() {
+    let home = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("window-{}-{}", std::process::id(), now()));
+    std::fs::create_dir(&home).unwrap();
+    let screen = (1920, 1040);
+    let mut app = Lens::new(home.clone(), true);
+    let initial = app.window_options(screen);
+    assert!(initial.centered);
+    assert_eq!(initial.size, (1400., 880.));
+    assert_eq!(initial.min_size, Some((760., 580.)));
+    // 保留通道但不启动后台服务，单独验证窗口生命周期。
+    let _channels = app.start.take();
+    app.preferences_loaded = true;
+    app.open_settings(Section::General);
+    app.admin.window.width = 1200;
+    app.admin.window.height = 800;
+    app.admin.window.centered = false;
+    assert!(app.settings_dirty());
+    app.save_preferences();
+    assert!(!app.settings_dirty());
+    assert_eq!(WindowSettings::load(&home).unwrap(), app.window);
+    app.admin.window.remember_size = true;
+    app.save_preferences();
+    dpi(&mut app, 960, 640, 1.5, "window-settings");
+    let mut ctx = Context::new(style(Theme::light()));
+    ctx.set_window_maximized(true);
+    ctx.frame(&mut Offscreen::new(1600., 900., 1.).unwrap(), &mut app);
+    drop(app);
+
+    let mut app = Lens::new(home.clone(), true);
+    let restored = app.window_options(screen);
+    assert!(!restored.centered);
+    assert_eq!(restored.size, (960., 640.));
+    assert_eq!(app.window_options((900, 560)).size, (900., 580.));
+    app.open_settings(Section::General);
+    app.admin.window.remember_size = false;
+    app.save_preferences();
+    assert_eq!(app.window_options(screen).size, (1200., 800.));
+    std::fs::remove_file(home.join("window.json")).unwrap();
+    std::fs::remove_dir(home).unwrap();
+}
+
+#[test]
 fn mixed_pages_annotation_and_cancel() {
     let home = std::env::current_exe()
         .unwrap()
@@ -705,10 +749,11 @@ fn categories_rules_and_dpi() {
     click(&mut app, (1370., 27.));
     assert!(app.admin.section == Some(Section::General));
     app.admin.form.unit = dir_lens::settings::Unit::MB;
+    app.admin.window.centered = !app.window.centered;
     click(&mut app, (44., 27.));
     assert!(app.settings_dirty(), "未保存设置时不能离开");
     click(&mut app, (1018., 89.));
-    assert!(!app.settings_dirty() && app.admin.form == app.prefs);
+    assert!(!app.settings_dirty() && app.admin.form == app.prefs && app.admin.window == app.window);
     click(&mut app, (612., 25.));
     assert!(app.admin.section == Some(Section::About) && !app.settings_dirty());
     step(&mut app, None, "about");

@@ -8,7 +8,7 @@ use dir_lens::{
     model::*,
     rules,
     service::{AppData, Service},
-    settings::{CustomMatchType, CustomRule},
+    settings::{CustomMatchType, CustomRule, WindowSettings},
     storage::DataDirProposal,
 };
 use rfd::FileDialog;
@@ -68,6 +68,7 @@ pub enum Section {
 #[derive(Default)]
 pub struct Admin {
     pub form: AppSettings,
+    pub window: WindowSettings,
     full: Option<serde_json::Value>,
     pub section: Option<Section>,
     pub confirm: Option<Confirm>,

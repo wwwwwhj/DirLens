@@ -15,7 +15,7 @@ mod space;
 mod theme;
 mod update;
 use admin::Section;
-use dir_lens::settings::AppSettings;
+use dir_lens::settings::{AppSettings, WindowSettings};
 use theme::style;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,7 +34,7 @@ mod view;
 mod worker;
 mod zh;
 
-use cpui::{App, Appearance, Locale, Options, Theme, Tone, Ui};
+use cpui::{App, Appearance, Locale, Theme, Tone, Ui};
 use dir_lens::{model::*, service::Job};
 use inspector::Editor;
 use std::{
@@ -54,7 +54,10 @@ use tree::{Item, Load, Tree};
 use worker::{Event, Inspection, Task, Work};
 
 struct Lens {
-    start: Option<(PathBuf, bool, Receiver<Work>, Sender<Event>)>,
+    start: Option<(bool, Receiver<Work>, Sender<Event>)>,
+    home: PathBuf,
+    window: WindowSettings,
+    normal_size: Option<(u32, u32)>,
     tx: Sender<Work>,
     rx: Receiver<Event>,
     scope: String,
@@ -102,10 +105,18 @@ impl Lens {
     fn new(home: PathBuf, fixture: bool) -> Self {
         let (tx, incoming) = mpsc::channel();
         let (out, rx) = mpsc::channel();
+        let mut toasts = Vec::new();
+        let window = WindowSettings::load(&home).unwrap_or_else(|e| {
+            toasts.push((format!("窗口设置读取失败，已使用默认值。{e}"), Tone::Warning));
+            WindowSettings::default()
+        });
         Self {
             client: Default::default(),
             updates: update::Updates::new(&home),
-            start: Some((home, fixture, incoming, out)),
+            start: Some((fixture, incoming, out)),
+            window,
+            home,
+            normal_size: None,
             tx,
             rx,
             scope: "C:\\".into(),
@@ -139,7 +150,7 @@ impl Lens {
             panel: true,
             panel_width: 360.0,
             tab_at: Instant::now() - Duration::from_secs(1),
-            toasts: Vec::new(),
+            toasts,
             picked: false,
             token: 0,
             inspect_at: None,
@@ -611,8 +622,13 @@ impl App for Lens {
         }
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if let Some((home, fixture, rx, tx)) = self.start.take() {
+        if !ui.window_maximized() {
+            let (w, h) = ui.window_size();
+            self.normal_size = Some((w.round() as u32, h.round() as u32));
+        }
+        if let Some((fixture, rx, tx)) = self.start.take() {
             set_taskbar_icon(ui);
+            let home = self.home.clone();
             let wake = ui.waker();
             std::thread::spawn(move || worker::run(home, fixture, rx, tx, wake));
             self.send(Work::Preferences(None));
@@ -696,14 +712,14 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if let Some(source) = source {
         dir_lens::storage::import_original(&source, &home)?;
     }
-    let options = Options::new("DirLens 目录镜")
+    let app = Lens::new(home, false);
+    let options = app
+        .window_options(preferences::work_area())
         .icon(APP_ICON.clone())
-        .size(1400, 880)
-        .min_size(760, 580)
         .locale(Locale::zh_cn())
         .themes(style(Theme::light()), style(Theme::dark()))
         .appearance(Appearance::Light);
-    cpui::run(options, Lens::new(home, false))?;
+    cpui::run(options, app)?;
     if RESTART.load(std::sync::atomic::Ordering::Relaxed) {
         let mut restart = std::process::Command::new(std::env::current_exe()?);
         if let Some(path) = custom {

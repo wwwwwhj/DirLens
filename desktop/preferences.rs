@@ -4,8 +4,8 @@ use crate::{
     view::SORTS,
     zh::*,
 };
-use cpui::{IconName as Icon, Tone, Ui};
-use dir_lens::settings::{PercentBasis, Theme, Unit};
+use cpui::{IconName as Icon, Options, Tone, Ui};
+use dir_lens::settings::{PercentBasis, Theme, Unit, WindowSettings};
 use windows::{
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     core::{HSTRING, w},
@@ -27,19 +27,107 @@ pub fn open_url(url: &str) -> bool {
     result.0 as isize > 32
 }
 
+pub fn work_area() -> (u32, u32) {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem},
+            WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW, WS_OVERLAPPEDWINDOW},
+        },
+    };
+
+    // CPUI 接收逻辑像素的内容尺寸，工作区还要留出标题栏和边框。
+    let mut area = RECT::default();
+    let mut frame = RECT::default();
+    unsafe {
+        let dpi = GetDpiForSystem();
+        if dpi == 0
+            || SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&raw mut area).cast()),
+                Default::default(),
+            )
+            .is_err()
+            || AdjustWindowRectExForDpi(
+                &mut frame,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                Default::default(),
+                dpi,
+            )
+            .is_err()
+        {
+            let defaults = WindowSettings::default();
+            return (defaults.width, defaults.height);
+        }
+        let logical = |pixels: i32| pixels.max(0) as u32 * 96 / dpi;
+        (
+            logical(area.right - area.left - (frame.right - frame.left)),
+            logical(area.bottom - area.top - (frame.bottom - frame.top)),
+        )
+    }
+}
+
+impl Drop for Lens {
+    fn drop(&mut self) {
+        // 主动重启和更新会直接退出，不经过 close_requested。
+        if self.preferences_loaded
+            && !self.failed
+            && self.window.remember_size
+            && self.normal_size.is_some()
+            && self.normal_size != self.window.last_size
+        {
+            self.window.last_size = self.normal_size;
+            if let Err(e) = self.window.save(&self.home) {
+                eprintln!("保存上次窗口尺寸失败，{e}");
+            }
+        }
+    }
+}
+
 impl Lens {
+    pub fn window_options(&self, (max_w, max_h): (u32, u32)) -> Options {
+        let window = self.window;
+        let (w, h) = window
+            .last_size
+            .filter(|_| window.remember_size)
+            .unwrap_or((window.width, window.height));
+        let mut options = Options::new("DirLens 目录镜")
+            .size(
+                w.min(max_w).max(WindowSettings::MIN_WIDTH),
+                h.min(max_h).max(WindowSettings::MIN_HEIGHT),
+            )
+            .min_size(WindowSettings::MIN_WIDTH, WindowSettings::MIN_HEIGHT);
+        options.centered = window.centered;
+        options
+    }
+
     pub fn open_settings(&mut self, section: Section) {
         self.admin.form = self.prefs.clone();
+        self.admin.window = self.window;
         self.admin.section = Some(section);
     }
 
     pub fn settings_dirty(&self) -> bool {
-        self.admin.section == Some(Section::General) && self.admin.form != self.prefs
+        self.admin.section == Some(Section::General)
+            && (self.admin.form != self.prefs || self.admin.window != self.window)
     }
 
     pub fn save_preferences(&mut self) {
         // 保留编辑值，写入失败时仍能重试。
-        self.send(Work::Preferences(Some(self.admin.form.clone())));
+        if self.admin.window != self.window {
+            if let Err(e) = self.admin.window.save(&self.home) {
+                self.notify(format!("窗口设置保存失败，{e}"), Tone::Danger);
+                return;
+            }
+            self.window = self.admin.window;
+        }
+        if self.admin.form != self.prefs {
+            self.send(Work::Preferences(Some(self.admin.form.clone())));
+        } else {
+            self.notify("窗口设置将在下次启动时生效", Tone::Success);
+        }
     }
 
     pub fn settings_view(&mut self, ui: &mut Ui<'_>, w: f32) {
@@ -62,7 +150,7 @@ impl Lens {
                         theme::pill(ui, "更改尚未保存", p.suspect);
                     }
                     if ui.button("放弃更改").disabled(locked || !dirty).clicked() {
-                        self.admin.form = self.prefs.clone();
+                        self.open_settings(Section::General);
                     }
                     if ui
                         .button("保存并应用")
@@ -74,6 +162,7 @@ impl Lens {
                     }
                 });
                 let prefs = &mut self.admin.form;
+                let window = &mut self.admin.window;
                 ui.column()
                     .w_fill()
                     .disabled(locked)
@@ -123,6 +212,49 @@ impl Lens {
                             ui.switch(&mut prefs.inspector_open, "展开详情面板");
                             ui.switch(&mut prefs.show_files, "目录树默认显示文件");
                         });
+                        ui.separator();
+                        ui.row().w_fill().gap(10).children(|ui| {
+                            ui.text("启动窗口").font_semibold();
+                            ui.text("下次启动时生效").text_sm().muted();
+                            ui.spacer();
+                            if ui.button("恢复默认尺寸").small().clicked() {
+                                *window = WindowSettings {
+                                    centered: window.centered,
+                                    ..Default::default()
+                                };
+                            }
+                        });
+                        ui.row().w_fill().gap(32).children(|ui| {
+                            ui.switch(&mut window.centered, "启动时居中");
+                            ui.switch(&mut window.remember_size, "记住上次窗口尺寸");
+                        });
+                        ui.row()
+                            .gap(12)
+                            .disabled(window.remember_size)
+                            .children(|ui| {
+                                ui.text("宽度");
+                                ui.number_input(
+                                    &mut window.width,
+                                    WindowSettings::MIN_WIDTH..=WindowSettings::MAX_SIDE,
+                                )
+                                .aria_label("窗口宽度")
+                                .w(80);
+                                ui.text("高度");
+                                ui.number_input(
+                                    &mut window.height,
+                                    WindowSettings::MIN_HEIGHT..=WindowSettings::MAX_SIDE,
+                                )
+                                .aria_label("窗口高度")
+                                .w(80);
+                                ui.text("逻辑像素").muted();
+                            });
+                        if window.remember_size {
+                            ui.text(
+                                "使用关闭前未最大化的窗口尺寸。关闭此选项后，恢复手动设置的宽高。",
+                            )
+                            .text_sm()
+                            .muted();
+                        }
                     });
                 ui.column()
                     .w_fill()

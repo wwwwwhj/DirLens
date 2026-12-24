@@ -71,6 +71,46 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowSettings {
+    pub width: u32,
+    pub height: u32,
+    pub centered: bool,
+    pub remember_size: bool,
+    pub last_size: Option<(u32, u32)>,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            width: 1400,
+            height: 880,
+            centered: true,
+            remember_size: false,
+            last_size: None,
+        }
+    }
+}
+
+impl WindowSettings {
+    pub const MIN_WIDTH: u32 = 760;
+    pub const MIN_HEIGHT: u32 = 580;
+    pub const MAX_SIDE: u32 = 8192;
+
+    // 窗口创建早于数据目录初始化，且旧版会将含未知字段的 settings.json 当作损坏文件。
+    pub fn load(home: &Path) -> Result<Self> {
+        let mut window = read_json::<Self>(&home.join("window.json"))?.unwrap_or_default();
+        window.width = window.width.clamp(Self::MIN_WIDTH, Self::MAX_SIDE);
+        window.height = window.height.clamp(Self::MIN_HEIGHT, Self::MAX_SIDE);
+        Ok(window)
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        write_json(&home.join("window.json"), self)
+    }
+}
+
 const fn enabled() -> bool {
     true
 }
