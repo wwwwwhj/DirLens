@@ -2256,11 +2256,12 @@ mod tests {
             .unwrap();
         fs::write(
             temp.0.join("settings.json"),
-            br#"{"theme":"dark","schedule":{"hours":6},"autoRollupSizes":true}"#,
+            br#"{"theme":"dark","schedule":{"hours":6},"autoRollupSizes":true,"showFiles":false}"#,
         )
         .unwrap();
         let migrated = svc.preferences.settings().unwrap();
         assert_eq!(migrated.theme, Theme::Dark);
+        assert!(migrated.show_files);
         let payload = serde_json::to_value(migrated).unwrap();
         assert!(payload.get("schedule").is_none() && payload.get("autoRollupSizes").is_none());
         assert!(svc.preferences.recovery_backup().is_none());

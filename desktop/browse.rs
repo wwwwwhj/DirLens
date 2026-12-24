@@ -47,8 +47,9 @@ impl Lens {
         } else {
             (&mut b.back, &mut b.forward)
         };
-        if let Some((f, label)) = from.pop() {
+        if let Some((mut f, label)) = from.pop() {
             to.push((self.tree.filter.clone(), self.focus.clone()));
+            f.files = self.tree.filter.files;
             self.tree.filter = f;
             self.focus = label;
             self.search = self.tree.filter.query.clone();

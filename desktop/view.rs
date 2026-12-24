@@ -392,6 +392,8 @@ impl Lens {
                 .show(|ui, i| {
                     let row = &tree.rows[i];
                     let open = tree.open(i);
+                    let expandable = row.entry().is_some_and(|e| tree.expandable(e));
+                    let can_toggle = expandable && !self.pending && self.editor.is_none();
                     let selected = self.picked && i == tree.selected;
                     let base_bg = if selected {
                         p.selected_bg
@@ -483,7 +485,7 @@ impl Lens {
                                                     }
                                                 });
                                         }
-                                        let clicked = if tree.expandable(e) {
+                                        let clicked = if expandable {
                                             let loading =
                                                 e.id.is_some_and(|id| self.expanding.contains(&id));
                                             let (_, tr) = ui
@@ -500,7 +502,7 @@ impl Lens {
                                                         t.muted_foreground,
                                                     );
                                                 });
-                                            if tr.hovered() {
+                                            if can_toggle && tr.hovered() {
                                                 ui.set_cursor(cpui::CursorIcon::Pointer);
                                             }
                                             tr.clicked()
@@ -537,6 +539,9 @@ impl Lens {
                                                 .paint(|_| {})
                                         });
                                         if name_hit.hovered() {
+                                            if can_toggle {
+                                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                                            }
                                             hover_path = Some(e.path.clone());
                                         }
                                         (clicked, Some(name_hit))
@@ -642,9 +647,8 @@ impl Lens {
                     if let Some(r) = row_resp {
                         let name_clicked = name_resp.as_ref().is_some_and(|n| n.clicked());
                         let name_double = name_resp.as_ref().is_some_and(|n| n.double_clicked());
-                        let expandable = row.entry().is_some_and(|e| tree.expandable(e));
                         let activate_click = inner_click
-                            || (expandable && name_clicked)
+                            || (can_toggle && name_clicked)
                             || r.double_clicked()
                             || name_double
                             || matches!(row.item, Item::More(..));

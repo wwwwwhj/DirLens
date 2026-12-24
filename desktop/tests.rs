@@ -64,25 +64,24 @@ fn mixed_pages_annotation_and_cancel() {
             .position(|r| r.entry().is_some_and(|e| e.name == name))
             .expect("缺少测试行")
     };
-    assert!(
-        app.tree
-            .rows
-            .iter()
-            .filter_map(|r| r.entry())
-            .all(|e| e.id.is_some())
+    assert!(app.tree.filter.files);
+    assert!(app.tree.rows[find(&app, "b.bin")].entry().unwrap().id.is_none());
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.pointer = Some((110., 155.));
+    assert_eq!(
+        ctx.frame(&mut surface, &mut app).cursor,
+        cpui::CursorIcon::Pointer
     );
     let first_id = app.tree.rows[0].entry().unwrap().id.unwrap();
     step(&mut app, Some(Key::Home), "");
     step(&mut app, Some(Key::Right), "");
     assert!(app.tree.open(0));
     assert!(app.tree.cache.contains_key(&first_id));
-    assert!(
-        app.tree
-            .rows
-            .iter()
-            .filter_map(|r| r.entry())
-            .all(|e| e.id.is_some())
-    );
+    assert!(app.tree.rows.iter().any(|r| {
+        r.entry().is_some_and(|e| e.parent == Some(first_id) && e.name == "b.bin")
+    }));
     step(&mut app, Some(Key::Left), "");
     assert!(!app.tree.open(0));
     // 命中本地子节点缓存时同步秒开，不挂起 expanding 或全局 pending。
@@ -144,12 +143,18 @@ fn mixed_pages_annotation_and_cancel() {
     step(&mut app, Some(Key::Enter), "");
     assert_eq!(app.tree.entry().unwrap().name, "合成测试目录 000100");
     // 开启本地直属文件开关后，应直接从本地 SQLite 快照加载文件及翻页（0 实时 Everything IPC）。
-    app.tree.filter.files = true;
     app.load(Load::Root);
     step(&mut app, None, "");
     assert!(app.tree.rows.iter().any(|r| r.entry().is_some_and(|e| e.id.is_none() && e.name == "b.bin")));
     app.tree.selected = find(&app, "合成测试目录 000002");
     step(&mut app, Some(Key::Right), "");
+    let file = app.tree.selected + 1;
+    assert!(app.tree.rows[file].entry().unwrap().id.is_none());
+    ctx.input.pointer = Some((110., 155. + file as f32 * app.browse.height()));
+    assert_ne!(
+        ctx.frame(&mut surface, &mut app).cursor,
+        cpui::CursorIcon::Pointer
+    );
     app.tree.selected = app
         .tree
         .rows
@@ -168,6 +173,7 @@ fn mixed_pages_annotation_and_cancel() {
     app.tree.filter.files = false;
     app.load(Load::Root);
     step(&mut app, None, "");
+    assert!(app.tree.rows.iter().filter_map(|r| r.entry()).all(|e| e.id.is_some()));
     app.task(Task::Inventory);
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.job.is_none() {
@@ -197,12 +203,19 @@ fn mixed_pages_annotation_and_cancel() {
     step(&mut app, None, "");
     assert!(!app.settings_dirty());
     assert_eq!(app.tree_gen, generation, "保存偏好不应重新加载驱动器");
+    app.admin.form.show_files = false;
+    app.save_preferences();
+    step(&mut app, None, "");
+    assert!(!app.tree.filter.files);
+    assert!(app.tree.rows.iter().filter_map(|r| r.entry()).all(|e| e.id.is_some()));
     app.send(Work::Preferences(None));
     step(&mut app, None, "");
+    assert!(!app.prefs.show_files);
     assert_eq!(app.prefs.snapshots_per_drive, 2);
     app.admin.section = None;
     app.task(Task::Rollup);
     step(&mut app, None, "");
+    assert!(!app.tree.filter.files);
     app.navigate(Tab::Space);
     step(&mut app, None, "");
     assert!(

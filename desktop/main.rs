@@ -231,6 +231,7 @@ impl Lens {
     pub(crate) fn save_list_tab(&mut self, tab: Tab) {
         if tab.list() && !self.pending && self.tree_loaded {
             let tree = std::mem::take(&mut self.tree);
+            self.tree.filter.files = self.prefs.show_files;
             self.tree_loaded = false;
             let focus = self.focus.take();
             let search = std::mem::take(&mut self.search);
@@ -256,6 +257,7 @@ impl Lens {
         self.tab = Tab::Tree;
         self.scroll = Default::default();
         self.tree.filter.sort = self.prefs.default_sort.clone();
+        self.tree.filter.files = self.prefs.show_files;
         self.space = Default::default();
         self.analysis = Default::default();
         self.history = Default::default();
@@ -363,6 +365,16 @@ impl Lens {
                     self.panel = p.inspector_open;
                     if self.panel && self.picked {
                         self.inspect_selection(false);
+                    }
+                }
+                if !initial && self.prefs.show_files != p.show_files {
+                    self.list_cache.remove(&Tab::Tree);
+                    let changed = self.tree.filter.files != p.show_files;
+                    self.tree.filter.files = p.show_files;
+                    if changed && self.tab == Tab::Tree && self.snap.is_some()
+                        && self.tree.filter.hierarchical()
+                    {
+                        self.load(Load::Root);
                     }
                 }
                 self.prefs = p;

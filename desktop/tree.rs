@@ -102,7 +102,7 @@ impl Default for Filter {
             query: String::new(),
             root: None,
             sort: Sort::Largest,
-            files: false,
+            files: true,
         }
     }
 }

@@ -46,6 +46,7 @@ pub struct AppSettings {
     pub unit: Unit,
     pub percent_basis: PercentBasis,
     pub default_sort: Sort,
+    #[serde(rename = "defaultShowFiles")]
     pub show_files: bool,
     pub inspector_open: bool,
     pub snapshots_per_drive: u8,
@@ -61,7 +62,7 @@ impl Default for AppSettings {
             unit: Unit::Auto,
             percent_basis: PercentBasis::Parent,
             default_sort: Sort::Largest,
-            show_files: false,
+            show_files: true,
             inspector_open: true,
             snapshots_per_drive: 3,
             path_software_inference: true,
@@ -229,6 +230,8 @@ impl Store {
                     if let Some(fields) = value.as_object_mut() {
                         fields.remove("schedule");
                         fields.remove("autoRollupSizes");
+                        // 旧版保存设置时会写入 showFiles=false，界面从未用它保存用户选择。
+                        fields.remove("showFiles");
                     }
                     serde_json::from_value::<AppSettings>(value).map_err(Error::from)
                 })

@@ -121,6 +121,7 @@ impl Lens {
                         ui.separator();
                         ui.row().w_fill().gap(32).children(|ui| {
                             ui.switch(&mut prefs.inspector_open, "展开详情面板");
+                            ui.switch(&mut prefs.show_files, "目录树默认显示文件");
                         });
                     });
                 ui.column()
