@@ -422,34 +422,12 @@ impl Lens {
                                 })
                             })
                             .children_with_response(|ui| {
-                                let indent = (row.depth * 18).min((width * 0.15) as usize);
                                 let Some(e) = row.entry() else {
                                     let (label, color) = match &row.item {
                                         Item::More(_, s) => (s.as_str(), p.accent_fg),
                                         _ => ("没有可显示的子项", t.muted_foreground),
                                     };
-                                    if indent > 0 {
-                                        let g = p.guide;
-                                        let levels = row.depth.min(indent / 18);
-                                        ui.row()
-                                            .w(indent as f32)
-                                            .h_fill()
-                                            .gap(0)
-                                            .overflow_hidden()
-                                            .children(|ui| {
-                                                for _ in 0..levels {
-                                                    ui.row().w(18).h_fill().pl(10).children(
-                                                        |ui| {
-                                                            ui.row()
-                                                                .w(1)
-                                                                .h_fill()
-                                                                .bg(g)
-                                                                .children(|_| {});
-                                                        },
-                                                    );
-                                                }
-                                            });
-                                    }
+                                    theme::tree_guides(ui, row.depth, width, &p);
                                     ui.text(label)
                                         .text_color(color)
                                         .font_medium()
@@ -463,28 +441,7 @@ impl Lens {
                                     .w_fill()
                                     .gap(6)
                                     .children_with_response(|ui| {
-                                        if indent > 0 {
-                                            let g = p.guide;
-                                            let levels = row.depth.min(indent / 18);
-                                            ui.row()
-                                                .w(indent as f32)
-                                                .h_fill()
-                                                .gap(0)
-                                                .overflow_hidden()
-                                                .children(|ui| {
-                                                    for _ in 0..levels {
-                                                        ui.row().w(18).h_fill().pl(10).children(
-                                                            |ui| {
-                                                                ui.row()
-                                                                    .w(1)
-                                                                    .h_fill()
-                                                                    .bg(g)
-                                                                    .children(|_| {});
-                                                            },
-                                                        );
-                                                    }
-                                                });
-                                        }
+                                        theme::tree_guides(ui, row.depth, width, &p);
                                         let clicked = if expandable {
                                             let loading =
                                                 e.id.is_some_and(|id| self.expanding.contains(&id));

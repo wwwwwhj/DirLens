@@ -2,6 +2,21 @@ use super::*;
 use cpui::{Context, Key, Offscreen};
 use dir_lens::db::Sort;
 
+fn click_at(ctx: &mut Context, surface: &mut Offscreen, app: &mut Lens, pos: (f32, f32)) {
+    // 表单变化会改变按钮的可用状态，先让命中测试使用最新布局。
+    ctx.input.pointer = Some(pos);
+    ctx.frame(surface, app);
+    ctx.input.pointer = Some(pos);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(surface, app);
+    ctx.input.pointer = Some(pos);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(surface, app);
+    ctx.frame(surface, app);
+}
+
 fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
     let mut ctx = Context::new(style(Theme::light()));
     ctx.set_themes(style(Theme::light()), style(Theme::dark()));
@@ -580,6 +595,30 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
             .call(move |conn| {
                 let id = db::begin(conn, r"C:\", "fixture", true, false, Some(&drive))?;
                 db::insert(conn, id, batch)?;
+                let mut files = Vec::new();
+                for (dir, name, sizes) in [
+                    ("设计素材", "素材包.zip", [12, 15]),
+                    ("设计素材", "预览.bin", [4, 0]),
+                    ("设计素材", "新素材.zip", [0, 3]),
+                    ("源文件", "工程.psd", [40, 50]),
+                    ("项目代码", "工程.psd", [18, 24]),
+                ] {
+                    if sizes[n] > 0 {
+                        let parent = conn.query_row(
+                            "SELECT id FROM directory WHERE snapshot=?1 AND name=?2",
+                            rusqlite::params![id, dir],
+                            |row| row.get(0),
+                        )?;
+                        files.push(db::StoredFile {
+                            parent_id: Some(parent),
+                            name: name.into(),
+                            bytes: Some(sizes[n] * gib),
+                            modified: None,
+                            attrs: None,
+                        });
+                    }
+                }
+                db::insert_files(conn, id, &files, true)?;
                 db::finish(conn, id, "complete")
             })
             .unwrap();
@@ -611,6 +650,43 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
         result.directory_growth[0].delta_bytes,
         Some((12 * gib).to_string())
     );
+    let roots = result.directory_growth.len();
+    app.history.map = false;
+    app.history.trend = false;
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    click_at(&mut ctx, &mut surface, &mut app, (52., 396.));
+    step(&mut app, None, "history-detail");
+    let rows = &app.history.rows;
+    assert_eq!(rows.len(), roots + 4);
+    assert_eq!(rows[0].change.name, r"C:\设计素材");
+    assert_eq!(rows[1].change.name, "源文件");
+    assert_eq!(rows[1].change.delta_bytes, Some((10 * gib).to_string()));
+    assert_eq!(rows[2].change.state, "only_before");
+    assert_eq!(rows[2].change.delta_bytes, None);
+    assert!(rows.iter().any(|r| r.change.state == "only_after"));
+    assert!(rows.iter().any(|r| {
+        r.change.name == "素材包.zip" && r.change.delta_bytes == Some((3 * gib).to_string())
+    }));
+
+    click_at(&mut ctx, &mut surface, &mut app, (125., 438.));
+    step(&mut app, None, "");
+    assert!(app.history.open(1));
+    app.toggle_history(6);
+    step(&mut app, None, "history-files");
+    let rows = &app.history.rows;
+    assert_eq!(rows[2].depth, 2);
+    assert_eq!(rows[2].change.name, "工程.psd");
+    assert_eq!(rows[2].change.delta_bytes, Some((10 * gib).to_string()));
+    assert!(!rows[2].change.is_directory());
+    assert_eq!(rows[7].change.name, rows[2].change.name);
+    assert_ne!(rows[7].change.key, rows[2].change.key);
+
+    app.toggle_history(0);
+    assert_eq!(app.history.rows.len(), roots + 1);
+    assert!(!app.history.open(0) && app.history.open(1));
+    assert_eq!(app.history.rows[2].change.delta_bytes, Some((6 * gib).to_string()));
 }
 
 fn sample_rule() -> dir_lens::settings::CustomRule {
@@ -730,20 +806,7 @@ fn categories_rules_and_dpi() {
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     ctx.frame(&mut surface, &mut app);
-    let mut click = |app: &mut Lens, pos| {
-        // 表单变化会改变按钮的可用状态，先让命中测试使用最新布局。
-        ctx.input.pointer = Some(pos);
-        ctx.frame(&mut surface, app);
-        ctx.input.pointer = Some(pos);
-        ctx.input.pressed = true;
-        ctx.input.down = true;
-        ctx.frame(&mut surface, app);
-        ctx.input.pointer = Some(pos);
-        ctx.input.down = false;
-        ctx.input.released = true;
-        ctx.frame(&mut surface, app);
-        ctx.frame(&mut surface, app);
-    };
+    let mut click = |app: &mut Lens, pos| click_at(&mut ctx, &mut surface, app, pos);
     let generation = app.tree_gen;
     app.search = "未提交的搜索".into();
     click(&mut app, (1370., 27.));

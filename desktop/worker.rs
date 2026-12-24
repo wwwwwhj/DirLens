@@ -41,6 +41,7 @@ pub enum Work {
     Large,
     Software,
     Compare(growth::SnapshotRef, growth::SnapshotRef, String),
+    Breakdown(growth::SnapshotRef, growth::SnapshotRef, growth::Change),
     Refresh(u64, String, Option<i64>, Filter),
     Page(u64, Load, Filter),
     Start(Task, String),
@@ -72,6 +73,7 @@ pub enum Event {
     Software(Box<crate::catalog::CatalogView>),
     PathTrend(String, Vec<(String, Option<String>)>),
     Compared(growth::Comparison),
+    Breakdown(growth::Breakdown),
     Connection(ProviderStatus, Vec<DriveInfo>, Option<PathBuf>, bool),
     Probe(ProviderStatus),
     ClientProgress(u8),
@@ -288,6 +290,10 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                 Work::Compare(before, after, search) => Event::Compared(
                     svc.db
                         .read(move |conn| growth::search_changes(conn, before, after, &search))?,
+                ),
+                Work::Breakdown(before, after, parent) => Event::Breakdown(
+                    svc.db
+                        .read(move |conn| growth::breakdown(conn, before, after, parent))?,
                 ),
                 Work::Map(parent) => {
                     let s = current()?;

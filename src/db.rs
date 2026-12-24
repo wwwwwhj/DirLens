@@ -1917,7 +1917,7 @@ pub struct Page {
     pub next: Option<Cursor>,
 }
 
-fn native(conn: &Connection, id: i64, node: i64) -> Result<Vec<u8>> {
+pub(crate) fn native(conn: &Connection, id: i64, node: i64) -> Result<Vec<u8>> {
     files::bind(conn, id)?;
     conn.query_row(
         "SELECT native FROM directory WHERE id=?1 AND snapshot=?2",
@@ -3610,6 +3610,18 @@ mod size_tests {
         );
         // Suite +700、Suite-Backup +130、Detached -40、Compensated +100。
         assert_eq!(comparison.directory_net_bytes.as_deref(), Some("890"));
+        let appeared = crate::growth::breakdown(
+            &conn,
+            snapshot_ref(&before),
+            snapshot_ref(&after),
+            comparison.visible_once[0].clone(),
+        )
+        .unwrap();
+        assert!(!appeared.files_complete);
+        assert_eq!(appeared.rows.len(), 1);
+        assert_eq!(appeared.rows[0].name, "Nested");
+        assert_eq!(appeared.rows[0].state, "only_after");
+        assert_eq!(appeared.rows[0].delta_bytes, None);
         let pairs = |rows: &[crate::growth::Change]| {
             rows.iter()
                 .map(|row| (row.name.to_lowercase(), row.delta_bytes.clone()))
@@ -5706,7 +5718,21 @@ mod tests {
             });
             rows[3].evidence = shared.clone();
             rows[4].evidence = shared;
+            let file_size = if expected == old { 10 } else { 30 };
+            rows[2].bytes = Some(22 + file_size);
             assert_eq!(stage.append(rows)?, 4);
+            let targets = stage.rollup_targets()?;
+            let parent = targets
+                .find_exact(Path::new(r"C:\keep"), &mut String::new())
+                .unwrap();
+            stage.append_files(&[StoredFile {
+                parent_id: Some(targets.node_id(parent)),
+                name: "cache.bin".into(),
+                bytes: Some(file_size),
+                modified: None,
+                attrs: None,
+            }])?;
+            stage.mark_files_complete(true);
             assert_eq!(stage.append(batch(&[r"C:\keep", r"C:\late"])?)?, 0);
             assert_eq!(snapshot(conn, id)?.count, 1);
             assert!(snapshot(conn, expected)?.current);
@@ -5778,14 +5804,14 @@ mod tests {
                 .sum::<u32>(),
             5
         );
-        let reference = |s: Snapshot| crate::growth::SnapshotRef {
+        let reference = |s: &Snapshot| crate::growth::SnapshotRef {
             id: s.id,
             revision: s.revision,
         };
         crate::growth::compare(
             &reader,
-            reference(snapshot(&reader, old)?),
-            reference(current),
+            reference(&snapshot(&reader, old)?),
+            reference(&current),
         )?;
         drop(reader);
 
@@ -5811,7 +5837,16 @@ mod tests {
         let earlier = snapshot(&conn, id)?;
         let latest = snapshot(&conn, second)?;
         assert!(node(&conn, id, keep.id)?.saved.unwrap().needs_confirmation);
-        crate::growth::compare(&conn, reference(earlier), reference(latest))?;
+        let comparison = crate::growth::compare(&conn, reference(&earlier), reference(&latest))?;
+        let detail = crate::growth::breakdown(
+            &conn,
+            reference(&earlier),
+            reference(&latest),
+            comparison.directory_growth[0].clone(),
+        )?;
+        assert_eq!(detail.rows.len(), 1);
+        assert_eq!(detail.rows[0].name, "cache.bin");
+        assert_eq!(detail.rows[0].delta_bytes.as_deref(), Some("20"));
         files::release(&conn)?;
         let abandoned = begin(&mut conn, scope, SOURCE, true, false, None)?;
         insert(&mut conn, abandoned, batch(&[r"C:\test"])?)?;

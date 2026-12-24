@@ -3,9 +3,9 @@ use crate::{
     theme::{self, Palette},
     zh::*,
 };
-use cpui::Ui;
+use cpui::{IconName as Icon, Ui};
 use dir_lens::{
-    growth::{Comparison, SnapshotRef},
+    growth::{Breakdown, Change, Comparison, SnapshotRef},
     model::Snapshot,
     settings::Unit,
 };
@@ -16,6 +16,10 @@ pub struct History {
     pub manage: bool,
     pub snapshots: Vec<Snapshot>,
     pub result: Option<Comparison>,
+    pub(super) rows: Vec<HistoryRow>,
+    pub(super) loading: Option<usize>,
+    reveal: Option<usize>,
+    missing_files: bool,
     before: i64,
     after: i64,
     group: u8,
@@ -24,6 +28,12 @@ pub struct History {
     pub(super) trend: bool,
     pub(super) map: bool,
 }
+pub(super) struct HistoryRow {
+    pub change: Change,
+    pub depth: usize,
+    pub empty: bool,
+}
+
 fn compatible(a: &Snapshot, b: &Snapshot) -> bool {
     a.id < b.id && a.volume_id == b.volume_id && a.source == b.source && a.scope == b.scope
 }
@@ -56,6 +66,18 @@ fn delta(value: Option<i128>, u: &Unit) -> String {
         },
     )
 }
+fn change_label(row: &Change, u: &Unit) -> (Option<i128>, String) {
+    let n = row.delta_bytes.as_ref().and_then(|v| v.parse().ok());
+    let label = match row.state {
+        "only_after" => "仅后次可见".into(),
+        "only_before" => "仅前次可见".into(),
+        "different_basis" => "口径不同".into(),
+        "missing_size" => "大小缺失".into(),
+        "ambiguous" => "名称不唯一".into(),
+        _ => delta(n, u),
+    };
+    (n, label)
+}
 impl History {
     pub fn set(&mut self, mut all: Vec<Snapshot>) {
         self.all = all.clone();
@@ -79,7 +101,14 @@ impl History {
                     .any(|b| b.id == self.after && compatible(a, b))
             })
             .map_or(0, |s| s.id);
+        self.reset_result();
+    }
+    fn reset_result(&mut self) {
         self.result = None;
+        self.rows.clear();
+        self.loading = None;
+        self.reveal = None;
+        self.missing_files = false;
     }
     pub fn revise(&mut self, s: &Snapshot) {
         if let Some(old) = self.snapshots.iter_mut().find(|v| v.id == s.id) {
@@ -88,7 +117,7 @@ impl History {
         if let Some(old) = self.all.iter_mut().find(|old| old.id == s.id) {
             *old = s.clone();
         }
-        self.result = None;
+        self.reset_result();
     }
     pub fn accept(&mut self, r: Comparison) {
         // 复用原版的序列化字段，覆盖计数在共享后端中是私有的。
@@ -111,14 +140,61 @@ impl History {
         .collect::<Vec<_>>()
         .join("     ·     ");
         self.result = Some(r);
+        self.show_group();
     }
-}
-
-impl Lens {
-    pub fn compare(&mut self) {
-        let h = &mut self.history;
+    fn roots(&self) -> &[Change] {
+        let Some(r) = &self.result else { return &[] };
+        match self.group {
+            0 => &r.directory_growth,
+            1 => &r.directory_decline,
+            2 => &r.visible_once,
+            3 => &r.software_growth,
+            _ => &r.software_decline,
+        }
+    }
+    fn show_group(&mut self) {
+        self.rows = self
+            .roots()
+            .iter()
+            .cloned()
+            .map(|change| HistoryRow {
+                change,
+                depth: 0,
+                empty: false,
+            })
+            .collect();
+        self.reveal = Some(0);
+        self.loading = None;
+    }
+    pub(super) fn open(&self, i: usize) -> bool {
+        self.rows
+            .get(i + 1)
+            .is_some_and(|next| next.depth > self.rows[i].depth)
+    }
+    pub(super) fn expand(&mut self, detail: Breakdown) {
+        let Some(i) = self.loading.take() else { return };
+        let Some(parent) = self.rows.get_mut(i) else {
+            return;
+        };
+        if parent.change.key != detail.parent.key {
+            return;
+        }
+        self.missing_files = !detail.files_complete;
+        parent.empty = detail.rows.is_empty();
+        let depth = parent.depth + 1;
+        self.reveal = Some(if parent.empty { i } else { i + 1 });
+        self.rows.splice(
+            i + 1..i + 1,
+            detail.rows.into_iter().map(|change| HistoryRow {
+                change,
+                depth,
+                empty: false,
+            }),
+        );
+    }
+    fn pair(&self) -> Option<(SnapshotRef, SnapshotRef)> {
         let get = |id| {
-            h.snapshots
+            self.snapshots
                 .iter()
                 .find(|s| s.id == id)
                 .map(|s| SnapshotRef {
@@ -126,11 +202,37 @@ impl Lens {
                     revision: s.revision,
                 })
         };
-        if let (Some(a), Some(b)) = (get(h.before), get(h.after)) {
+        get(self.before).zip(get(self.after))
+    }
+}
+
+impl Lens {
+    pub fn compare(&mut self) {
+        let h = &mut self.history;
+        if let Some((a, b)) = h.pair() {
             let term = h.term.trim().to_owned();
-            h.result = None;
+            h.reset_result();
             self.notice.clear();
             self.send(Work::Compare(a, b, term));
+        }
+    }
+    pub(super) fn toggle_history(&mut self, i: usize) {
+        let h = &mut self.history;
+        let Some(row) = h.rows.get(i) else { return };
+        if self.pending || row.empty || !row.change.is_directory() {
+            return;
+        }
+        if h.open(i) {
+            let count = h.rows[i + 1..]
+                .iter()
+                .take_while(|r| r.depth > row.depth)
+                .count();
+            h.rows.drain(i + 1..i + 1 + count);
+        } else if let Some((a, b)) = h.pair() {
+            let parent = row.change.clone();
+            h.loading = Some(i);
+            self.notice.clear();
+            self.send(Work::Breakdown(a, b, parent));
         }
     }
     pub fn history_view(&mut self, ui: &mut Ui<'_>, w: f32) {
@@ -143,6 +245,7 @@ impl Lens {
         let h = &mut self.history;
         let u = &self.prefs.unit;
         let mut run = false;
+        let mut toggle = None;
         ui.column().fill().bg(p.canvas).p(20).gap(12).children(|ui| {
             ui.row().w_fill().gap(12).children(|ui| {
                 ui.heading("历史快照对比");
@@ -204,7 +307,7 @@ impl Lens {
                 run = true;
                 return;
             }
-            if run || self.pending {
+            if run || (self.pending && h.loading.is_none()) {
                 ui.column()
                     .fill()
                     .bg(p.card)
@@ -267,8 +370,9 @@ impl Lens {
                 }
             });
             ui.text(&h.coverage).text_sm().muted();
+            let mut group = h.group;
             ui.row().w_fill().gap(8).children(|ui| {
-                ui.segmented(&mut h.group).children(|g| {
+                ui.segmented(&mut group).children(|g| {
                     g.item(0, "目录增长");
                     g.item(1, "目录减少");
                     g.item(2, "仅一次可见");
@@ -291,24 +395,31 @@ impl Lens {
                     .collect();
                 crate::charts::trend(ui, &points, u, &mut self.scroll);
             }
-            let rows = match h.group {
-                0 => &r.directory_growth,
-                1 => &r.directory_decline,
-                2 => &r.visible_once,
-                3 => &r.software_growth,
-                _ => &r.software_decline,
-            };
+            if group != h.group {
+                h.group = group;
+                h.show_group();
+            }
             if h.map && h.group != 2 {
-                let items: Vec<_> = rows
-                    .iter()
-                    .map(|v| {
-                        let n = v.delta_bytes.as_ref().and_then(|s| s.parse::<i128>().ok());
-                        (v.name.as_str(), n.unwrap_or(0).unsigned_abs() as f64, delta(n, u))
-                    })
-                    .collect();
-                crate::charts::treemap(ui, &items);
+                let roots = h.roots();
+                let items: Vec<_> = roots.iter().map(|v| {
+                    let (n, label) = change_label(v, u);
+                    (v.name.as_str(), n.unwrap_or(0).unsigned_abs() as f64, label)
+                }).collect();
+                if let Some(i) = crate::charts::treemap(ui, &items)
+                    && !self.pending && roots[i].is_directory()
+                    && let Some(index) = h.rows.iter().position(|r| r.depth == 0 && r.change.key == roots[i].key)
+                {
+                    h.map = false;
+                    h.reveal = Some(index);
+                    if !h.open(index) {
+                        toggle = Some(index);
+                    }
+                }
                 return;
             }
+            let reveal = h.reveal.take();
+            let rows = &h.rows;
+            let width = (w * 0.15).clamp(96., 128.);
             ui.column()
                 .fill()
                 .rounded(10)
@@ -318,13 +429,13 @@ impl Lens {
                 .p(14)
                 .gap(8)
                 .children(|ui| {
-                    ui.row().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().px(6).gap(10).children(|ui| {
                         ui.text(if h.group < 3 { "目录路径" } else { "软件名称" })
                             .text_sm()
                             .w_fill()
                             .muted();
                         for label in ["基准占用", "对比占用", "变化"] {
-                            ui.row().w(128).justify_end().children(|ui| {
+                            ui.row().w(width).justify_end().children(|ui| {
                                 ui.text(label).text_sm().muted();
                             });
                         }
@@ -339,9 +450,13 @@ impl Lens {
                             .row_height(42.)
                             .fill()
                             .scroll_smooth()
-                            .row_key(|i| &rows[i].key)
+                            .row_key(|i| &rows[i].change.key)
                             .show(|ui, i| {
-                                let row = &rows[i];
+                                let item = &rows[i];
+                                let row = &item.change;
+                                let expanded = h.open(i);
+                                let loading = h.loading == Some(i);
+                                let can_toggle = row.is_directory() && !item.empty && !self.pending;
                                 let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
                                 ui.row()
                                     .fill()
@@ -351,29 +466,58 @@ impl Lens {
                                     .hover(|s| s.bg(bg.mix(t.accent, 0.06)))
                                     .gap(10)
                                     .children(|ui| {
-                                        ui.text(&row.name)
-                                            .w_fill()
-                                            .truncate()
-                                            .tooltip(&row.name)
-                                            .selectable();
-                                        ui.row().w(128).justify_end().children(|ui| {
+                                        let (clicked, name) = ui.row().w_fill().h_fill().gap(6).children_with_response(|ui| {
+                                            let mut clicked = false;
+                                            if h.group < 3 {
+                                                theme::tree_guides(ui, item.depth, w, &p);
+                                                if loading {
+                                                    ui.row().w(24).center().children(|ui| { ui.spinner(); });
+                                                } else if row.is_directory() && !item.empty {
+                                                    let action = if expanded { "收起" } else { "展开" };
+                                                    clicked = ui.button(format!("{action} {}", row.name))
+                                                        .icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight })
+                                                        .icon_only().small().ghost().tooltip(action).disabled(self.pending).clicked();
+                                                } else {
+                                                    ui.row().w(24).children(|_| {});
+                                                }
+                                                ui.icon(if expanded {
+                                                    Icon::FolderOpen
+                                                } else if row.is_directory() {
+                                                    Icon::Folder
+                                                } else {
+                                                    Icon::FileText
+                                                }).size(16).text_color(if row.is_directory() { p.accent_fg } else { t.muted_foreground });
+                                            }
+                                            let text = ui.text(&row.name).w_fill().truncate();
+                                            if can_toggle {
+                                                text.when(expanded, |s| s.font_medium());
+                                            } else {
+                                                text.selectable();
+                                            }
+                                            if item.empty {
+                                                ui.text("无可显示的子项变化").text_sm().muted();
+                                            }
+                                            clicked
+                                        });
+                                        ui.tooltip(&name, &row.name);
+                                        if can_toggle && name.hovered() {
+                                            ui.set_cursor(cpui::CursorIcon::Pointer);
+                                        }
+                                        if can_toggle && (clicked || name.clicked()) {
+                                            toggle = Some(i);
+                                        }
+                                        ui.row().w(width).justify_end().children(|ui| {
                                             ui.text(amount(row.before_bytes.as_deref(), u))
                                                 .tabular_nums(true)
                                                 .muted();
                                         });
-                                        ui.row().w(128).justify_end().children(|ui| {
+                                        ui.row().w(width).justify_end().children(|ui| {
                                             ui.text(amount(row.after_bytes.as_deref(), u))
                                                 .tabular_nums(true);
                                         });
-                                        let n: Option<i128> =
-                                            row.delta_bytes.as_ref().and_then(|v| v.parse().ok());
-                                        let label = match row.state {
-                                            "only_after" => "仅后次可见".into(),
-                                            "only_before" => "仅前次可见".into(),
-                                            _ => delta(n, u),
-                                        };
-                                        ui.row().w(128).justify_end().children(|ui| {
-                                            if matches!(row.state, "only_after" | "only_before") {
+                                        let (n, label) = change_label(row, u);
+                                        ui.row().w(width).justify_end().children(|ui| {
+                                            if row.state != "compared" {
                                                 theme::pill(ui, label, p.neutral);
                                             } else {
                                                 ui.text(label)
@@ -390,15 +534,25 @@ impl Lens {
                                         });
                                     });
                             });
+                        if let Some(index) = reveal {
+                            ui.scroll_to_row(&area, index);
+                        }
                         self.scroll.track(area);
                     }
                 });
-            ui.text("每组最多显示 50 项。搜索只筛选排行，净变化按可比目录去重计算。仅一次可见可能源于索引变化。")
-                .text_sm()
-                .muted();
+            ui.text(if h.group >= 3 {
+                "每组最多显示 50 项。搜索只筛选排行，净变化按可比目录去重计算。"
+            } else if h.missing_files {
+                "快照缺少完整文件清单，只能对比子目录。父目录已包含子目录占用。"
+            } else {
+                "点击目录展开变化明细。每组最多显示 50 个顶层目录，父目录已包含子项占用。仅一次可见可能源于索引变化。"
+            }).text_sm().muted();
         });
         if run && !self.pending {
             self.compare();
+        } else if let Some(i) = toggle {
+            self.toggle_history(i);
+            ui.request_repaint();
         }
     }
 }

@@ -406,6 +406,10 @@ impl Lens {
                 self.pending = false;
                 self.history.accept(c);
             }
+            Event::Breakdown(detail) => {
+                self.pending = false;
+                self.history.expand(detail);
+            }
             Event::Map(p) => {
                 self.pending = false;
                 self.space.map = Some(p);
@@ -559,6 +563,7 @@ impl Lens {
             }
             Event::Error(e) => {
                 self.pending = false;
+                self.history.loading = None;
                 self.expanding.clear();
                 self.notify(e.to_string(), Tone::Danger);
             }

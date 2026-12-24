@@ -1,6 +1,6 @@
 use crate::{
     db,
-    model::{Error, Result},
+    model::{Error, Result, Snapshot},
     software::decode,
 };
 use rusqlite::{Connection, Rows};
@@ -42,7 +42,7 @@ pub struct Comparison {
     pub coverage: Coverage,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
     pub key: String,
@@ -51,9 +51,27 @@ pub struct Change {
     pub after_bytes: Option<String>,
     pub delta_bytes: Option<String>,
     pub state: &'static str,
+    #[serde(skip)]
+    directory: Option<DirectoryPair>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryPair {
+    before: Option<i64>,
+    after: Option<i64>,
+}
+
+pub struct Breakdown {
+    pub parent: Change,
+    pub rows: Vec<Change>,
+    pub files_complete: bool,
 }
 
 impl Change {
+    pub fn is_directory(&self) -> bool {
+        self.directory.is_some()
+    }
+
     fn new(
         key: String,
         name: String,
@@ -64,10 +82,12 @@ impl Change {
         Self {
             key,
             name,
+            directory: None,
             before_bytes: before.map(|n| n.to_string()),
             after_bytes: after.map(|n| n.to_string()),
             delta_bytes: before
                 .zip(after)
+                .filter(|_| state == "compared")
                 .map(|(a, b)| (b as i128 - a as i128).to_string()),
             state,
         }
@@ -266,7 +286,7 @@ fn same_owner(left: Option<&Owner>, right: Option<&Owner>) -> bool {
 struct Finding {
     // 两份输入已经按路径归并，序号可以打破同大小的平局，无需复制全部路径。
     order: u32,
-    node: i64,
+    nodes: DirectoryPair,
     before: Option<u64>,
     after: Option<u64>,
     magnitude: Option<u64>,
@@ -296,8 +316,13 @@ fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec
         batch.sort_unstable_by(compare);
         for row in batch.iter() {
             use std::ops::Bound::{Included, Unbounded};
+            let node = row
+                .nodes
+                .after
+                .or(row.nodes.before)
+                .expect("ranked directory");
             let (value, path): (Vec<u8>, String) =
-                native.query_row([row.node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                native.query_row([node], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let selected = selected.entry(row.state).or_default();
             // Selected subtrees are disjoint. In path order only the adjacent entries can overlap.
             if selected
@@ -311,13 +336,15 @@ fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec
             {
                 continue;
             }
-            result.push(Change::new(
-                row.node.to_string(),
+            let mut change = Change::new(
+                node.to_string(),
                 db::display_limit(decode(&value).to_string_lossy().into_owned()),
                 row.before.map(u128::from),
                 row.after.map(u128::from),
                 row.state,
-            ));
+            );
+            change.directory = Some(row.nodes);
+            result.push(change);
             selected.insert(path);
             if result.len() == LIMIT {
                 break;
@@ -331,18 +358,11 @@ pub fn compare(conn: &Connection, before: SnapshotRef, after: SnapshotRef) -> Re
     search_changes(conn, before, after, "")
 }
 
-pub fn search_changes(
+fn checked_pair(
     conn: &Connection,
     before: SnapshotRef,
     after: SnapshotRef,
-    search: &str,
-) -> Result<Comparison> {
-    if search.encode_utf16().count() > 256 {
-        return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
-    }
-    let trimmed = search.trim().to_lowercase();
-    let name_search = trimmed.as_str();
-    let search = trimmed.replace('/', "\\");
+) -> Result<(Snapshot, Snapshot)> {
     let old = db::snapshot(conn, before.id)?;
     let new = db::snapshot(conn, after.id)?;
     if old.revision != before.revision || new.revision != after.revision {
@@ -369,6 +389,22 @@ pub fn search_changes(
             "两份快照的采集来源不同，无法对比",
         ));
     }
+    Ok((old, new))
+}
+
+pub fn search_changes(
+    conn: &Connection,
+    before: SnapshotRef,
+    after: SnapshotRef,
+    search: &str,
+) -> Result<Comparison> {
+    if search.encode_utf16().count() > 256 {
+        return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
+    }
+    let trimmed = search.trim().to_lowercase();
+    let name_search = trimmed.as_str();
+    let search = trimmed.replace('/', "\\");
+    let (old, new) = checked_pair(conn, before, after)?;
 
     // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
     db::prepare_owners(conn, &old)?;
@@ -464,7 +500,10 @@ pub fn search_changes(
                         let rows = if delta > 0 { &mut growth } else { &mut decline };
                         rows.push(Finding {
                             order: rows.len() as u32,
-                            node: later.id,
+                            nodes: DirectoryPair {
+                                before: Some(prior.id),
+                                after: Some(later.id),
+                            },
                             before: prior.bytes,
                             after: later.bytes,
                             magnitude: Some(delta.unsigned_abs() as u64),
@@ -493,7 +532,10 @@ pub fn search_changes(
                 }
                 once.push(Finding {
                     order: once.len() as u32,
-                    node: entry.id,
+                    nodes: DirectoryPair {
+                        before: (!is_after).then_some(entry.id),
+                        after: is_after.then_some(entry.id),
+                    },
                     before: if is_after { None } else { entry.bytes },
                     after: if is_after { entry.bytes } else { None },
                     magnitude: entry.bytes,
@@ -515,6 +557,107 @@ pub fn search_changes(
         software_growth,
         software_decline,
         coverage,
+    })
+}
+
+pub fn breakdown(
+    conn: &Connection,
+    before: SnapshotRef,
+    after: SnapshotRef,
+    mut parent: Change,
+) -> Result<Breakdown> {
+    struct Child {
+        node: Option<i64>,
+        bytes: Option<u64>,
+        indexed: bool,
+    }
+    #[derive(Default)]
+    struct Pair {
+        name: String,
+        sides: [Option<Child>; 2],
+        ambiguous: bool,
+    }
+
+    let (old, new) = checked_pair(conn, before, after)?;
+    let nodes = parent
+        .directory
+        .ok_or_else(|| Error::new("node_missing", "请选择可对比的目录"))?;
+    let files_complete = db::has_files(conn, old.id)? && db::has_files(conn, new.id)?;
+    let parent_id = nodes.after.or(nodes.before).expect("directory has a node");
+    let mut sql =
+        "SELECT id,name,CASE WHEN size_state<>'partial' THEN bytes END,size_state='indexed'
+                   FROM directory WHERE snapshot=?1 AND parent_id=?2"
+            .to_owned();
+    if files_complete {
+        sql.push_str(
+            " UNION ALL SELECT NULL,name,bytes,1 FROM file WHERE snapshot=?1 AND parent_id=?2",
+        );
+    }
+    let mut children = BTreeMap::<(bool, String), Pair>::new();
+    for (side, (snapshot, node)) in [(old.id, nodes.before), (new.id, nodes.after)]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(node) = node else { continue };
+        // native 校验节点归属并绑定对应快照，避免拿当前磁盘的文件解释历史变化。
+        parent.name = decode(&db::native(conn, snapshot, node)?)
+            .to_string_lossy()
+            .into_owned();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([snapshot, node])?;
+        while let Some(row) = rows.next()? {
+            let child = Child {
+                node: row.get(0)?,
+                bytes: row.get(2)?,
+                indexed: row.get(3)?,
+            };
+            let name: String = row.get(1)?;
+            let pair = children
+                .entry((child.node.is_some(), name.to_lowercase()))
+                .or_default();
+            pair.name = name;
+            pair.ambiguous |= pair.sides[side].replace(child).is_some();
+        }
+    }
+
+    let mut changes = Vec::new();
+    for ((directory, key), pair) in children {
+        let [a, b] = &pair.sides;
+        let before = a.as_ref().and_then(|v| v.bytes);
+        let after = b.as_ref().and_then(|v| v.bytes);
+        let (state, magnitude) = match (a, b, before, after) {
+            _ if pair.ambiguous => ("ambiguous", None),
+            (None, ..) => ("only_after", after),
+            (_, None, ..) => ("only_before", before),
+            (Some(a), Some(b), Some(_), Some(_))
+                if directory && (old.size_source != new.size_source || a.indexed != b.indexed) =>
+            {
+                ("different_basis", None)
+            }
+            (_, _, Some(x), Some(y)) if x == y => continue,
+            (_, _, Some(x), Some(y)) => ("compared", Some(x.abs_diff(y))),
+            _ => ("missing_size", None),
+        };
+        let mut change = Change::new(
+            format!("{parent_id}:{directory}:{key}"),
+            pair.name,
+            before.filter(|_| !pair.ambiguous).map(u128::from),
+            after.filter(|_| !pair.ambiguous).map(u128::from),
+            state,
+        );
+        if directory && !pair.ambiguous {
+            change.directory = Some(DirectoryPair {
+                before: a.as_ref().and_then(|v| v.node),
+                after: b.as_ref().and_then(|v| v.node),
+            });
+        }
+        changes.push((magnitude, change));
+    }
+    changes.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    Ok(Breakdown {
+        parent,
+        rows: changes.into_iter().map(|(_, row)| row).collect(),
+        files_complete,
     })
 }
 
@@ -543,7 +686,10 @@ mod tests {
                 let bytes = (3 * LIMIT - i) as u64;
                 Finding {
                     order: i as u32,
-                    node: i as i64,
+                    nodes: DirectoryPair {
+                        before: None,
+                        after: Some(i as i64),
+                    },
                     before: Some(0),
                     after: Some(bytes),
                     magnitude: Some(bytes),

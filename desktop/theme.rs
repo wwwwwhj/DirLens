@@ -375,6 +375,19 @@ pub fn meter_bar(
     });
 }
 
+pub fn tree_guides(ui: &mut Ui<'_>, depth: usize, width: f32, p: &Palette) {
+    let indent = (depth * 18).min((width * 0.15) as usize);
+    if indent > 0 {
+        ui.row().w(indent as f32).h_fill().gap(0).overflow_hidden().children(|ui| {
+            for _ in 0..indent / 18 {
+                ui.row().w(18).h_fill().pl(10).children(|ui| {
+                    ui.row().w(1).h_fill().bg(p.guide).children(|_| {});
+                });
+            }
+        });
+    }
+}
+
 /// 平滑旋转的展开/收起折线箭头。
 pub fn animated_chevron(ui: &mut Ui<'_>, key: impl Hash, open: bool, color: Color) {
     let turn = ui.animate_with(("chev", key), if open { 1.0 } else { 0.0 }, motion_fast());
