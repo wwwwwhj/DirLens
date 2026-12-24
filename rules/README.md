@@ -5,6 +5,7 @@
 | 规则模式 | 匹配方式 |
 | --- | --- |
 | `exact` | 匹配根变量下的完整路径。`file: true` 指定文件规则。 |
+| `reparse_point` | 精确匹配目录路径，且该目录的索引属性必须含重解析点标记。只保护入口，不继承到子项，也不解析链接目标。 |
 | `wildcard` | `*` 匹配恰好一个完整路径组件。例如 `Packages/*/TempState`。 |
 | `prefix` | 在整个子树提供归属和基础上下文。直接清理意见只适用于命中的具体路径。 |
 | `explain_subtree` | 给匹配目录及其后代提供用途与管理指引。`*` 匹配一个完整路径组件。仅允许说明或保护，不授权清理。 |
@@ -16,6 +17,101 @@
 分类汇总统计快照内的目录。字节估算仅纳入已明确处理方式的垃圾、缓存、日志和临时数据候选，排除包含已索引保护项的候选，父候选已入选时跳过后代。未知大小另计，字节值为已知顶层候选的递归逻辑大小合计。索引缺项、硬链接、压缩和云占位符都可能造成实际释放空间与估算相差。迁移 v2 快照保留历史归因，新增分类以 `unknown` 表示，重新采集才应用当前规则。
 
 来源以 Microsoft Learn、Microsoft Support 和软件官方文档、官方代码库为主。360 安全卫士和浏览器产品页面用于核对产品归属；Winapp2 与 BleachBit 的上游仓库提供跨版本路径线索。产品首页及通用文档有时只确认产品或功能，路径仍按常见布局处理。中文作用、删除影响与保留条件独立撰写，链接不代表来源项目认可本项目的分类。内置与自定义规则仅用于解释和提供维护建议，应用不会对被分析的文件执行清理。
+
+### 2026.12.24.8 · 企业办公、360 组件、Windows 应用包和第三方软件
+
+新增 259 条规则，总计 1,718 条。其中 195 条保护资料或程序，64 条只说明用途。另改写 3 条旧说明，未增加清理候选。按现有快照的逻辑大小逐级核对，新增匹配最深到 `AppData` 下第 10 级。遇到重解析点停止。版本、账号、项目及重复资源分组沿用上层说明。
+
+- **iTransfar 和钉钉**。在两个客户端的账号分组中都观察到 `dingtalk.db`、`members.db`、`calendar_v2.db` 等文件，工作台应用、下载包和展开目录也吻合。结合[专属钉钉说明](https://help.aliyun.com/zh/idaas/eiam/user-guide/dedicated-dingtalk-sso)判断布局相似。软件登记没有直接绑定 iTransfar 路径，因此保留归属不确定性。依据[阿里云离线包说明](https://help.aliyun.com/zh/document_detail/159596.html)和同级清单解释 `EAppFiles`，不可单凭 .amr 扩展名判断语音内容。账号位置只匹配一层，未读取数据库或日志正文。
+- **360 浏览器组件**。`secoresdk/360se6/Application` 和 `greencore/softmgr/secore/Chrome-bin` 都有浏览器程序库、安装程序及界面资源，入口分别是 `360secore.exe` 和 `360greencore.exe`。结合 [360 社区对运行组件的答复](https://bbs.360.cn/thread-16186499-1-1.html)及[软件管家对内核依赖的说明](https://bbs.360.cn/forum.php?mod=viewthread&tid=16190217)解释对应分支。只在具体程序路径标注组件归属。没有确认哪款产品安装了它们，也不能推断两个版本可以互换。
+- **Windows 应用包**。对 16 个包使用完整包系列名称，区分[记事本未保存的标签页](https://blogs.windows.com/windows-insider/2023/08/31/new-updates-for-snipping-tool-and-notepad-for-windows-insiders/)、[便笺同步状态](https://support.microsoft.com/en-us/windows/apps/stickynotes/where-did-my-sticky-notes-go)、[Clipchamp 媒体副本](https://support.microsoft.com/en-us/clipchamp/why-does-clipchamp-store-temporary-files-on-my-computer)及反馈附件等。`Client.CBS/AppData/CacheStorage` 内有 [.edb 数据库文件](https://learn.microsoft.com/en-us/windows/win32/extensible-storage-engine/extensible-storage-engine-files)，不能套用网页缓存说明。包的通用设置、临时文件和网络缓存仍按原规则处理。
+- **网页资料**。仅在已核对的层级和应用分支解释 [WebView2 用户数据](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/user-data-folder)及独立浏览会话。分别说明网页资源、登录状态、本地存储和离线数据，未把应用标识或工作区编号写成固定路径。通用 WebView2 规则不指定宿主软件。
+- **第三方程序和工作资料**。按[Electron 打包方式](https://www.electronjs.org/docs/latest/tutorial/application-distribution/)区分运行时直接读取的归档和下载包。结合 [VS Code 会话](https://code.visualstudio.com/docs/agents/run/sessions/manage-sessions)、[Photoshop 神经滤镜](https://helpx.adobe.com/photoshop/desktop/effects-filters/neural-filters/neural-filters-faq.html)和索引中可见的文件类型，区分编辑记录、插件资料、模型及可以重新生成的预览资源。程序组件按配套关系保留。未证实用途的目录不按名称猜测删除风险。
+
+### 2026.12.24.7 · 浏览器、开发工具和音视频应用的本机资料
+
+新增 198 条规则，共 1,459 条。其中 152 条保护资料或程序，46 条只解释用途。另修订 14 条旧规则，没有新增清理候选。沿用已有的网页存储、代码索引和编辑器设置说明，只在已核对的产品路径中匹配。
+
+**风险调整**。将 `Microsoft/Office/16.0/Wef` 从低风险、有条件清理改为保护。快照中加载项的 WebView2 资料同时有 Cookie、IndexedDB 和网页缓存。[微软的排障说明](https://learn.microsoft.com/office/dev/add-ins/testing/clear-cache)指出，单删清单可能使所有加载项无法加载。需要重置时先保留工作，按微软的步骤处理。下文旧版分类只作历史记录。
+
+| 分支 | 新增 | 核验依据和适用范围 |
+| --- | ---: | --- |
+| Google | 38 | 按 [Chrome 浏览资料](https://support.google.com/chrome/answer/2392709)和[扩展存储](https://developer.chrome.com/docs/extensions/reference/api/storage)区分扩展程序、设置、网站数据库与会话。浏览资料仅细分核对过的 Default。Android Studio 的索引和插件规则限定在本次核对的 2024.2 目录。 |
+| Microsoft | 47 | 参考 [Edge 浏览资料](https://support.microsoft.com/en-us/edge/view-and-delete-browser-history-in-microsoft-edge)、[WebView2 存储](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/clear-browsing-data)及下文既有 Edge 组件清单核验。另区分 [Word 默认模板](https://support.microsoft.com/en-gb/word/change-the-normal-template-normal-dotm)、[Office 云字体](https://support.microsoft.com/en-us/office/fonts/cloud-fonts-in-office)和 [LLVM-MinGW 编译工具](https://github.com/mstorsjo/llvm-mingw)。不推断模型的具体调用页面。 |
+| pnpm | 10 | 根据 [pnpm 仓库](https://pnpm.io/cli/store)、[共享依赖链接](https://pnpm.io/11.x/global-virtual-store)和[元数据缓存](https://pnpm.io/13.x/cli/cache-prune)，分开说明依赖内容、索引、链接、临时命令及 pnpm 自身的程序。版本目录并存无法证明旧版已停用。 |
+| Devin | 25 | 结合[会话恢复](https://docs.devin.ai/cli/essential-commands)、[SQLite 写入日志](https://www.sqlite.org/wal.html)和既有桌面端核验，区分会话主库、写入日志、共享文件、摘要、编辑器状态备份与内置浏览器。只匹配指定文件，未读取对话内容。 |
+| 抖音直播伴侣 | 25 | 在既有签名核验基础上，结合[直播伴侣功能](https://streamingtool.douyin.com/anonymous)及实际文件类型，区分礼物包中的视频、动效配置、直播源设置和运行组件。`gecko_cache` 下有语音识别和 AI 辅助程序。不能据此推断每个模型对应的具体效果。 |
+| 微信开发者工具 | 32 | 结合[小程序调试说明](https://github.com/TencentCloudBase/skills/blob/main/skills/miniprogram-development/references/devtools-debug-preview.md)与此前核对过的安装器签名和包布局，分开说明更新包、工具代码、基础库、编译结果、编辑器备份和本地调试数据。配置标识只匹配一层，不绑定具体账号。 |
+| CapCut | 21 | 结合 [CapCut 字体说明](https://www.capcut.com/help/material-of-text)、[特效可用性说明](https://www.capcut.com/help/template-unavailable)及此前的本机核验，分别说明草稿、视频、素材库、特效模型、预览缩略图和波形。没有把 CapCut 的布局照搬给 JianyingPro，也不推断草稿是否已经同步。 |
+
+以 `AppData` 的直接子目录为第一级。按快照逻辑大小逐层查看，遇到重解析点停止。新增匹配最深到第 11 级。重复的版本、散列和项目目录沿用上层说明。产品文档用于核对功能，具体路径还依据索引文件名、文件类型及既有核验记录。命中规则不能证明程序在用、资源仍可下载或存在可用备份。
+
+### 2026.12.24.6 · AppData 中的开发工具、网页资料和插件
+
+新增 132 条规则，共 1,261 条。其中 87 条保护资料或程序，45 条只解释用途。另修订 JetBrains 本地插件目录的说明。没有新增清理候选，也没有放宽原有清理条件。
+
+从 `AppData` 的直接子目录算第一级。下面列出的深度是新增规则最深的匹配位置。继续核对下层文件名和类型时，遇到用途相同的内部结构就沿用上层说明。账号、工作区标识和版本分组只在指定位置匹配一层，不根据编号判断新旧副本能否替代。
+
+| 分支 | 新增 | 最深 | 核对结果 |
+| --- | ---: | ---: | --- |
+| JetBrains 的 Local 和 Roaming | 35 | 7 | 对照[代码结构索引](https://plugins.jetbrains.com/docs/intellij/stub-indexes.html)、[索引诊断](https://support.jetbrains.com/hc/en-us/articles/40158208479762-Indexing-diagnostics-101)和[查询控制台](https://www.jetbrains.com/help/datagrip/query-consoles.html)，区分可重建的分析结果、无法补记的诊断报告和用户写的 SQL。Local 的插件目录还出现过程序库和预览图。Roaming 里的插件按实际功能说明，多平台程序随插件一起保护。 |
+| WPS 加载项 | 18 | 11 | [WPS 智能工具箱案例](https://www.wps.cn/learning/room/d/287332)和既有加载记录支持识别插件池。`download.7z` 仅匹配包目录内的同名文件。`listV3` 依据索引中的 `pluginlist.plg`、`ids` 等说明清单用途，不推断具体编号。结合 [CEF 存储说明](https://cef-builds.spotifycdn.com/docs/115.3/structcef__settings__t.html)检查面板资料，`cef/*/cache` 包含网站数据，只有再下一层的 `Cache` 解释为网页资源缓存。 |
+| 微信小程序及企业微信运行组件 | 31 | 10 | 结合[微信小程序接口](https://github.com/wechat-miniprogram/api-typings)、[腾讯 MMKV](https://github.com/Tencent/MMKV)和 [SQLite 写入日志](https://www.sqlite.org/wal.html)，区分用户文件、临时文件、本地状态、基础库和数据库。微信与企业微信的启动接口和运行程序分别匹配。页面包的用途依据索引中的脚本、样式和模板判断，不推断具体小程序或存储内容。 |
+| Codex 应用包的 LocalCache | 48 | 13 | 根据 [Windows 应用包重定向](https://learn.microsoft.com/en-us/windows/uwp/porting/desktop-to-uwp-behind-the-scenes)、[浏览器用户资料](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)和 [Java 语言服务](https://github.com/eclipse-jdtls/eclipse.jdt.ls)，区分命令行程序、桌面日志、分开的浏览会话和工作区元数据。其他程序的 `EBWebView` 只说明 WebView2 用途，不根据所在应用包指定软件归属。 |
+
+文档和上游源码用于核对功能，具体路径还结合快照里的目录结构和文件名。不能由路径确认本地数据已同步、旧组件已停用或故障日志已无用。已有快照保留采集时的归因，使用包含新规则的版本重新采集后才会更新。
+
+### 2026.12.24.5 · AppData 中的应用资料和运行组件
+
+从 `AppData` 的直接子目录 `Local`、`Roaming` 和 `LocalLow` 算第一级，按快照占用逐级核对至第四级，遇到重解析点停止。新增 242 条规则，共 1,129 条。其中 176 条保护资料或程序，66 条只说明用途。另修订 57 条已有规则，未新增清理候选。
+
+- **开发工具**。JetBrains 的索引可以重建，[本地历史](https://www.jetbrains.com/help/idea/local-history.html)却可能保存未提交代码的唯一旧版本。区分 `Local` 下暂存的插件包和 `Roaming` 下实际加载的插件。[WinGet 的便携应用目录](https://github.com/microsoft/winget-cli/blob/master/doc/Settings.md)可以直接存放程序，删除后原有命令可能失效。
+- **Linux 虚拟磁盘**。根据 [WSL 的默认存储位置](https://github.com/microsoft/WSL/blob/d310478aff641972adb83ff36d1e782362de5452/src/windows/common/WslCoreConfig.cpp)和[磁盘说明](https://learn.microsoft.com/en-us/windows/wsl/vhd-size)，保护 `Local/wsl`，仅将 `wsl/*/ext4.vhdx` 文件识别为虚拟磁盘。不能从目录名推断发行版或使用状态。
+- **内置浏览器**。对照 [Chromium 用户资料布局](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)和 [WebView2 用户数据说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/user-data-folder)，区分网页缓存、登录状态和本地网站数据。快照中 `Steam/htmlcache/Default` 含 `History`、`Web Data` 等文件名，故将整个 `htmlcache` 从有条件清理改为保护，并同步修正安装目录下的维护提示。下文旧版分类仅作历史记录。
+- **应用扩展和本地资料**。结合[腾讯产品说明](https://www.tencent.com/Who%20we%20are/)、[WPS 加载项示例](https://www.wps.cn/learning/room/d/248919)、快照中的文件名和既有核验记录，分别说明微信和企业微信的插件、小程序环境、日志及 WPS 加载项。Codex 和 Devin 的运行程序、会话、编辑历史也分开说明。产品文档有时只能证明功能，具体路径还需结合已核对的布局。未将账号、工作区标识或未知应用的同名子目录写成通用规则。
+
+### 2026.12.24.4 · 用户主目录里的应用和开发工具
+
+按 `UserProfile` 下一级至四级目录的实际布局核对，新增 203 条规则，共 887 条。其中 177 条保护资料或程序，26 条只说明用途。另改写 25 条已有说明，保留原匹配条件和风险等级。本批没有新增清理候选。
+
+- **对话和工作成果**。区分 Codex 的[本地历史数据库](https://github.com/openai/codex/blob/968b7400427309832ef8574308d3b51673a34d49/codex-rs/state/src/sqlite.rs)、[独立工作区](https://developers.openai.com/codex/app/worktrees/)、插件和 Windows 沙箱。数据库只匹配已核对的文件名，不把版本号或其他 SQLite 文件一概认作聊天记录。不能根据两种存储位置同时存在推断互为备份。
+- **共享目录**。[Gemini CLI 会话](https://geminicli.com/docs/cli/session-management/)可以在 `.gemini/tmp/*/chats`，而 [Antigravity](https://antigravity.google/docs/hooks/) 把任务记录放在同一主目录的其他分支。对照[会话存储问题报告](https://discuss.ai.google.dev/t/corrupted-conversation-file-causes-silent-chat-failure-history-loss/142054)和快照，只解释对话目录，不假定特定数据库格式。`.agents/skills` 也不绑定单一产品。
+- **插件、依赖和程序**。结合 [Gradle 目录布局](https://docs.gradle.org/current/userguide/directory_layout.html)、[Cargo 用户目录](https://doc.rust-lang.org/cargo/guide/cargo-home.html)、[ZCode 存储说明](https://github.com/zai-org/ZCode/blob/main/docs/settings-storage-management.md)、[DeepSeek Harness 桌面运行环境](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.zh.md)和 [Cline 数据布局](https://docs.cline.bot/getting-started/config)区分下载副本、实际加载的程序、原始会话和索引。已有工具维护建议只适用于原规则指定的路径。
+- **云盘和兼容入口**。`WPSDrive` 的布局来自索引及 [WPS 社区案例](https://bbs.wps.cn/topic/45618)。[WPS 双向同步说明](https://help.wps.cn/c/wps-cloud-service-cjwt/2114603221812502530)仅适用于启用对应同步方式的文件，不代表所有本地删除都会同步。[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) 的新旧入口可能共用资料。快照未解析链接目标，也不能用目录名判断云端状态。
+- **证据范围**。各条的 `source` 有时只说明产品功能，具体位置还参考了快照中程序名、文件类型和目录组合。例如 FFmpeg 的安装路径可自选，QClaw 的子目录只按观察到的 [OpenClaw 布局](https://docs.openclaw.ai/cli/backup)解释。共享的 `tools`、`bin`、`logs` 只识别已核对的子路径。账户编号、项目名、会话标识和本机测试目录不进入规则。版本、哈希或日期分组下的同类内容沿用上层说明。
+
+### 2026.12.24.3 · 用途和删除影响
+
+改写前两批涉及的 121 条规则说明，仍为 684 条。匹配范围、风险等级和清理条件不变。
+
+写说明时，读者应能从前两项判断自己会失去什么。
+
+- `summary` 说明哪个程序在这里存什么、平时做什么操作会用到它。避免只重复目录名或分类。
+- `impact` 说明删除后具体会发生什么，哪些内容能自动重建、需要重新下载或登录，哪些只能从备份恢复。遇到链接，区分移除入口和删除目标文件的后果。
+- `precondition` 写明操作前要核对什么。无法确认的用途或恢复方式应说明不确定之处，不能仅凭目录名断言可以删除。
+
+### 2026.12.24.2 · 用户主目录下的共享数据
+
+新增 67 条内置规则，共 684 条。其中 55 条保护资料和运行依赖，12 条只解释用途。本批没有新增清理候选。以下路径都相对于 `UserProfile`。
+
+- `.cache`、`.config`、`.local`、`.local/share` 和 `.local/state` 只匹配目录本身。说明参考 [XDG 目录规范](https://specifications.freedesktop.org/basedir/)，具体应用可能采用其他布局。未读取环境变量指向的目录。原有模型、容器、Claude Code 版本等子规则继续独立生效。
+- `.cache/codex-runtimes` 的路径依据来自[之前核验的运行清单](verified-ai-and-size-windows-0.7.0.json)和已发布快照中的依赖布局。[产品说明](https://openai.com/index/introducing-the-codex-app/)仅确认产品背景。区分主运行包、原生工具、Node.js、Python、插件、备份与语言服务，不推断当前版本。只在 `.cache/pkg` 父目录说明 [pkg 原生模块落盘机制](https://github.com/yao-pkg/pkg/blob/v6.3.0/prelude/bootstrap.js)，不把散列目录名绑定到某个应用。
+- [Magpie 文件布局](https://github.com/yetone/magpie/blob/main/docs/reference.md#files)区分两处目录。配置根下有[会话切换前的副本](https://github.com/yetone/magpie/blob/main/internal/sessions/codex_provider.go)、[自动备份与导入前备份](https://github.com/yetone/magpie/blob/main/docs/subsystems/sync-backup.md)、路由和调用统计。缓存根下单独识别 Bun、安装缓存、宿主脚本、模型列表及部分解析结果。版本化路径只匹配已核对的格式。
+- OpenCode 的工具入口在 [v1.0.210](https://github.com/anomalyco/opencode/blob/v1.0.210/packages/opencode/src/global/index.ts) 和 [v1.3.0](https://github.com/anomalyco/opencode/blob/v1.3.0/packages/opencode/src/global/index.ts) 分别使用数据根与缓存根下的 bin。RubyGems 的[旧版规格缓存](https://github.com/ruby/rubygems/blob/v3.4.20/lib/rubygems/defaults.rb)和[用户安装、签名材料](https://github.com/ruby/rubygems/blob/master/lib/rubygems/defaults.rb)也分开说明。文件路径仅在文件匹配时生效。
+- [gdown](https://github.com/wkentaro/gdown/blob/main/gdown/download.py) 可在缓存根下保存 Cookie。[Claude Code 更新记录](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21277)说明了下载暂存区的用途。`vscode-ripgrep` 对照 [get-ripgrep 0.0.3](https://www.npmjs.com/package/@joshua.litt/get-ripgrep/v/0.0.3) 的 `dist/downloadRipGrep.js`，不推定 VS Code 是唯一使用者。
+
+### 2026.12.24.1 · Windows 用户目录与凭据
+
+本版新增 53 条规则，共 617 条。另沿用 `win-app-package-local` 的 ID，将应用包的 `LocalCache` 从疑似垃圾改为保护。没有新增清理候选。
+
+- 使用 [Windows 已知文件夹](https://learn.microsoft.com/windows/win32/shell/knownfolderid) 解析联系人、收藏夹、链接、游戏存档、保存的搜索、用户程序、网络和打印机快捷方式、最近项目、发送到、开始菜单及模板。用户配置文件和 `AppData` 只说明父目录，子目录仍独立匹配。
+- 兼容入口限定在 `UserProfile`、`Documents` 或 `LocalAppData` 下，区分中英文开始菜单名称。仅名称相同、属性缺失或只有离线属性均不命中。单独使用 CLI `explain` 时没有索引属性，请用 `analyze` 查看快照归因。[Windows 兼容链接](https://learn.microsoft.com/windows/win32/vss/junction-points)和[重解析点](https://learn.microsoft.com/windows/win32/fileio/reparse-points)说明了为何不能凭该标记断定实际目标。
+- [应用包数据](https://learn.microsoft.com/windows/uwp/get-started/fileio-learning-track)区分 `LocalState` 和 `LocalCache`。不参与备份的数据也可能包含唯一副本。保留更深层应用专属规则。
+- 凭据保护覆盖 SSH、Kubernetes、AWS、Azure、GnuPG、Docker 上下文、可能的 Tauri 签名材料和[本项目默认签名目录](../scripts/release.ps1)。Windows 下分别说明[用户凭据与保护目录](https://learn.microsoft.com/en-us/fslogix/tutorial-configure-profile-containers)、[密钥存储](https://learn.microsoft.com/windows/win32/seccng/key-storage-and-retrieval)、证书、保管库及登录状态。路径仅提供用途线索，不确认存在密钥、账户、有效会话或备份。
+
+规则随程序编译。使用包含本版规则的程序重新识别当前完整快照或重新采集后，已保存的解释才会更新。
+
+### 早期规则版本
 
 规则版 `2026.12.21.1` 将会改变状态的命令从维护前提中移出，仅在选中目录、核对规则和运行状态后展示。旧快照保留原解释，可通过重新识别应用新规则。
 

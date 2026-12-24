@@ -374,11 +374,8 @@ impl Lens {
                                         .w_fill()
                                         .truncate()
                                         .tooltip(&d.path);
-                                    ui.text(&d.attribution.classification.summary)
-                                        .text_sm()
-                                        .w_fill()
-                                        .truncate()
-                                        .muted();
+                                    let c = &d.attribution.classification;
+                                    theme::rule_preview(ui, &c.summary, &c.impact);
                                     ui.row().gap(8).children(|ui| {
                                         if ui
                                             .button("进入子目录")

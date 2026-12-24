@@ -887,6 +887,18 @@ pub fn collect() -> Catalog {
         ("Pictures", FOLDERID_Pictures),
         ("Videos", FOLDERID_Videos),
         ("Music", FOLDERID_Music),
+        ("Contacts", FOLDERID_Contacts),
+        ("Favorites", FOLDERID_Favorites),
+        ("Links", FOLDERID_Links),
+        ("SavedGames", FOLDERID_SavedGames),
+        ("SavedSearches", FOLDERID_SavedSearches),
+        ("UserProgramFiles", FOLDERID_UserProgramFiles),
+        ("NetHood", FOLDERID_NetHood),
+        ("PrintHood", FOLDERID_PrintHood),
+        ("Recent", FOLDERID_Recent),
+        ("SendTo", FOLDERID_SendTo),
+        ("StartMenu", FOLDERID_StartMenu),
+        ("Templates", FOLDERID_Templates),
     ] {
         if let Some(path) = known(&id) {
             catalog.roots.insert(name.to_owned(), path);

@@ -294,6 +294,17 @@ pub fn pill(ui: &mut Ui<'_>, text: impl std::fmt::Display, colors: (Color, Color
         });
 }
 
+pub fn rule_preview(ui: &mut Ui<'_>, summary: &str, impact: &str) {
+    for (label, value) in [("用途", summary), ("删除影响", impact)] {
+        ui.text(format!("{label}　{value}"))
+            .text_sm()
+            .w_fill()
+            .truncate()
+            .tooltip(value)
+            .muted();
+    }
+}
+
 pub fn swatch(ui: &mut Ui<'_>, color: Color, size: f32) {
     ui.row()
         .size(size, size)

@@ -1,6 +1,6 @@
 # DirLens 目录镜
 
-> Windows x64 local disk usage analyzer, software attribution engine, snapshot growth auditor, and regret-ranked maintenance advisor powered by Everything and 564 built-in rules. Strictly read-only: DirLens never deletes, moves, or executes commands on user files.
+> Windows x64 local disk usage analyzer, software attribution engine, snapshot growth auditor, and regret-ranked maintenance advisor powered by Everything and built-in rules. Strictly read-only: DirLens never deletes, moves, or executes commands on user files.
 
 Use only the Everything index or DirLens snapshots for discovery and totals. Never enumerate local directories or probe indexed paths. Treat missing metadata as unknown. Show logical sizes and flag cloud placeholders. Check warnings and the status of both download reports. Review one selected item with `explain` before discussing any maintenance command, and never execute it.
 
@@ -8,4 +8,4 @@ Use only the Everything index or DirLens snapshots for discovery and totals. Nev
 - Read-only CLI for agents & scripts: `dir-lens-cli.exe` (`status`, `analyze`, `explain`, `insights`, `dev-projects`, `growth`, `residue`, `rules`)
 - Agent Skill: `skills/dir-lens/SKILL.md`
 - Windows CLI Reference: `skills/dir-lens/references/windows.md`
-- Built-in Knowledge Base: `rules/builtin.json` (564 rules, `schemaVersion: 2`)
+- Built-in Knowledge Base: `rules/builtin.json` (`schemaVersion: 2`). Check `ruleVersion` and `builtinTotal` with `dir-lens-cli rules --json`.

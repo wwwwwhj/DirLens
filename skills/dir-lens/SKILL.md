@@ -5,7 +5,7 @@ description: Read-only Windows disk space analysis, explanation, growth audit, a
 
 # DirLens Skill (Windows)
 
-DirLens is a **100% read-only** Windows disk analyzer and maintenance advisor powered by Everything index snapshots, Windows software registrations, Known Folders, and 564 built-in rules.
+DirLens is a **100% read-only** Windows disk analyzer and maintenance advisor powered by Everything index snapshots, Windows software registrations, Known Folders, and built-in rules.
 
 ## 1. Strict Safety Boundaries
 
@@ -17,6 +17,7 @@ DirLens is a **100% read-only** Windows disk analyzer and maintenance advisor po
 
 - Use Everything through DirLens or a published snapshot. Never walk drives, enumerate directories, or probe paths in bulk to fill missing index data. Use `explain` only for a specific user-selected item.
 - Report unknowns, conflicts and incomplete process checks. Keep rule and registration evidence separate from inference. Never execute maintenance commands or delete or move analyzed files.
+- Use snapshot attributes for compatibility links. A path-only `explain` cannot identify reparse points. Never infer that credentials exist from a directory name or read secrets to verify a rule.
 - Treat `bytes` as logical size. Do not infer reclaimable space from cloud flags or compressed, sparse, offline or reparse-point entries. Do not add nested directory totals or overlapping reports.
 
 ## 2. Preflight Check
@@ -36,7 +37,7 @@ Run `dir-lens-cli status --json` first (read-only; safe even while `dir-lens.exe
 | "Which dev projects use the most space?" | `dir-lens-cli dev-projects --drive <C:\> --json` | Non-overlapping parent grouping of `node_modules`, `target`, `.venv`, `dist`, etc. |
 | "What filled up my disk recently?" | `dir-lens-cli growth --drive <C:\> --json` | Compares the two latest complete same-volume snapshots |
 | "Any leftovers from uninstalled apps?" | `dir-lens-cli residue --drive <C:\> --json` | Compares registration baseline + live process/service hints (advisory only) |
-| "Search DirLens knowledge base" | `dir-lens-cli rules --search "<TERM>" --json` | Searches 564 built-in + user custom rules |
+| "Search DirLens knowledge base" | `dir-lens-cli rules --search "<TERM>" --json` | Searches built-in and user rules. Check `builtinTotal` for the running version. |
 
 ## 4. Regret-Based Decision Hierarchy
 

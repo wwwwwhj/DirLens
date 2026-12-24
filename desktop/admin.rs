@@ -746,12 +746,8 @@ impl Lens {
                                     p.risk(v.classification.risk_level),
                                 );
                             });
-                            ui.text(&v.classification.summary)
-                                .text_sm()
-                                .muted()
-                                .w_fill()
-                                .truncate()
-                                .tooltip(&v.classification.summary);
+                            let c = &v.classification;
+                            theme::rule_preview(ui, &c.summary, &c.impact);
                         }
                     });
                 let Some(book) = &a.rules else {
@@ -826,14 +822,11 @@ impl Lens {
                                                     a.full = Some((*v).clone());
                                                 }
                                             });
-                                            for k in ["summary", "impact"] {
-                                                ui.text(field(k))
-                                                    .text_sm()
-                                                    .w_fill()
-                                                    .truncate()
-                                                    .tooltip(field(k))
-                                                    .muted();
-                                            }
+                                            theme::rule_preview(
+                                                ui,
+                                                field("summary"),
+                                                field("impact"),
+                                            );
                                         });
                                 });
                         });

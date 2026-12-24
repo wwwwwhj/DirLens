@@ -51,6 +51,7 @@ type Rule = BuiltinRuleView;
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Exact,
+    ReparsePoint,
     Wildcard,
     Prefix,
     ExplainSubtree,
@@ -74,6 +75,18 @@ pub const ROOTS: &[&str] = &[
     "Pictures",
     "Videos",
     "Music",
+    "Contacts",
+    "Favorites",
+    "Links",
+    "SavedGames",
+    "SavedSearches",
+    "UserProgramFiles",
+    "NetHood",
+    "PrintHood",
+    "Recent",
+    "SendTo",
+    "StartMenu",
+    "Templates",
     "Temp",
 ];
 const WINDOWS_CLEANUP: &[&str] = &[
@@ -141,6 +154,11 @@ fn validate_builtin() -> Result<RuleFile> {
                         || p.contains(['\\', '/', ':', '*', '?', '\0']))
             })
             || (rule.mode == Mode::Wildcard && !rule.parts.iter().any(|p| p == "*"))
+            || (rule.mode == Mode::ReparsePoint
+                && (rule.file
+                    || rule.parts.is_empty()
+                    || rule.strategy != Strategy::Protected
+                    || rule.deletability != Deletability::DoNotDelete))
             || (!matches!(rule.mode, Mode::Wildcard | Mode::ExplainSubtree)
                 && rule.parts.iter().any(|p| p == "*"))
             || (rule.mode == Mode::ExplainSubtree
@@ -234,6 +252,10 @@ impl Trie {
     ) {
         for rule in &self.rules {
             let leaf = parts.is_empty() && rule.file == files;
+            // 兼容入口可能与普通目录同名，子文件的属性也不能证明父目录是链接。
+            if rule.mode == Mode::ReparsePoint && !(leaf && matches.reparse_point) {
+                continue;
+            }
             let file_parent = files && parts.len() == 1 && !rule.file;
             if leaf || file_parent || matches!(rule.mode, Mode::Prefix | Mode::ExplainSubtree) {
                 matches.add(rule, rank, leaf);
@@ -274,6 +296,7 @@ struct Rank {
 type Hit<'a> = (Rank, &'a Rule);
 #[derive(Default)]
 struct Matches<'r> {
+    reparse_point: bool,
     leaf: Option<Hit<'r>>,
     context: Option<Hit<'r>>,
     protection: Option<Hit<'r>>,
@@ -484,7 +507,11 @@ impl Rules {
                 })
             })
             .collect();
-        let mut matches = Matches::default();
+        let mut matches = Matches {
+            reparse_point: attributes
+                .is_some_and(|bits| bits & crate::inspect::ATTR_REPARSE_POINT != 0),
+            ..Matches::default()
+        };
         self.absolute
             .walk(&parts, file, Rank::default(), &mut matches);
         let mut components = path.components();
@@ -1363,6 +1390,188 @@ mod tests {
     }
 
     #[test]
+    fn profile_rules_respect_redirected_folders_and_indexed_link_attributes() {
+        let mut catalog = catalog();
+        catalog.roots.insert("Documents".into(), r"D:\Docs".into());
+        catalog
+            .roots
+            .insert("SavedGames".into(), r"D:\Saves".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let classify = |path: &str, attrs| rules.explain(Path::new(path), attrs);
+        assert_eq!(classify(r"D:\Saves", None).purpose, Purpose::UserData);
+        assert_eq!(
+            classify(r"C:\Profile\Saved Games", None).purpose,
+            Purpose::Unknown
+        );
+        for path in [
+            r"C:\Profile\「开始」菜单",
+            r"C:\Profile\Application Data",
+            r"C:\Profile\Local\History",
+            r"D:\Docs\My Pictures",
+        ] {
+            let link = classify(path, Some(0x2416));
+            assert_eq!(link.purpose, Purpose::Configuration, "{path}");
+            assert_eq!(link.classification.deletability, Deletability::DoNotDelete);
+            for attrs in [None, Some(0x16), Some(0x1010)] {
+                assert_ne!(classify(path, attrs).purpose, Purpose::Configuration);
+            }
+            let child = Path::new(path).join("item");
+            assert_ne!(
+                rules.explain_file(&child, Some(0x400)).purpose,
+                Purpose::Configuration
+            );
+        }
+        assert_eq!(
+            classify(r"D:\Project\Recent", Some(0x400)).purpose,
+            Purpose::Unknown
+        );
+    }
+
+    #[test]
+    fn profile_secrets_inherit_protection_without_classifying_unrelated_paths() {
+        let rules = Rules::load(&catalog()).unwrap();
+        for path in [
+            r"C:\Profile\.SSH\id_ed25519",
+            r"C:\Profile\.aws\credentials",
+            r"C:\Profile\.kube\config",
+            r"C:\Profile\.dirlens-signing\update.pem",
+            r"C:\Profile\Local\Microsoft\TokenBroker\Cache\item",
+            r"C:\Profile\Roaming\Microsoft\Protect\example\item",
+        ] {
+            let at = rules.explain_file(Path::new(path), None);
+            assert_eq!(at.classification.risk_level, RiskLevel::Critical, "{path}");
+            assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+            assert_eq!(at.strategy, Strategy::Protected);
+        }
+        let dir = |path: &str| rules.explain(Path::new(path), None);
+        assert_eq!(dir(r"C:\Profile\AppData").purpose, Purpose::Mixed);
+        for path in [
+            r"C:\Profile\AppData\Unregistered",
+            r"C:\Profile\project\.ssh",
+            r"C:\Profile\.aws-old",
+            r"C:\Profile\Local\Other\Credentials",
+        ] {
+            assert_ne!(dir(path).strategy, Strategy::Protected, "{path}");
+        }
+        assert_eq!(
+            dir(r"C:\Profile\Local\Packages\Example\LocalCache").strategy,
+            Strategy::Protected
+        );
+    }
+
+    #[test]
+    fn shared_profile_roots_keep_product_rules_and_unknown_neighbors_separate() {
+        let rules = Rules::load(&catalog()).unwrap();
+        let home = Path::new(r"C:\Profile");
+        let dir = |path: &str| rules.explain(&home.join(path), None);
+        for root in [
+            ".cache",
+            ".config",
+            ".local",
+            r".local\share",
+            r".local\state",
+        ] {
+            let at = dir(root);
+            assert_eq!(at.purpose, Purpose::Mixed, "{root}");
+            assert_eq!(at.strategy, Strategy::Protected);
+            assert!(at.candidates.is_empty(), "{root}");
+            let child = dir(&format!(r"{root}\unregistered"));
+            assert_eq!(child.purpose, Purpose::Unknown);
+            assert_ne!(child.strategy, Strategy::Protected);
+        }
+        for (path, purpose) in [
+            (
+                r".cache\codex-runtimes\codex-primary-runtime\dependencies\native\git",
+                Purpose::Program,
+            ),
+            (
+                r".config\Magpie\trash\codex-provider\example",
+                Purpose::UserData,
+            ),
+            (r".cache\magpie\bun\1.2.3", Purpose::DependencyStore),
+            (
+                r".local\share\gem\ruby\3.2.0\gems",
+                Purpose::DependencyStore,
+            ),
+            (
+                r".local\share\opencode\storage\session_diff",
+                Purpose::UserData,
+            ),
+        ] {
+            let at = dir(path);
+            assert_eq!(at.purpose, purpose, "{path}");
+            assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+        }
+        let lists = dir(r".cache\magpie\models");
+        assert_eq!(lists.purpose, Purpose::Cache);
+        assert_eq!(lists.strategy, Strategy::ExplainOnly);
+        assert_eq!(lists.classification.deletability, Deletability::Unknown);
+        let auth = home.join(r".local\share\opencode\auth.json");
+        assert_eq!(rules.explain(&auth, None).purpose, Purpose::Unknown);
+        let file = rules.explain_file(&auth, None);
+        assert_eq!(file.classification.risk_level, RiskLevel::Critical);
+        assert_eq!(file.strategy, Strategy::Protected);
+        assert_eq!(
+            dir(r".local\share\claude\versions")
+                .classification
+                .deletability,
+            Deletability::ConditionalDelete
+        );
+        for path in [
+            r".config\magpie-copy\trash",
+            r"project\.cache\magpie\models",
+        ] {
+            assert_eq!(dir(path).purpose, Purpose::Unknown, "{path}");
+        }
+    }
+
+    #[test]
+    fn profile_tools_distinguish_local_work_from_downloads_and_shared_names() {
+        let rules = Rules::load(&catalog()).unwrap();
+        let home = Path::new(r"C:\Profile");
+        let dir = |path: &str| rules.explain(&home.join(path), None);
+        for (path, purpose) in [
+            (r".codex\plugins\cache\vendor\tool", Purpose::Program),
+            (r".codex\worktrees\job\src", Purpose::UserData),
+            (r".gemini\tmp\project\chats", Purpose::UserData),
+            (r".gemini\antigravity\brain\job", Purpose::UserData),
+            (r"WPSDrive\account\WPS云盘\work", Purpose::UserData),
+            (r".cline\data\settings", Purpose::Configuration),
+        ] {
+            let at = dir(path);
+            assert_eq!(at.purpose, purpose, "{path}");
+            assert_eq!(at.strategy, Strategy::Protected, "{path}");
+            assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+        }
+        let history = r".codex\thread_history_1.sqlite";
+        let file = rules.explain_file(&home.join(history), None);
+        assert_eq!(file.purpose, Purpose::UserData);
+        assert_ne!(dir(history).purpose, file.purpose);
+        assert_eq!(
+            dir(r".gradle\wrapper\dists").strategy,
+            Strategy::OfficialToolOnly
+        );
+        let version = dir(r".gradle\wrapper\dists\gradle-example");
+        assert_eq!(version.strategy, Strategy::ExplainOnly);
+        assert_eq!(version.classification.deletability, Deletability::Unknown);
+        for path in [
+            r"tools\other\bin",
+            r"logs\other",
+            r"project\.cline\data\db",
+            r".gemini\tmp\a\b\chats",
+            r".cargo\registry\src-copy",
+        ] {
+            let at = dir(path);
+            assert!(
+                at.candidates
+                    .iter()
+                    .all(|c| !c.id.starts_with("rule:home-")),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn appdata_subtree_rules_explain_only_the_documented_boundaries() {
         let catalog = catalog();
         let rules = Rules::load(&catalog).unwrap();
@@ -1388,9 +1597,9 @@ mod tests {
         }
         for path in [
             r"C:\Profile\Local\Yarn\Cache\v60\package",
-            r"C:\Profile\Local\Yarn\Data\global",
+            r"C:\Profile\Local\Yarn\Data\global-old",
             r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\plugins-old\lib",
-            r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\options",
+            r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\options-old",
             r"C:\Profile\Local\wsl\unregistered-instance",
         ] {
             assert_eq!(
@@ -1403,6 +1612,227 @@ mod tests {
         assert_eq!(git.classification.deletability, Deletability::DoNotDelete);
         let disk = rules.explain_file(Path::new(&format!(r"{yarn}\package\ext4.vhdx")), Some(0));
         assert_eq!(disk.classification.deletability, Deletability::DoNotDelete);
+    }
+
+    #[test]
+    fn appdata_distinguishes_work_and_runtime_files_from_caches() {
+        let mut catalog = catalog();
+        catalog
+            .roots
+            .insert("LocalLowAppData".into(), r"C:\Low".into());
+        catalog
+            .roots
+            .insert("UserProgramFiles".into(), r"D:\Apps".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let dir = |path: &str| rules.explain(Path::new(path), None);
+        for (path, purpose) in [
+            (
+                r"C:\Profile\Local\Yarn\Data\global",
+                Purpose::DependencyStore,
+            ),
+            (
+                r"C:\Profile\Roaming\JetBrains\PyCharm2024.3\options",
+                Purpose::Configuration,
+            ),
+            (
+                r"C:\Profile\Local\JetBrains\IDE2026.2\LocalHistory",
+                Purpose::UserData,
+            ),
+            (
+                r"C:\Profile\Local\JetBrains\IDE2026.2\plugins",
+                Purpose::DependencyStore,
+            ),
+            (
+                r"C:\Profile\Roaming\JetBrains\IDE2026.2\plugins",
+                Purpose::Program,
+            ),
+            (r"C:\Profile\Local\Steam\htmlcache\Default", Purpose::Mixed),
+            (
+                r"C:\Profile\Local\Example\EBWebView\Default",
+                Purpose::UserData,
+            ),
+            (
+                r"C:\Profile\Local\Microsoft\WinGet\Packages\Tool",
+                Purpose::Program,
+            ),
+            (r"C:\Profile\Roaming\Tencent\xwechat\radium", Purpose::Mixed),
+            (r"D:\Apps\Magpie", Purpose::Program),
+        ] {
+            let at = dir(path);
+            assert_eq!(at.purpose, purpose, "{path}");
+            assert_eq!(
+                at.classification.deletability,
+                Deletability::DoNotDelete,
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\Profile\Roaming\Tencent\xwechat\log",
+            r"C:\Profile\Local\pnpm-cache\v11\metadata",
+            r"C:\Low\NVIDIA\GLCache",
+        ] {
+            let at = dir(path);
+            assert_eq!(at.strategy, Strategy::ExplainOnly, "{path}");
+            assert_eq!(
+                at.classification.deletability,
+                Deletability::Unknown,
+                "{path}"
+            );
+        }
+        let disk = Path::new(r"C:\Profile\Local\wsl\instance\ext4.vhdx");
+        let file = rules.explain_file(disk, None);
+        assert_eq!(file.purpose_level, Level::Supported);
+        assert_eq!(file.classification.risk_level, RiskLevel::Critical);
+        assert_eq!(dir(disk.to_str().unwrap()).purpose, Purpose::Unknown);
+        assert_eq!(
+            dir(r"C:\Profile\Local\Other\Default").purpose,
+            Purpose::Unknown
+        );
+        assert_eq!(
+            dir(r"C:\Profile\Local\Packages\Example\TempState").strategy,
+            Strategy::ManualReview
+        );
+    }
+
+    #[test]
+    fn nested_appdata_rules_keep_profiles_separate_from_cached_resources() {
+        let catalog = catalog();
+        let rules = Rules::load(&catalog).unwrap();
+        let wps = r"Roaming\Kingsoft\wps\addons\data\win-i386\cef\2\cache";
+        let wx = r"Roaming\Tencent\xwechat\radium\users\account\applet\local\app";
+        let codex = r"Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex\web\Codex\Default\Partitions\browser";
+        let root = Path::new(r"C:\Profile");
+        for (parent, child, purpose) in [
+            (wps, "", Purpose::Mixed),
+            (wps, r"Cache\Cache_Data", Purpose::Cache),
+            (wps, "Network", Purpose::UserData),
+            (wx, "usr", Purpose::UserData),
+            (wx, r"usr\temp", Purpose::UserData),
+            (wx, "temp", Purpose::Temporary),
+            (codex, r"Code Cache\js", Purpose::Cache),
+            (codex, "IndexedDB", Purpose::UserData),
+            (codex, r"custom\Cache", Purpose::Mixed),
+            (r"Local\JetBrains\IDE\index", "stubs", Purpose::Cache),
+            (r"Roaming\JetBrains\IDE\plugins", "Kotlin", Purpose::Program),
+        ] {
+            let path = root.join(parent).join(child);
+            let at = rules.explain(&path, None);
+            let expected = match purpose {
+                Purpose::Cache | Purpose::Temporary => Deletability::Unknown,
+                _ => Deletability::DoNotDelete,
+            };
+            assert_eq!(at.purpose, purpose, "{path:?}");
+            assert_eq!(at.classification.deletability, expected, "{path:?}");
+        }
+        let bundle = root.join(r"Roaming\Kingsoft\wps\addons\pool\win-i386\plugin_1\download.7z");
+        assert_eq!(
+            rules.explain_file(&bundle, None).purpose,
+            Purpose::DependencyStore
+        );
+        assert_eq!(rules.explain(&bundle, None).purpose, Purpose::Program);
+    }
+
+    #[test]
+    fn app_resources_and_session_files_keep_their_own_risk_boundaries() {
+        let rules = Rules::load(&catalog()).unwrap();
+        let root = Path::new(r"C:\Profile");
+        let wef = r"Local\Microsoft\Office\16.0\Wef\webview2\account\1\EBWebView\Default";
+        let chrome = r"Local\Google\Chrome\User Data\Default";
+        let tools = r"Local\微信开发者工具\User Data\profile";
+        for (parent, name, expected) in [
+            (wef, "IndexedDB", Deletability::DoNotDelete),
+            (wef, "Cache", Deletability::Unknown),
+            (
+                chrome,
+                "Local Extension Settings",
+                Deletability::DoNotDelete,
+            ),
+            (chrome, r"Cache\Cache_Data", Deletability::ConditionalDelete),
+            (tools, "WeappApplication", Deletability::DoNotDelete),
+            (
+                tools,
+                r"WeappCache\WeappCompileCache",
+                Deletability::Unknown,
+            ),
+            (
+                r"Local\CapCut\User Data\Cache",
+                "SmartCrop",
+                Deletability::DoNotDelete,
+            ),
+            (
+                r"Roaming\webcast_mate\gecko_cache\resources\group",
+                "asr",
+                Deletability::DoNotDelete,
+            ),
+            (r"Local\pnpm\store\v11", "files", Deletability::Unknown),
+            (r"Local\pnpm", "store", Deletability::OfficialToolOnly),
+        ] {
+            let path = root.join(parent).join(name);
+            assert_eq!(
+                rules.explain(&path, None).classification.deletability,
+                expected,
+                "{path:?}"
+            );
+        }
+        let wal = root.join(r"Roaming\Devin\cli\sessions.db-wal");
+        let at = rules.explain_file(&wal, None);
+        assert_eq!(at.purpose, Purpose::UserData);
+        assert_eq!(at.classification.deletability, Deletability::DoNotDelete);
+        assert_ne!(rules.explain(&wal, None).purpose, Purpose::UserData);
+    }
+
+    #[test]
+    fn packaged_app_data_and_embedded_browsers_respect_path_boundaries() {
+        let rules = Rules::load(&catalog()).unwrap();
+        let dir = |path: &str| rules.explain(&Path::new(r"C:\Profile").join(path), None);
+        for (path, purpose) in [
+            (r"Roaming\iTransfar\account\DBFiles", Purpose::UserData),
+            (
+                r"Roaming\iTransfar\account\EAppFiles\download",
+                Purpose::DependencyStore,
+            ),
+            (
+                r"Roaming\secoresdk\360se6\Application\15.2\installer",
+                Purpose::InstallerRecovery,
+            ),
+            (
+                r"Roaming\greencore\softmgr\secore\Chrome-bin",
+                Purpose::Program,
+            ),
+            (
+                r"Local\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\LocalState\TabState",
+                Purpose::UserData,
+            ),
+            (
+                r"Local\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\AppData\CacheStorage",
+                Purpose::Mixed,
+            ),
+        ] {
+            let at = dir(path);
+            assert_eq!(at.purpose, purpose, "{path}");
+            assert_eq!(
+                at.classification.deletability,
+                Deletability::DoNotDelete,
+                "{path}"
+            );
+        }
+        let clip = dir(
+            r"Local\Packages\Clipchamp.Clipchamp_yxz26nhyzhsrt\LocalState\EBWebView\Default\IndexedDB",
+        );
+        assert!(
+            clip.candidates
+                .iter()
+                .any(|c| c.name == "Microsoft Clipchamp")
+        );
+        assert_eq!(clip.classification.deletability, Deletability::DoNotDelete);
+        let generic = dir(r"Local\Packages\Other\LocalState\EBWebView\Default\Cache");
+        assert_eq!(generic.strategy, Strategy::ExplainOnly);
+        assert_eq!(generic.purpose, Purpose::Cache);
+        assert_eq!(dir(r"Roaming\iTransfar\DBFiles").purpose, Purpose::Unknown);
+        assert_eq!(
+            dir(r"Roaming\Other\softmgr\secore\Chrome-bin").purpose,
+            Purpose::Unknown
+        );
     }
 
     #[test]
@@ -1990,7 +2420,7 @@ mod tests {
             ),
             (
                 r"C:\Profile\Local\Microsoft\Office\16.0\Wef",
-                Deletability::ConditionalDelete,
+                Deletability::DoNotDelete,
             ),
             (
                 r"C:\Profile\Local\SquirrelTemp",
@@ -2015,7 +2445,7 @@ mod tests {
             ),
             (
                 r"C:\Profile\Local\Steam\htmlcache",
-                Deletability::ConditionalDelete,
+                Deletability::DoNotDelete,
             ),
             (
                 r"C:\Profile\Local\JianyingPro\User Data\CEF\Cache\Cache",
