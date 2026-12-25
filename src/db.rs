@@ -520,6 +520,14 @@ fn initialize(path: &Path) -> Result<Connection> {
              before_bytes INTEGER, after_bytes INTEGER,
              PRIMARY KEY(snapshot, revision)
          ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS main.duplicate_hash(
+             volume TEXT NOT NULL, identity TEXT NOT NULL,
+             snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             bytes INTEGER NOT NULL, modified INTEGER NOT NULL, changed INTEGER NOT NULL,
+             sample BLOB NOT NULL, sha256 BLOB,
+             PRIMARY KEY(volume, identity)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS main.duplicate_hash_snapshot ON duplicate_hash(snapshot);
          CREATE TABLE IF NOT EXISTS main.snapshot_cache(
              snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
              kind TEXT NOT NULL,

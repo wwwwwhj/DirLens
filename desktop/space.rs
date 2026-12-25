@@ -12,7 +12,7 @@ use dir_lens::{
     model::LargeFileItem,
     settings::Unit,
 };
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::{sync::{Arc, atomic::Ordering::Relaxed}, time::Instant};
 
 #[derive(Default)]
 pub struct Space {
@@ -85,6 +85,8 @@ impl Lens {
             4 if force => {
                 let d = &mut s.duplicates;
                 let progress = Arc::new(duplicates::Progress::default());
+                d.last_read = (Instant::now(), 0);
+                d.speed = 0;
                 d.progress = Some(progress.clone());
                 d.report = None;
                 d.selected = 0;
@@ -192,15 +194,29 @@ impl Lens {
                 });
             if self.pending {
                 if let Some(progress) = &s.duplicates.progress {
+                    let total = progress.bytes_read.load(Relaxed);
+                    let (at, previous) = s.duplicates.last_read;
+                    let elapsed = at.elapsed().as_secs_f64();
+                    if elapsed >= 0.8 {
+                        s.duplicates.speed = (total.saturating_sub(previous) as f64 / elapsed) as u64;
+                        s.duplicates.last_read = (Instant::now(), total);
+                    }
                     ui.row().w_fill().gap(10).children(|ui| {
                         ui.spinner();
                         let n = progress.examined.load(Relaxed);
-                        let read = amount(Some(&progress.bytes_read.load(Relaxed).to_string()), u);
-                        ui.text(if n == 0 {
-                            "正在从快照筛选同大小文件…".to_owned()
+                        if let Some(&(started, base, planned)) = progress.verifying.get() {
+                            let done = total.saturating_sub(base);
+                            let seconds = started.elapsed().as_secs_f64();
+                            ui.text(format!("完整核验 · {:.1}%", done as f64 * 100. / planned as f64));
+                            if seconds >= 1. && done > 0 {
+                                let left = (planned.saturating_sub(done) as f64 * seconds / done as f64).ceil() as u64;
+                                ui.text(format!("预计剩余 {}分{}秒", left / 60, left % 60)).muted();
+                            }
+                        } else if n == 0 {
+                            ui.text("正在从快照筛选同大小文件…");
                         } else {
-                            format!("正在核验文件内容 · 已处理 {n} 项 · 已读取 {read}")
-                        });
+                            ui.text(format!("采样与缓存检查 · 已处理 {n} 项"));
+                        }
                         ui.spacer();
                         let cancelling = progress.cancelled();
                         if ui.button(if cancelling { "取消中…" } else { "取消查找" })
@@ -208,6 +224,12 @@ impl Lens {
                         {
                             progress.cancel();
                         }
+                    });
+                    ui.row().w_fill().gap(16).children(|ui| {
+                        let rate = bytes(Some(&s.duplicates.speed.to_string()));
+                        let read = amount(Some(&total.to_string()), u);
+                        ui.text(format!("已读取 {read} · {rate}/s")).tabular_nums(true).muted();
+                        ui.text(format!("复用缓存 {} 项", progress.cache_hits.load(Relaxed))).muted();
                     });
                     ui.request_repaint_after(std::time::Duration::from_millis(150));
                     return;
@@ -454,7 +476,7 @@ impl Lens {
                         force = ui.button(if d.report.is_some() { "重新查找" } else { "开始查找" })
                             .icon(Icon::Search).primary().clicked();
                     });
-                    ui.text("只读核验当前盘同大小文件的 SHA-256，跳过云占位、重解析点和无法读取的文件。硬链接只计一次。")
+                    ui.text("先比较同大小文件的采样，再用完整 SHA-256 确认重复。跳过云占位和重解析点，硬链接只计一次。")
                         .text_sm().muted();
                     if let Some(report) = &d.report {
                         let extra = amount(Some(&report.extra_bytes.to_string()), u);
@@ -463,9 +485,14 @@ impl Lens {
                             ui.text(format!("重复逻辑占用 {extra}"))
                                 .tooltip("每组扣除一份后合计，实际可释放空间可能不同。");
                             ui.spacer();
-                            ui.text(format!("已核验 {} 项 · 跳过 {} 项", report.checked, report.skipped))
+                            ui.text(format!("已检查 {} 项 · 跳过 {} 项", report.checked, report.skipped))
                                 .text_sm().muted();
                         });
+                        let read = amount(Some(&report.bytes_read.to_string()), u);
+                        ui.text(format!("本次读取 {read} · 复用缓存 {} 项", report.cache_hits)).text_sm().muted();
+                        if report.cache_failed {
+                            ui.alert("部分哈希缓存未能写入，下次查找将重新读取这些文件。").warning();
+                        }
                         if report.groups.is_empty() {
                             ui.empty("没有确认重复的文件").description("可降低文件大小门槛，或更新快照后重新查找。");
                         } else {
@@ -805,13 +832,22 @@ impl Lens {
 pub struct Duplicates {
     minimum: u64,
     selected: usize,
+    last_read: (Instant, u64),
+    speed: u64,
     pub progress: Option<Arc<duplicates::Progress>>,
     pub report: Option<duplicates::Report>,
 }
 
 impl Default for Duplicates {
     fn default() -> Self {
-        Self { minimum: 1 << 20, selected: 0, progress: None, report: None }
+        Self {
+            minimum: 1 << 20,
+            selected: 0,
+            last_read: (Instant::now(), 0),
+            speed: 0,
+            progress: None,
+            report: None,
+        }
     }
 }
 

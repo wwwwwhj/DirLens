@@ -370,7 +370,8 @@ fn mixed_pages_annotation_and_cancel() {
             bytes: 12345678,
             paths: vec![r"C:\资料\设计素材\产品宣传册.pdf".into(), r"C:\旧版备份\宣传册副本.pdf".into()],
         }],
-        skipped: 2, checked: 6, extra_bytes: 12345678,
+        skipped: 2, checked: 6, extra_bytes: 12345678, cache_hits: 4,
+        bytes_read: 2 * 12345678, cache_failed: false,
     });
     dpi(&mut app, 1400, 880, 1., "duplicates");
     dpi(&mut app, 760, 580, 1., "duplicates-small");
