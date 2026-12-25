@@ -55,6 +55,38 @@ fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
 }
 
 #[test]
+fn deep_tree_keeps_children_indented_and_siblings_aligned() {
+    struct Guides([f32; 5]);
+    impl App for Guides {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let p = theme::Palette::of(&ui.theme());
+            // 两种列宽分别覆盖层号和辅助线，web 的子项都应继续右移。
+            let depths = [9, 10, 11, 11, 32];
+            let step = theme::tree_step(ui.window_size().0, depths.into_iter());
+            ui.column().fill().gap(0).children(|ui| {
+                for (x, depth) in self.0.iter_mut().zip(depths) {
+                    ui.row().w_fill().h(24).gap(0).children(|ui| {
+                        theme::tree_guides(ui, depth, step, &p);
+                        let (_, marker) = ui.row().size(16, 16).children_with_response(|_| {});
+                        *x = marker.rect().x;
+                    });
+                }
+            });
+        }
+    }
+    for width in [200., 320.] {
+        let mut ctx = Context::new(style(Theme::light()));
+        let mut surface = Offscreen::new(width, 120., 1.).unwrap();
+        let mut app = Guides([0.; 5]);
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        let [web, child, first, second, last] = app.0;
+        assert!(web < child && child < first && first == second && second < last);
+        assert!(last <= width / 2.);
+    }
+}
+
+#[test]
 fn window_preferences_survive_restart_and_preserve_manual_size() {
     let home = std::env::current_exe()
         .unwrap()

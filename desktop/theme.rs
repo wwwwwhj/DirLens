@@ -375,17 +375,34 @@ pub fn meter_bar(
     });
 }
 
-pub fn tree_guides(ui: &mut Ui<'_>, depth: usize, width: f32, p: &Palette) {
-    let indent = (depth * 18).min((width * 0.15) as usize);
-    if indent > 0 {
-        ui.row().w(indent as f32).h_fill().gap(0).overflow_hidden().children(|ui| {
-            for _ in 0..indent / 18 {
-                ui.row().w(18).h_fill().pl(10).children(|ui| {
-                    ui.row().w(1).h_fill().bg(p.guide).children(|_| {});
-                });
-            }
-        });
+pub fn tree_step(name_width: f32, depths: impl Iterator<Item = usize>) -> f32 {
+    // 整棵树共用步长，逐行截断缩进会让深层父子目录看起来同级。
+    let deepest = depths.max().unwrap_or(0).max(1);
+    (name_width * 0.45 / deepest as f32).min(18.)
+}
+
+pub fn tree_guides(ui: &mut Ui<'_>, depth: usize, step: f32, p: &Palette) {
+    if depth == 0 {
+        return;
     }
+    let indent = depth as f32 * step;
+    if step < 3. {
+        // 辅助线过密时用层号区分相邻目录。
+        ui.text(format_args!("{}层", depth + 1))
+            .ml(indent * 0.5)
+            .text_size(11)
+            .tabular_nums(true)
+            .muted();
+        return;
+    }
+    let color = p.guide;
+    ui.canvas(indent, Sizing::FILL).pointer_events_none().paint(move |painter| {
+        let (_, h) = painter.size();
+        for level in 0..depth {
+            let x = (level as f32 + 0.5) * step;
+            painter.line((x, 0.), (x, h), 1., color);
+        }
+    });
 }
 
 /// 平滑旋转的展开/收起折线箭头。

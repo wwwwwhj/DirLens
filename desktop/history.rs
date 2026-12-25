@@ -447,16 +447,17 @@ impl Lens {
                 .p(14)
                 .gap(8)
                 .children(|ui| {
-                    ui.row().w_fill().px(6).gap(10).children(|ui| {
-                        ui.text(if h.group < 3 { "目录路径" } else { "软件名称" })
-                            .text_sm()
-                            .w_fill()
-                            .muted();
+                    let name_width = ui.row().w_fill().px(6).gap(10).children(|ui| {
+                        let name_width = ui.row().w_fill().children(|ui| {
+                            ui.text(if h.group < 3 { "目录路径" } else { "软件名称" }).text_sm().muted();
+                            ui.available_width()
+                        });
                         for label in ["基准占用", "对比占用", "变化"] {
                             ui.row().w(width).justify_end().children(|ui| {
                                 ui.text(label).text_sm().muted();
                             });
                         }
+                        name_width
                     });
                     ui.separator();
                     if rows.is_empty() {
@@ -464,6 +465,7 @@ impl Lens {
                             .icon(cpui::IconName::Check)
                             .description("请检查上方大小覆盖情况，必要时补算后再采集。");
                     } else {
+                        let step = theme::tree_step(name_width, rows.iter().map(|r| r.depth));
                         let area = ui.list(rows.len())
                             .row_height(42.)
                             .fill()
@@ -487,7 +489,7 @@ impl Lens {
                                         let (clicked, name) = ui.row().w_fill().h_fill().gap(6).children_with_response(|ui| {
                                             let mut clicked = false;
                                             if h.group < 3 {
-                                                theme::tree_guides(ui, item.depth, w, &p);
+                                                theme::tree_guides(ui, item.depth, step, &p);
                                                 if loading {
                                                     ui.row().w(24).center().children(|ui| { ui.spinner(); });
                                                 } else if row.is_directory() && !item.empty {

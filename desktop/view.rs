@@ -290,7 +290,7 @@ impl Lens {
         let can_update = is_current && self.ready() && !self.busy();
         let now = now_ms();
         ui.column().fill().bg(p.grid_bg).gap(0).children(|ui| {
-            ui.row()
+            let name_width = ui.row()
                 .w_fill()
                 .h(34)
                 .px(16)
@@ -300,7 +300,10 @@ impl Lens {
                 .text_size(12)
                 .font_medium()
                 .children(|ui| {
-                    ui.text("名称").w_fill();
+                    let name_width = ui.row().w_fill().children(|ui| {
+                        ui.text("名称");
+                        ui.available_width()
+                    });
                     ui.row().w(98).justify_end().children(|ui| {
                         ui.text("逻辑占用");
                     });
@@ -322,6 +325,7 @@ impl Lens {
                     if advice {
                         ui.text("维护建议").w(104);
                     }
+                    name_width
                 });
             ui.separator();
             if self.tree.rows.is_empty() {
@@ -381,6 +385,7 @@ impl Lens {
                 return;
             }
             let tree = &self.tree;
+            let step = theme::tree_step(name_width, tree.rows.iter().map(|r| r.depth));
             let row_h = self.browse.height();
             let mut click = None;
             let mut menu_action: Option<(usize, RowMenu)> = None;
@@ -429,7 +434,7 @@ impl Lens {
                                         Item::More(_, s) => (s.as_str(), p.accent_fg),
                                         _ => ("没有可显示的子项", t.muted_foreground),
                                     };
-                                    theme::tree_guides(ui, row.depth, width, &p);
+                                    theme::tree_guides(ui, row.depth, step, &p);
                                     ui.text(label)
                                         .text_color(color)
                                         .font_medium()
@@ -443,7 +448,7 @@ impl Lens {
                                     .w_fill()
                                     .gap(6)
                                     .children_with_response(|ui| {
-                                        theme::tree_guides(ui, row.depth, width, &p);
+                                        theme::tree_guides(ui, row.depth, step, &p);
                                         let clicked = if expandable {
                                             let loading =
                                                 e.id.is_some_and(|id| self.expanding.contains(&id));
