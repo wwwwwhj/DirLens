@@ -19,7 +19,7 @@ pub struct SnapshotRef {
     pub revision: u32,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     only_before: u32,
@@ -235,10 +235,10 @@ impl SoftwareGrowth {
         }
     }
 
-    fn finish(mut self, search: &str) -> (Vec<Change>, Vec<Change>) {
+    fn finish(&mut self, search: &str) -> (Vec<Change>, Vec<Change>) {
         self.close_before("");
         let (mut growth, mut decline) = (Vec::new(), Vec::new());
-        for (product, (name, amounts)) in self.totals {
+        for (product, (name, amounts)) in &self.totals {
             if !search.is_empty() && !name.to_lowercase().contains(search) {
                 continue;
             }
@@ -252,7 +252,7 @@ impl SoftwareGrowth {
                 Ordering::Equal => {}
             }
         }
-        let rank = |mut rows: Vec<(u128, String, String, Amounts)>| {
+        let rank = |mut rows: Vec<(u128, &String, &String, &Amounts)>| {
             rows.sort_unstable_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.cmp(&b.1))
@@ -262,8 +262,8 @@ impl SoftwareGrowth {
                 .take(LIMIT)
                 .map(|(_, name, product, amounts)| {
                     Change::new(
-                        product,
-                        db::display_limit(name),
+                        product.clone(),
+                        db::display_limit(name.clone()),
                         Some(amounts.before),
                         Some(amounts.after),
                         "compared",
@@ -283,6 +283,7 @@ fn same_owner(left: Option<&Owner>, right: Option<&Owner>) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Finding {
     // 两份输入已经按路径归并，序号可以打破同大小的平局，无需复制全部路径。
     order: u32,
@@ -392,11 +393,57 @@ fn checked_pair(
     Ok((old, new))
 }
 
+// 缓存只属于当前工作线程和数据库。每次打开独立读事务，避免历史排序占用交互读写队列。
+pub struct HistorySearch {
+    home: std::path::PathBuf,
+    last: Option<Changes>,
+}
+
+struct Changes {
+    revisions: [(i64, u32); 2],
+    rows: Vec<(String, Finding)>,
+    software: SoftwareGrowth,
+    coverage: Coverage,
+    net: Option<i128>,
+}
+
+impl HistorySearch {
+    pub fn new(home: &std::path::Path) -> Self {
+        Self {
+            home: home.to_owned(),
+            last: None,
+        }
+    }
+
+    pub fn search(
+        &mut self,
+        before: SnapshotRef,
+        after: SnapshotRef,
+        search: &str,
+    ) -> Result<Comparison> {
+        let mut conn = db::open_readonly(&self.home)?;
+        let tx = conn.transaction()?;
+        let result = search_with_cache(&tx, before, after, search, Some(&mut self.last))?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
 pub fn search_changes(
     conn: &Connection,
     before: SnapshotRef,
     after: SnapshotRef,
     search: &str,
+) -> Result<Comparison> {
+    search_with_cache(conn, before, after, search, None)
+}
+
+fn search_with_cache(
+    conn: &Connection,
+    before: SnapshotRef,
+    after: SnapshotRef,
+    search: &str,
+    mut cache: Option<&mut Option<Changes>>,
 ) -> Result<Comparison> {
     if search.encode_utf16().count() > 256 {
         return Err(Error::new("limits", "搜索最多 256 个 UTF-16 单元"));
@@ -405,6 +452,55 @@ pub fn search_changes(
     let name_search = trimmed.as_str();
     let search = trimmed.replace('/', "\\");
     let (old, new) = checked_pair(conn, before, after)?;
+
+    let revisions = [(old.id, old.revision), (new.id, new.revision)];
+    let mut rankings: [Vec<Finding>; 3] = Default::default();
+    let mut select = |path: &str, mut row: Finding| {
+        if path.contains(&search) {
+            let group = if row.state != "compared" {
+                2
+            } else {
+                usize::from(row.after < row.before)
+            };
+            row.order = rankings[group].len() as u32;
+            rankings[group].push(row);
+        }
+    };
+    if let Some(last) = cache.as_deref_mut() {
+        if let Some(hit) = last
+            && hit.revisions == revisions
+        {
+            db::files::pair(conn, old.id, new.id)?;
+            for (path, row) in &hit.rows {
+                select(path, *row);
+            }
+            return ranked(
+                conn,
+                rankings,
+                &mut hit.software,
+                name_search,
+                hit.coverage.clone(),
+                hit.net,
+            );
+        }
+        *last = None;
+    }
+    // 只保留发生变化的路径。大规模变更超过预算时仍完成本次筛选，不缓存截断结果。
+    let mut saved = Vec::new();
+    let mut budget = 24 * 1024 * 1024usize;
+    let mut record = |path: String, row: Finding| {
+        select(&path, row);
+        if cache.is_some() {
+            let cost = path.capacity() + 2 * size_of::<(String, Finding)>();
+            if let Some(left) = budget.checked_sub(cost) {
+                budget = left;
+                saved.push((path, row));
+            } else {
+                cache = None;
+                saved = Vec::new();
+            }
+        }
+    };
 
     // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
     db::prepare_owners(conn, &old)?;
@@ -429,7 +525,6 @@ pub fn search_changes(
     let (mut a, mut b) = (next_entry(&mut left)?, next_entry(&mut right)?);
     let mut software = SoftwareGrowth::default();
     let mut coverage = Coverage::default();
-    let (mut growth, mut decline, mut once) = (Vec::new(), Vec::new(), Vec::new());
     let mut ambiguous_prefix = None::<String>;
     let same_basis = old.size_source == new.size_source;
     let mut net = None::<i128>;
@@ -496,19 +591,21 @@ pub fn search_changes(
                         counted_root.clone_from(&path);
                     }
                     // 先计算全卷净值，再过滤排行，匹配的子目录不会被不匹配的父目录遮蔽。
-                    if delta != 0 && path.contains(&search) {
-                        let rows = if delta > 0 { &mut growth } else { &mut decline };
-                        rows.push(Finding {
-                            order: rows.len() as u32,
-                            nodes: DirectoryPair {
-                                before: Some(prior.id),
-                                after: Some(later.id),
+                    if delta != 0 {
+                        record(
+                            path,
+                            Finding {
+                                order: 0,
+                                nodes: DirectoryPair {
+                                    before: Some(prior.id),
+                                    after: Some(later.id),
+                                },
+                                before: prior.bytes,
+                                after: later.bytes,
+                                magnitude: Some(delta.unsigned_abs() as u64),
+                                state: "compared",
                             },
-                            before: prior.bytes,
-                            after: later.bytes,
-                            magnitude: Some(delta.unsigned_abs() as u64),
-                            state: "compared",
-                        });
+                        );
                     }
                 }
             }
@@ -527,27 +624,55 @@ pub fn search_changes(
                 } else {
                     software.close_before(&path);
                 }
-                if !path.contains(&search) {
-                    continue;
-                }
-                once.push(Finding {
-                    order: once.len() as u32,
-                    nodes: DirectoryPair {
-                        before: (!is_after).then_some(entry.id),
-                        after: is_after.then_some(entry.id),
+                record(
+                    path,
+                    Finding {
+                        order: 0,
+                        nodes: DirectoryPair {
+                            before: (!is_after).then_some(entry.id),
+                            after: is_after.then_some(entry.id),
+                        },
+                        before: if is_after { None } else { entry.bytes },
+                        after: if is_after { entry.bytes } else { None },
+                        magnitude: entry.bytes,
+                        state: if is_after {
+                            "only_after"
+                        } else {
+                            "only_before"
+                        },
                     },
-                    before: if is_after { None } else { entry.bytes },
-                    after: if is_after { entry.bytes } else { None },
-                    magnitude: entry.bytes,
-                    state: if is_after {
-                        "only_after"
-                    } else {
-                        "only_before"
-                    },
-                });
+                );
             }
         }
     }
+    let result = ranked(
+        conn,
+        rankings,
+        &mut software,
+        name_search,
+        coverage.clone(),
+        net,
+    )?;
+    if let Some(last) = cache {
+        *last = Some(Changes {
+            revisions,
+            rows: saved,
+            coverage,
+            net,
+            software,
+        });
+    }
+    Ok(result)
+}
+
+fn ranked(
+    conn: &Connection,
+    [growth, decline, once]: [Vec<Finding>; 3],
+    software: &mut SoftwareGrowth,
+    name_search: &str,
+    coverage: Coverage,
+    net: Option<i128>,
+) -> Result<Comparison> {
     let (software_growth, software_decline) = software.finish(name_search);
     Ok(Comparison {
         directory_net_bytes: net.map(|bytes| bytes.to_string()),

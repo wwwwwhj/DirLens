@@ -2,6 +2,10 @@ use super::*;
 use cpui::{Context, Key, Offscreen};
 use dir_lens::db::Sort;
 
+#[path = "../src/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 fn click_at(ctx: &mut Context, surface: &mut Offscreen, app: &mut Lens, pos: (f32, f32)) {
     // 表单变化会改变按钮的可用状态，先让命中测试使用最新布局。
     ctx.input.pointer = Some(pos);
@@ -132,9 +136,8 @@ fn window_preferences_survive_restart_and_preserve_manual_size() {
 
 #[test]
 fn mixed_pages_annotation_and_cancel() {
-    let home = std::env::current_exe()
-        .unwrap()
-        .with_file_name("dir-lens-fixture");
+    let temp = TestDir::new("desktop-fixture");
+    let home = temp.0.clone();
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
@@ -641,9 +644,8 @@ fn real_inventory_and_analysis() {
 #[test]
 fn changes_count_parents_once_and_separate_unmatched_paths() {
     use dir_lens::{db, rules::Rules, software::Catalog};
-    let home = std::env::current_exe()
-        .unwrap()
-        .with_file_name("dir-lens-changes");
+    let temp = TestDir::new("desktop-changes");
+    let home = temp.0.clone();
     let svc = worker::prepare(home.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
     let rules =
         Rules::with_custom(std::sync::Arc::new(Catalog::default()), Vec::new(), true).unwrap();
@@ -714,10 +716,11 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
+    assert!(app.current(), "初始快照读取失败，{}", app.notice);
     app.navigate(Tab::Space);
     step(&mut app, None, "space");
     dpi_dark(&mut app, 1400, 880, 1., "dark_space");
-    assert_eq!(app.space.map.as_ref().unwrap().rows.len(), 12);
+    assert_eq!(app.space.map.as_ref().map(|p| p.rows.len()), Some(12), "{}", app.notice);
     app.send(Work::PathTrend(r"C:\设计素材".into()));
     step(&mut app, None, "");
     let points = &app.space.trend.as_ref().unwrap().1;
@@ -792,9 +795,8 @@ fn sample_rule() -> dir_lens::settings::CustomRule {
 #[test]
 fn categories_rules_and_dpi() {
     use dir_lens::{db, rules::Rules, software::Catalog};
-    let home = std::env::current_exe()
-        .unwrap()
-        .with_file_name("dir-lens-categories");
+    let temp = TestDir::new("desktop-categories");
+    let home = temp.0.clone();
     let svc = worker::prepare(home.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
     let store = &svc.preferences;
     let saved = store.save_rule(sample_rule()).unwrap();

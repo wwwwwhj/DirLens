@@ -207,7 +207,9 @@ unsafe extern "system" fn window_proc(
         let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
         if cds.dwData == active.id as usize && REPLY_STATE.get() == 0 {
             let len = cds.cbData as usize;
-            if !(20..=72 * 1024 * 1024).contains(&len)
+            if len > 72 * 1024 * 1024 {
+                REPLY_STATE.set(-2);
+            } else if len < 20
                 || cds.lpData.is_null()
                 || !valid_reply(
                     unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), len) },
@@ -650,21 +652,28 @@ impl Everything {
         date_modified: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Batch> {
-        self.request(
-            Query {
-                search: path_search("file: path:", Path::new(scope)),
-                offset,
-                max: ROLLUP_BATCH,
-                flags: FULL_PATH
-                    | if file_size { SIZE } else { 0 }
-                    | if attributes { ATTRIBUTES } else { 0 }
-                    | if date_modified { DATE_MODIFIED } else { 0 },
-                sort: PATH_ASC,
-                files: true,
-                require_size: false,
-            },
-            cancel,
-        )
+        let fetch = |max| {
+            self.request(
+                Query {
+                    search: path_search("file: path:", Path::new(scope)),
+                    offset,
+                    max,
+                    flags: FULL_PATH
+                        | if file_size { SIZE } else { 0 }
+                        | if attributes { ATTRIBUTES } else { 0 }
+                        | if date_modified { DATE_MODIFIED } else { 0 },
+                    sort: PATH_ASC,
+                    files: true,
+                    require_size: false,
+                },
+                cancel.clone(),
+            )
+        };
+        // 减少整卷 IPC 往返。超长路径使回复超限时仅重取当前页，格式或内容校验失败仍直接报错。
+        match fetch(2 * ROLLUP_BATCH) {
+            Err(e) if e.code == "sdk_reply_size" => fetch(ROLLUP_BATCH),
+            result => result,
+        }
     }
 
     pub fn query_rollup(&self, scope: &str, offset: u32, cancel: Arc<AtomicBool>) -> Result<Batch> {
@@ -947,6 +956,7 @@ impl Worker {
             pump();
             match (PENDING.get().map(|p| p.id), REPLY_STATE.get()) {
                 (Some(active), 1) if active == id => return WaitResult::Reply,
+                (_, -2) => return WaitResult::TooLarge,
                 (_, -1) => return WaitResult::Invalid,
                 _ if Instant::now() >= deadline => return WaitResult::Timeout,
                 _ => {}
@@ -979,6 +989,7 @@ impl Worker {
                     }
                     res
                 }
+                WaitResult::TooLarge => Err(Error::new("sdk_reply_size", "SDK2 回复超过大小限制")),
                 WaitResult::Invalid => Err(Error::new("sdk_reply", "SDK2 回复格式或字段无效")),
                 reason => {
                     let outcome = self.send(&replacement_query(), true);
@@ -1099,6 +1110,7 @@ fn replacement_query() -> Query {
 }
 enum WaitResult {
     Reply,
+    TooLarge,
     Cancelled,
     Timeout,
     Invalid,

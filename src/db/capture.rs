@@ -73,6 +73,10 @@ pub(crate) struct Capture {
     counts: Counts,
 }
 
+const SIZE_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS directory_parent_size ON directory(parent_id,bytes DESC,name COLLATE NOCASE,id);
+    CREATE INDEX IF NOT EXISTS directory_size ON directory(bytes DESC,id);";
+
 impl Capture {
     pub(crate) fn open(home: &Path, id: i64, preview: u32) -> Result<Self> {
         let file = home.join("inventory.sqlite3");
@@ -120,12 +124,14 @@ impl Capture {
                 purpose TEXT NOT NULL,owner_level TEXT NOT NULL,attribution INTEGER NOT NULL,
                 parent_id INTEGER,size_state TEXT NOT NULL,has_children INTEGER NOT NULL DEFAULT 0,
                 system_scope TEXT NOT NULL,junk_class TEXT NOT NULL,deletability TEXT NOT NULL,modified INTEGER);
-            CREATE INDEX directory_parent_size ON directory(parent_id,bytes DESC,name COLLATE NOCASE,id);
             CREATE INDEX directory_parent_name ON directory(parent_id,name COLLATE NOCASE,id);
-            CREATE INDEX directory_size ON directory(bytes DESC,id);
             CREATE INDEX directory_unlinked ON directory(parent) WHERE parent_id IS NULL AND parent<>X'';
             CREATE TABLE file(snapshot INTEGER NOT NULL REFERENCES payload(id),
                 parent_id INTEGER, name TEXT NOT NULL, bytes INTEGER, modified INTEGER, attrs INTEGER);")?;
+        // 未提供目录大小时，等文件汇总回填后再建大小索引，避免逐行重排。
+        if info.size_indexed {
+            conn.execute_batch(SIZE_INDEXES)?;
+        }
         conn.execute("INSERT INTO payload VALUES(?1,?2)", params![id, name])?;
         // 候选只随唯一证据展开一次，避免为同一软件的每个目录写入相同的名称和两个索引。
         conn.execute("INSERT INTO explanation SELECT id,snapshot,value FROM catalog.explanation WHERE snapshot=?1",[id])?;
@@ -218,6 +224,7 @@ impl Capture {
     ) -> Result<Snapshot> {
         let id = self.id;
         let conn = &self.conn;
+        conn.execute_batch(SIZE_INDEXES)?;
         if state == "complete" {
             super::rollup_parents(conn, id, false)?;
         }
@@ -230,11 +237,14 @@ impl Capture {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS file_parent_size ON file(parent_id,bytes DESC);
              CREATE INDEX IF NOT EXISTS file_large ON file(bytes DESC,name COLLATE NOCASE) WHERE bytes>=1048576;
+             CREATE INDEX IF NOT EXISTS file_aged ON file(snapshot,bytes DESC,modified)
+                 WHERE bytes>=1048576 AND modified>=1;
              CREATE INDEX IF NOT EXISTS directory_junk_size ON directory(bytes DESC,name COLLATE NOCASE,id)
                  WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
              CREATE INDEX IF NOT EXISTS directory_junk_class_size ON directory(junk_class,bytes DESC,name COLLATE NOCASE,id)
                  WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
              CREATE INDEX IF NOT EXISTS directory_purpose_size ON directory(purpose,bytes DESC,name COLLATE NOCASE,id);
+             CREATE INDEX IF NOT EXISTS directory_search_tail ON directory(substr(search,-16));
              CREATE INDEX IF NOT EXISTS directory_attribution ON directory(attribution);",
         )?;
         super::save_summaries(conn, id)?;

@@ -641,126 +641,95 @@ impl Service {
         let mut sizes = if let Some(capture) = staged.as_ref() {
             capture.rollup_targets()?
         } else {
-            self.db.read(move |conn| db::rollup_targets(conn, snapshot))?
+            self.db
+                .read(move |conn| db::rollup_targets(conn, snapshot))?
         };
-        sizes.build_parent_links();
         let inline_rollup = !self.fixture && !folder_size && file_size;
-        let mut end: u32 = 0;
-        let mut prev_page = HashSet::new();
-        let mut cur_page = HashSet::new();
-        let mut scratch = String::new();
-        let mut last_parent: Option<(PathBuf, Option<i64>, Option<usize>)> = None;
-        let mut stored_batch = Vec::new();
-        for _ in 0..ROLLUP_MAX_PAGES {
-            check_rollup_cancel(cancel)?;
-            let offset = end.saturating_sub(ROLLUP_OVERLAP);
-            let batch = if self.fixture {
-                fixture_rollup(scope)
-            } else {
-                self.sdk.query_all_files(
-                    scope,
-                    offset,
-                    file_size,
-                    attrs,
-                    date_modified,
-                    cancel.clone(),
-                )?
-            };
-            let next = if self.fixture {
-                None
-            } else {
-                next_page_end(end, offset, &batch)
-            };
-            stored_batch.clear();
-            stored_batch.reserve(batch.rows.len());
-            for row in batch.rows {
-                check_rollup_cancel(cancel)?;
-                if !in_scope(scope, &row.path) {
-                    continue;
+        if inline_rollup {
+            sizes.build_parent_links();
+        }
+        db::phase("files_start");
+        // 两个零容量通道限制在途页数。去重和汇总保持单线程页序，写库失败优先于预取错误。
+        let complete = std::thread::scope(|threads| -> Result<bool> {
+            let (pages, receive) = std::sync::mpsc::sync_channel(0);
+            threads.spawn(move || {
+                let mut end = 0u32;
+                for _ in 0..ROLLUP_MAX_PAGES {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let offset = end.saturating_sub(ROLLUP_OVERLAP);
+                    let start = Instant::now();
+                    let result = if self.fixture {
+                        Ok(fixture_rollup(scope))
+                    } else {
+                        self.sdk.query_all_files(
+                            scope,
+                            offset,
+                            file_size,
+                            attrs,
+                            date_modified,
+                            cancel.clone(),
+                        )
+                    };
+                    db::elapsed("file_fetch_us", start);
+                    let next = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|batch| next_page_end(end, offset, batch));
+                    let complete = result.as_ref().is_ok_and(|batch| {
+                        self.fixture || offset.saturating_add(batch.received) >= batch.total
+                    });
+                    if pages.send((result, complete)).is_err() {
+                        break;
+                    }
+                    let Some(n) = next else { break };
+                    end = n;
                 }
-                let Some(file_name) = row.path.file_name() else {
-                    continue;
-                };
-                let Some(parent) = row.path.parent() else {
-                    continue;
-                };
-                let (directory, nearest) = match &last_parent {
-                    Some((cached, dir, near)) if cached.as_path() == parent => (*dir, *near),
-                    _ => {
-                        let exact = sizes.find_exact(parent, &mut scratch);
-                        let dir = exact.map(|idx| sizes.node_id(idx));
-                        let near = exact.or_else(|| sizes.find_nearest(parent, &mut scratch));
-                        last_parent = Some((parent.to_owned(), dir, near));
-                        (dir, near)
-                    }
-                };
-                let key = (
-                    directory,
-                    directory.is_none().then(|| parent.to_owned()),
-                    file_name.to_owned(),
-                );
-                let seen = prev_page.contains(&key);
-                if cur_page.insert(key) && !seen {
-                    if inline_rollup
-                        && let Some(idx) = nearest
-                    {
-                        sizes.add_file_at(idx, row.bytes)?;
-                    }
-                    if directory.is_some() || same_scope_root(parent, scope) {
-                        stored_batch.push(db::StoredFile {
-                            parent_id: directory,
-                            name: file_name.to_string_lossy().into_owned(),
-                            bytes: row.bytes,
-                            modified: row.modified,
-                            attrs: row.attributes,
-                        });
-                    }
-                }
-            }
-            if !stored_batch.is_empty() {
-                if let Some(capture) = staged.as_mut() {
-                    capture.append_files(&stored_batch)?;
-                } else {
-                    let rows = std::mem::take(&mut stored_batch);
-                    self.db
-                        .write_task(move |conn| db::insert_files(conn, snapshot, &rows, false))?;
-                }
-            }
-            let Some(next_end) = next else {
-                let complete = self.fixture || offset.saturating_add(batch.received) >= batch.total;
-                if let Some(capture) = staged.as_mut() {
-                    capture.mark_files_complete(complete);
-                    if inline_rollup && complete {
-                        sizes.propagate_to_ancestors()?;
-                        capture.apply_inline_rollup(sizes)?;
-                    }
-                } else {
-                    self.db
-                        .write_task(move |conn| db::insert_files(conn, snapshot, &[], complete))?;
-                    if inline_rollup && complete {
-                        sizes.propagate_to_ancestors()?;
+            });
+            let (send, files) = std::sync::mpsc::sync_channel::<Vec<db::StoredFile>>(0);
+            let staged = &mut *staged;
+            let writer = threads.spawn(move || -> Result<()> {
+                for rows in files {
+                    let start = Instant::now();
+                    if let Some(capture) = staged.as_mut() {
+                        capture.append_files(&rows)?;
+                    } else {
                         self.db.write_task(move |conn| {
-                            db::apply_main_inline_rollup(conn, snapshot, sizes)
+                            db::insert_files(conn, snapshot, &rows, false)
                         })?;
                     }
+                    db::elapsed("file_write_us", start);
                 }
-                return Ok(());
-            };
-            end = next_end;
-            std::mem::swap(&mut prev_page, &mut cur_page);
-            cur_page.clear();
-        }
+                Ok(())
+            });
+            let prepared =
+                prepare_inventory_files(scope, inline_rollup, &mut sizes, cancel, receive, send);
+            writer
+                .join()
+                .map_err(|_| Error::new("job_failed", "文件写入线程已退出"))??;
+            prepared
+        })?;
+        db::phase("files_written");
         if let Some(capture) = staged.as_mut() {
-            capture.mark_files_complete(false);
+            capture.mark_files_complete(complete);
+        } else {
+            self.db
+                .write_task(move |conn| db::insert_files(conn, snapshot, &[], complete))?;
+        }
+        if inline_rollup && complete {
+            sizes.propagate_to_ancestors()?;
+            if let Some(capture) = staged.as_mut() {
+                capture.apply_inline_rollup(sizes)?;
+            } else {
+                self.db
+                    .write_task(move |conn| db::apply_main_inline_rollup(conn, snapshot, sizes))?;
+            }
         }
         Ok(())
     }
     pub fn snapshots(&self, scope: String) -> Result<Vec<Snapshot>> {
-        let mounted = if self.fixture {
-            "fixture".to_string()
-        } else {
-            volume_id(&scope)
-        };
+        let mounted = volume_id(&scope);
         self.db
             .call(move |conn| db::mounted_snapshots(conn, &scope, &mounted))
     }
@@ -1048,6 +1017,9 @@ impl Service {
         let svc = self.clone();
         self.spawn_job(id, "directory-update", move || {
             let result = svc.update_directory(id, &info, &root, &cancel);
+            if result.is_ok() {
+                svc.db.refresh_search();
+            }
             svc.complete(id, result);
         })?;
         Ok(id)
@@ -1642,6 +1614,85 @@ fn next_page_end(previous_end: u32, offset: u32, batch: &Batch) -> Option<u32> {
     (batch.received > 0 && end > previous_end && end < batch.total).then_some(end)
 }
 
+fn prepare_inventory_files(
+    scope: &str,
+    inline_rollup: bool,
+    sizes: &mut db::RollupSizes,
+    cancel: &AtomicBool,
+    pages: impl IntoIterator<Item = (Result<Batch>, bool)>,
+    send: std::sync::mpsc::SyncSender<Vec<db::StoredFile>>,
+) -> Result<bool> {
+    let mut prev_page = HashSet::new();
+    let mut cur_page = HashSet::new();
+    let mut scratch = String::new();
+    let mut last_parent: Option<(PathBuf, Option<i64>, Option<usize>)> = None;
+    let mut complete = false;
+    for (batch, done) in pages {
+        let batch = batch?;
+        let start = Instant::now();
+        let mut stored_batch = Vec::with_capacity(batch.rows.len());
+        cur_page.reserve(batch.rows.len());
+        for row in batch.rows {
+            check_rollup_cancel(cancel)?;
+            if !in_scope(scope, &row.path) {
+                continue;
+            }
+            let Some(file_name) = row.path.file_name() else {
+                continue;
+            };
+            let Some(parent) = row.path.parent() else {
+                continue;
+            };
+            let (directory, nearest) = match &last_parent {
+                Some((cached, dir, near)) if cached.as_os_str() == parent.as_os_str() => {
+                    (*dir, *near)
+                }
+                _ => {
+                    let exact = sizes.find_exact(parent, &mut scratch);
+                    let dir = exact.map(|idx| sizes.node_id(idx));
+                    let near = if inline_rollup {
+                        exact.or_else(|| sizes.find_nearest(parent, &mut scratch))
+                    } else {
+                        None
+                    };
+                    last_parent = Some((parent.to_owned(), dir, near));
+                    (dir, near)
+                }
+            };
+            let key = (
+                directory,
+                directory.is_none().then(|| parent.to_owned()),
+                file_name.to_owned(),
+            );
+            let seen = prev_page.contains(&key);
+            if cur_page.insert(key) && !seen {
+                if let Some(idx) = nearest {
+                    sizes.add_file_at(idx, row.bytes)?;
+                }
+                if directory.is_some() || same_scope_root(parent, scope) {
+                    stored_batch.push(db::StoredFile {
+                        parent_id: directory,
+                        name: file_name.to_string_lossy().into_owned(),
+                        bytes: row.bytes,
+                        modified: row.modified,
+                        attrs: row.attributes,
+                    });
+                }
+            }
+        }
+        db::elapsed("file_prepare_us", start);
+        if !stored_batch.is_empty() {
+            send.send(stored_batch)
+                .map_err(|_| Error::new("job_failed", "文件写入线程已退出"))?;
+        }
+        complete = done;
+        std::mem::swap(&mut prev_page, &mut cur_page);
+        cur_page.clear();
+    }
+    check_rollup_cancel(cancel)?;
+    Ok(complete)
+}
+
 fn collect_rollup_sizes(
     scope: &str,
     sizes: &mut db::RollupSizes,
@@ -1779,7 +1830,7 @@ pub fn volume_id(scope: &str) -> String {
 }
 
 pub fn verify_volume(info: &Snapshot) -> Result<()> {
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     if info.volume_id == "fixture" {
         return Ok(());
     }
@@ -1854,7 +1905,8 @@ fn drive_info(scope: &str) -> DriveInfo {
 
 fn fixture_drive(scope: &str) -> DriveInfo {
     DriveInfo {
-        volume_id: "fixture".into(),
+        // 桌面和 CLI 测试链接普通库。合成目录和容量仍走真实卷身份校验。
+        volume_id: volume_id(scope),
         scope: scope.to_owned(),
         letter: scope
             .chars()
@@ -2026,6 +2078,48 @@ mod tests {
             );
             assert_eq!(result.unwrap_err().code, expected);
         }
+    }
+
+    #[test]
+    fn inventory_writes_overlapping_files_once_and_keeps_distinct_case() -> Result<()> {
+        let mut sizes = db::RollupSizes::default();
+        sizes.insert(r"C:\test".into(), 7);
+        let page = |names: &[&str]| {
+            Ok(Batch {
+                received: names.len() as u32,
+                total: 3,
+                rows: names
+                    .iter()
+                    .map(|name| NativeRow {
+                        path: Path::new(r"C:\test").join(name),
+                        bytes: Some(3),
+                        modified: None,
+                        attributes: None,
+                    })
+                    .collect(),
+            })
+        };
+        let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let pages = [(page(&["a", "A"]), false), (page(&["A", "b", "b"]), true)];
+        assert!(prepare_inventory_files(
+            "C:\\",
+            true,
+            &mut sizes,
+            &AtomicBool::new(false),
+            pages,
+            send
+        )?);
+        let names: Vec<_> = receive
+            .into_iter()
+            .flatten()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, ["a", "A", "b"]);
+        assert_eq!(
+            sizes.get_mut(Path::new(r"C:\test")).unwrap().bytes(),
+            Some(9)
+        );
+        Ok(())
     }
 
     #[test]

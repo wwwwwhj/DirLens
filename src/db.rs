@@ -1296,7 +1296,11 @@ pub(super) fn read_rollup_targets(
         ..Default::default()
     };
     while let Some(row) = rows.next()? {
-        targets.insert_with_parent(decode(&row.get::<_, Vec<u8>>(0)?), row.get(1)?, row.get(2)?);
+        let native = row
+            .get_ref(0)?
+            .as_blob()
+            .map_err(|_| Error::new("database", "目录路径格式错误"))?;
+        targets.insert_with_parent(decode(native), row.get(1)?, row.get(2)?);
     }
     Ok(targets)
 }
@@ -1467,7 +1471,12 @@ pub struct AgedFile {
 }
 
 pub(crate) fn aged_files(
-    conn: &Connection, id: i64, view: &View, offset: u32, limit: u32, rules: &Rules,
+    conn: &Connection,
+    id: i64,
+    view: &View,
+    offset: u32,
+    limit: u32,
+    rules: &Rules,
 ) -> Result<Vec<AgedFile>> {
     if !has_files(conn, id)? {
         return Ok(Vec::new());
@@ -1482,46 +1491,91 @@ pub(crate) fn aged_files(
         Sort::Smallest => "(f.bytes IS NULL),f.bytes",
         _ => "f.bytes DESC",
     };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT f.parent_id,d.native,d.bytes,d.size_state,f.name,f.bytes,f.modified,f.attrs
-         FROM {schema}.file f LEFT JOIN {schema}.directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-         WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2
-         AND (?3='' OR instr(coalesce(d.search || '\\',?4) || lower(f.name),?3)>0)
-         ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
-    ))?;
-    let mut rows = stmt.query(params![
-        id, view.modified_through, view.search.trim().to_lowercase(), info.scope.to_lowercase(),
-        limit, offset
-    ])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let parent = row.get(0)?;
-        let native: Option<Vec<u8>> = row.get(1)?;
-        let name: String = row.get(4)?;
-        let path = joined_file_path(&info.scope, native.as_deref(), &name);
-        let bytes: Option<i64> = row.get(5)?;
-        let attributes = row.get(7)?;
-        out.push(AgedFile {
-            parent,
-            parent_bytes: if parent.is_none() {
-                info.volume_used_bytes.clone()
-            } else if row.get::<_, Option<String>>(3)?.as_deref() == Some("partial") {
-                None
+    let search = view.search.trim().to_lowercase();
+    let scope = info.scope.to_lowercase();
+    let fields = "f.parent_id,d.native,d.bytes,d.size_state,f.name,f.bytes,f.modified,f.attrs";
+    let join =
+        format!("LEFT JOIN {schema}.directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot");
+    // 无搜索词时先取一页文件，再关联父目录，深页跳过的行无需回表读取路径。
+    let query = |index: &str| -> Result<Vec<AgedFile>> {
+        let sql = if search.is_empty() {
+            let filter = if index.is_empty() {
+                ""
             } else {
-                row.get::<_, Option<i64>>(2)?.map(|n| n.to_string())
-            },
-            file: FileEntry {
-                name,
-                path: path.to_string_lossy().into_owned(),
-                bytes: bytes.map(|n| n.to_string()),
-                size_state: if bytes.is_some() { "indexed" } else { "not_indexed" },
-                attributes,
-                modified: row.get(6)?,
-                attribution: rules.explain_file(&path, attributes),
-            },
-        });
+                "AND f.bytes>=1048576"
+            };
+            format!("WITH hit AS MATERIALIZED (
+                 SELECT f.rowid AS fid FROM {schema}.file f {index} WHERE f.snapshot=?1 AND f.modified>=1 AND f.modified<=?2 {filter}
+                 ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6)
+                 SELECT {fields} FROM hit CROSS JOIN {schema}.file f ON f.rowid=hit.fid {join}
+                 ORDER BY {order},f.rowid")
+        } else {
+            format!(
+                "SELECT {fields} FROM {schema}.file f {join}
+                 WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2
+                 AND instr(coalesce(d.search || '\\',?4) || lower(f.name),?3)>0
+                 ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![
+            id,
+            view.modified_through,
+            search,
+            scope,
+            limit,
+            offset
+        ])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let parent = row.get(0)?;
+            let native: Option<Vec<u8>> = row.get(1)?;
+            let name: String = row.get(4)?;
+            let path = joined_file_path(&info.scope, native.as_deref(), &name);
+            let bytes: Option<i64> = row.get(5)?;
+            let attributes = row.get(7)?;
+            out.push(AgedFile {
+                parent,
+                parent_bytes: if parent.is_none() {
+                    info.volume_used_bytes.clone()
+                } else if row.get::<_, Option<String>>(3)?.as_deref() == Some("partial") {
+                    None
+                } else {
+                    row.get::<_, Option<i64>>(2)?.map(|n| n.to_string())
+                },
+                file: FileEntry {
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                    bytes: bytes.map(|n| n.to_string()),
+                    size_state: if bytes.is_some() {
+                        "indexed"
+                    } else {
+                        "not_indexed"
+                    },
+                    attributes,
+                    modified: row.get(6)?,
+                    attribution: rules.explain_file(&path, attributes),
+                },
+            });
+        }
+        Ok(out)
+    };
+    // 只有整页都落在大文件索引内，才能直接沿用原始偏移和同大小文件的 rowid 顺序。
+    if view.sort == Sort::Largest && search.is_empty() {
+        // 旧快照的大小索引没有修改时间，深页逐行随机读取比顺序扫描昂贵。
+        let index = if has_schema_index(conn, &schema, "file_aged")? {
+            "INDEXED BY file_aged"
+        } else if offset < SEARCH_WINDOW && has_schema_index(conn, &schema, "file_large")? {
+            "INDEXED BY file_large"
+        } else {
+            return query("");
+        };
+        let page = query(index)?;
+        if page.len() == limit as usize {
+            return Ok(page);
+        }
     }
-    Ok(out)
+    query("")
 }
 
 pub fn direct_files(
@@ -2577,7 +2631,8 @@ pub fn locate_directory(
         return Err(Error::new("node_missing", "这份快照没有完全相同的路径"));
     } else {
         let mut stmt =
-            conn.prepare("SELECT id FROM directory WHERE snapshot=?1 AND search=?2 LIMIT 2")?;
+            conn.prepare("SELECT id FROM directory WHERE snapshot=?1 AND search=?2
+                          AND substr(search,-16)=substr(?2,-16) LIMIT 2")?;
         let mut rows = stmt.query(params![id, normalized.to_lowercase()])?;
         let key = rows
             .next()?
@@ -4593,21 +4648,25 @@ fn has_schema_index(conn: &Connection, schema: &str, name: &str) -> Result<bool>
 }
 
 fn save_summaries(conn: &Connection, id: i64) -> Result<()> {
-    save_class_summary(conn, id)?;
     save_software_summary(conn, id)?;
     save_project_summary(conn, id)?;
-    save_insight_summary(conn, id)
-}
-
-fn save_class_summary(conn: &Connection, id: i64) -> Result<()> {
+    let (payload, (count, bytes, missing)) = compute_insight_candidates(conn, id, "main")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS main.class_summary(
              slot INTEGER PRIMARY KEY, count INTEGER NOT NULL, bytes TEXT, missing INTEGER NOT NULL);",
     )?;
-    let (count, bytes, missing) = class_totals(conn, id, "main")?;
+
     conn.execute(
         "INSERT OR REPLACE INTO main.class_summary(slot,count,bytes,missing) VALUES(1,?1,?2,?3)",
         params![count, bytes, missing],
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.insight_summary(
+             slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO main.insight_summary(slot,version,value) VALUES(1,?1,?2)",
+        params![INSIGHT_CACHE_VER, wire(&payload)?],
     )?;
     Ok(())
 }
@@ -4733,16 +4792,11 @@ pub fn classification_summary(conn: &Connection, id: i64) -> Result<Classificati
     Ok(result)
 }
 
-fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<(u32, Option<String>, u32)> {
-    struct Frame {
-        path: Vec<u8>,
-        bytes: Option<u64>,
-        excluded: bool,
-        child_count: u32,
-        child_sum: u128,
-        child_missing: u32,
-    }
-    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")? {
+type ClassTotals = (u32, Option<String>, u32);
+
+fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<ClassTotals> {
+    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")?
+    {
         "INDEXED BY directory_snapshot_id"
     } else {
         "NOT INDEXED"
@@ -4773,6 +4827,22 @@ fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<(u32, Option
         }
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(sorted_class_totals(entries.iter().map(
+        |(path, protected, bytes)| (path.as_slice(), *protected, *bytes),
+    )))
+}
+
+fn sorted_class_totals<'a>(
+    entries: impl Iterator<Item = (&'a [u8], bool, Option<u64>)>,
+) -> ClassTotals {
+    struct Frame<'a> {
+        path: &'a [u8],
+        bytes: Option<u64>,
+        excluded: bool,
+        child_count: u32,
+        child_sum: u128,
+        child_missing: u32,
+    }
     let mut stack = Vec::<Frame>::new();
     let mut sum = 0_u128;
     let (mut count, mut missing) = (0_u32, 0_u32);
@@ -4803,7 +4873,7 @@ fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<(u32, Option
     for (path, is_prot, bytes) in entries {
         while stack
             .last()
-            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(&frame.path))
+            .is_some_and(|frame| path.len() <= frame.path.len() || !path.starts_with(frame.path))
         {
             let frame = stack.pop().unwrap();
             pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
@@ -4829,11 +4899,11 @@ fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<(u32, Option
     while let Some(frame) = stack.pop() {
         pop_frame(frame, &mut stack, &mut count, &mut sum, &mut missing);
     }
-    Ok((
+    (
         count,
         (count == 0 || missing < count).then(|| sum.to_string()),
         missing,
-    ))
+    )
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InsightCandidateMeta {
@@ -4874,7 +4944,11 @@ impl InsightTier {
     }
 }
 
-fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Result<[InsightTier; 2]> {
+fn compute_insight_candidates(
+    conn: &Connection,
+    id: i64,
+    schema: &str,
+) -> Result<([InsightTier; 2], ClassTotals)> {
     struct Frame {
         id: i64,
         path: Vec<u8>,
@@ -4887,6 +4961,7 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
     struct RawEntry {
         path: Vec<u8>,
         is_prot: bool,
+        is_junk: bool,
         id: i64,
         text_path: String,
         bytes: Option<u64>,
@@ -4916,7 +4991,8 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
         stmt.query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")? {
+    let index_hint = if schema == "main" && has_schema_index(conn, "main", "directory_snapshot_id")?
+    {
         "INDEXED BY directory_snapshot_id"
     } else {
         "NOT INDEXED"
@@ -4926,7 +5002,8 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
         "SELECT id, native, attribution,
                 deletability='do_not_delete' AS is_prot,
                 (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable') AS maybe_low_risk,
-                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes
+                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes,
+                junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp') AS is_junk
          FROM {schema}.directory {index_hint}
          WHERE snapshot=?1 AND (deletability='do_not_delete'
            OR (system_scope<>'system_core'
@@ -4952,13 +5029,15 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
             }
             let attribution: i64 = row.get(2)?;
             let maybe_low_risk = row.get::<_, i64>(4)? != 0;
-            let low_risk_cache = !is_prot && maybe_low_risk && low_risk_evidences.contains(&attribution);
+            let low_risk_cache =
+                !is_prot && maybe_low_risk && low_risk_evidences.contains(&attribution);
             let bytes = row
                 .get::<_, Option<i64>>(5)?
                 .and_then(|v| u64::try_from(v).ok());
             entries.push(RawEntry {
                 path,
                 is_prot,
+                is_junk: row.get(6)?,
                 id: node_id,
                 text_path,
                 bytes,
@@ -4967,6 +5046,13 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
         }
     }
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| b.is_prot.cmp(&a.is_prot)));
+    // 洞察还包含开发目录，分类统计只复用垃圾候选和受保护路径，不能让开发目录遮蔽子项。
+    let totals = sorted_class_totals(
+        entries
+            .iter()
+            .filter(|e| e.is_prot || e.is_junk)
+            .map(|e| (e.path.as_slice(), e.is_prot, e.bytes)),
+    );
     let mut stack = Vec::<Frame>::new();
     let mut out = Default::default();
     let pop_frame = |frame: Frame, stack: &mut Vec<Frame>, out: &mut [InsightTier; 2]| {
@@ -5012,20 +5098,7 @@ fn compute_insight_candidates(conn: &Connection, id: i64, schema: &str) -> Resul
     while let Some(frame) = stack.pop() {
         pop_frame(frame, &mut stack, &mut out);
     }
-    Ok(out)
-}
-
-pub(super) fn save_insight_summary(conn: &Connection, id: i64) -> Result<()> {
-    let payload = compute_insight_candidates(conn, id, "main")?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS main.insight_summary(
-             slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
-    )?;
-    conn.execute(
-        "INSERT OR REPLACE INTO main.insight_summary(slot,version,value) VALUES(1,?1,?2)",
-        params![INSIGHT_CACHE_VER, wire(&payload)?],
-    )?;
-    Ok(())
+    Ok((out, totals))
 }
 
 /// Streams non-overlapping candidate directories (excluding ancestors of do_not_delete items)
@@ -5053,7 +5126,7 @@ pub fn insight_candidates_meta(conn: &Connection, id: i64) -> Result<(Snapshot, 
     {
         return Ok((info, cached));
     }
-    let out = compute_insight_candidates(conn, id, &schema)?;
+    let (out, _) = compute_insight_candidates(conn, id, &schema)?;
     if info.state == "complete" {
         write_main_cache(conn, &info, INSIGHT_CACHE_KIND, INSIGHT_CACHE_VER, &out);
     }
@@ -5109,10 +5182,16 @@ pub fn find_directories_by_searches(
     }
     if schema != "main" {
         // 无路径二级索引时将全部热点合成一次查询，避免每个未命中项读一遍快照。
+        // 只索引路径末尾以控制快照体积，命中后仍用完整路径核对同名目录。
+        let tail = if has_schema_index(conn, &schema, "directory_search_tail")? {
+            "AND substr(search,-16) IN (SELECT substr(value,-16) FROM json_each(?2))"
+        } else {
+            ""
+        };
         let found = conn
             .prepare(&format!(
-                "SELECT search,min(id) FROM {schema}.directory NOT INDEXED
-             WHERE snapshot=?1 AND search IN (SELECT value FROM json_each(?2)) GROUP BY search"
+                "SELECT search,min(id) FROM {schema}.directory
+             WHERE snapshot=?1 {tail} AND search IN (SELECT value FROM json_each(?2)) GROUP BY search"
             ))?
             .query_map(params![snapshot_id, wire(&searches)?], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -5938,6 +6017,17 @@ mod tests {
         let latest = snapshot(&conn, second)?;
         assert!(node(&conn, id, keep.id)?.saved.unwrap().needs_confirmation);
         let comparison = crate::growth::compare(&conn, reference(&earlier), reference(&latest))?;
+        let mut history = crate::growth::HistorySearch::new(&home.0);
+        for term in ["no match", "", "KEEP", "c:/keep"] {
+            let cached = history.search(reference(&earlier), reference(&latest), term)?;
+            let fresh = crate::growth::search_changes(
+                &conn,
+                reference(&earlier),
+                reference(&latest),
+                term,
+            )?;
+            assert_eq!(wire(&cached)?, wire(&fresh)?);
+        }
         let detail = crate::growth::breakdown(
             &conn,
             reference(&earlier),
@@ -5948,6 +6038,11 @@ mod tests {
         assert_eq!(detail.rows[0].name, "cache.bin");
         assert_eq!(detail.rows[0].delta_bytes.as_deref(), Some("20"));
         files::release(&conn)?;
+        conn.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [second])?;
+        assert!(matches!(
+            history.search(reference(&earlier), reference(&latest), ""),
+            Err(e) if e.code == "snapshot_stale"
+        ));
         let abandoned = begin(&mut conn, scope, SOURCE, true, false, None)?;
         insert(&mut conn, abandoned, batch(&[r"C:\test"])?)?;
         drop(Capture::open(&home.0, abandoned, 1)?);
@@ -6161,6 +6256,19 @@ mod tests {
         ];
         assert_eq!(insert_files(&mut conn, id, &files, true).unwrap(), 3);
         assert!(has_files(&conn, id).unwrap());
+        let mut view = View {
+            modified_through: Some(1_700_000_000_000),
+            sort: Sort::Largest,
+            ..Default::default()
+        };
+        let names = |v: &View, offset, limit| {
+            aged_files(&conn, id, v, offset, limit, &rules).unwrap()
+                .into_iter().map(|f| f.file.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&view, 0, 2), ["Setup.MSI", "root.bin"]);
+        assert_eq!(names(&view, 1, 2), ["root.bin", "tiny.txt"]);
+        view.search = "downloads".into();
+        assert_eq!(names(&view, 0, 2), ["Setup.MSI", "tiny.txt"]);
         let large = large_files(&conn, id, 10).unwrap();
         assert_eq!(large.len(), 3);
         assert_eq!(large[0].path, r"C:\Downloads\Setup.MSI");
@@ -6234,11 +6342,52 @@ mod tests {
         )
         .unwrap();
         cap.append(batch2).unwrap();
+        let files = [
+            ("z", Some(8), Some(1_048_576)),
+            ("a", Some(1), Some(1_048_576)),
+            ("no-date", None, Some(2_000_000)),
+            ("small", Some(1), Some(10)),
+            ("unknown", Some(2), None),
+        ]
+        .map(|(name, modified, bytes)| StoredFile {
+            parent_id: None,
+            name: name.into(),
+            modified,
+            bytes,
+            attrs: None,
+        });
+        cap.append_files(&files).unwrap();
+        cap.mark_files_complete(true);
         cap.publish("complete", 3, |_| Ok(())).unwrap();
         files::release(&conn).unwrap();
 
         let schema = files::bind(&conn, id).unwrap();
         assert_ne!(schema, "main");
+        let view = View {
+            modified_through: Some(8),
+            sort: Sort::Largest,
+            ..Default::default()
+        };
+        let page = |offset| {
+            aged_files(&conn, id, &view, offset, 2, &rules)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.file.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(0), ["z", "a"]);
+        assert_eq!(page(1), ["a", "small"]);
+        assert_eq!(page(2), ["small", "unknown"]);
+        let hits = find_directories_by_searches(
+            &conn,
+            id,
+            &[
+                r"c:\users\demo\appdata\local\temp\cache1".into(),
+                r"d:\users\demo\appdata\local\temp\cache1".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
         let plan: String = conn
             .prepare(&format!(
                 "EXPLAIN QUERY PLAN SELECT id FROM {schema}.directory d INDEXED BY directory_junk_size
@@ -6444,7 +6593,7 @@ mod tests {
             serde_json::to_value(&live_projects).unwrap()
         );
         let (_, cached_insights) = insight_candidates_meta(&conn, id).unwrap();
-        let live_insights = compute_insight_candidates(&conn, id, &schema).unwrap();
+        let (live_insights, _) = compute_insight_candidates(&conn, id, &schema).unwrap();
         assert_eq!(
             serde_json::to_value(&cached_insights).unwrap(),
             serde_json::to_value(&live_insights).unwrap()

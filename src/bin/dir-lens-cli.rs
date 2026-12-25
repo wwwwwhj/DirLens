@@ -986,17 +986,24 @@ mod tests {
         let st = storage::initialize(sandbox.0.clone(), &[], true, true).unwrap();
         let svc =
             service::Service::with_storage(st, sandbox.0.join("missing.dll"), true, None).unwrap();
-        let job1 = svc.start("C:\\").unwrap();
-        while svc.job(job1).unwrap().finished.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let job2 = svc.start("C:\\").unwrap();
-        while svc.job(job2).unwrap().finished.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        for _ in 0..2 {
+            let id = svc.start("C:\\").unwrap();
+            let job = loop {
+                let job = svc.job(id).unwrap();
+                if job.finished.is_some() {
+                    break job;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert_eq!(job.state, "complete", "{:?}", job.error);
         }
         svc.db
             .write_task(|wconn| {
+                // 显式模拟换盘，避免采集失败也能通过未找到快照的断言。
+                assert_eq!(wconn.execute("UPDATE snapshot SET volume_id='fixture'", [])?, 2);
                 assert_eq!(pick_snapshot(wconn, Some("C:\\")).unwrap_err().code, "snapshot_missing");
+                let disconnected = db::snapshots(wconn, "C:\\")?.remove(0);
+                assert_eq!(service::verify_volume(&disconnected).unwrap_err().code, "volume_changed");
                 let mounted = service::volume_id("C:\\");
                 assert!(!mounted.is_empty());
                 wconn.execute("UPDATE snapshot SET volume_id=?1", [&mounted])?;
