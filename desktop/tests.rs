@@ -345,7 +345,7 @@ fn mixed_pages_annotation_and_cancel() {
     );
     assert_eq!(app.tree.entry().unwrap().id, Some(first_id));
     assert!(app.tree.open(app.tree.selected));
-    assert_eq!(app.history.update_count(id), 1);
+    assert_eq!(app.history.list.update_count(id), 1);
     assert!(app.history.updated_at(id, r"C:\合成测试目录 000000\子目录 000").is_some());
     assert!(app.history.updated_at(id, r"C:\合成测试目录 0000001").is_none());
     app.navigate(Tab::Space);
@@ -394,7 +394,7 @@ fn mixed_pages_annotation_and_cancel() {
     );
     assert_eq!(app.history.snapshots.len(), 2);
     app.history.manage = true;
-    app.history.expanded_updates = Some(id);
+    app.history.list.expanded_updates = Some(id);
     step(&mut app, None, "snapshots");
     app.history.manage = false;
     let r = app.history.result.as_ref().unwrap();
@@ -639,6 +639,70 @@ fn real_inventory_and_analysis() {
             );
         }
     }
+}
+
+#[test]
+fn maintenance_manages_offline_volumes_without_switching_workspace() {
+    use dir_lens::db;
+    let temp = TestDir::new("maintenance");
+    let svc = worker::prepare(temp.0.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
+    let mut drive = svc.drives().remove(0);
+    let old = svc
+        .db
+        .call(move |conn| {
+            let mut capture = |scope, drive: &DriveInfo| {
+                let id = db::begin(conn, scope, "fixture", true, false, Some(drive))?;
+                db::finish(conn, id, "complete")
+            };
+            capture(r"C:\", &drive)?;
+            drive.volume_id = "12345678:offline".into();
+            let old = capture(r"Z:\", &drive)?;
+            capture(r"Z:\", &drive)?;
+            drive.volume_id = "87654321:replacement".into();
+            capture(r"Z:\", &drive)?;
+            Ok(old)
+        })
+        .unwrap();
+    drop(svc);
+
+    let mut app = Lens::new(temp.0.clone(), true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    let generation = app.tree_gen;
+    app.open_settings(Section::Maintenance);
+    step(&mut app, None, "");
+    assert_eq!(app.admin.volume.0, r"C:\");
+    let offline = (old.scope.clone(), old.volume_id.clone());
+    app.admin.volume = offline.clone();
+    step(&mut app, None, "maintenance");
+    let volumes = app.admin.volumes.as_ref().unwrap();
+    assert_eq!(volumes.len(), 3);
+    let rows = &volumes[&offline].all;
+    assert!(rows.len() == 2 && rows[0].current && rows[1].id == old.id);
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    click_at(&mut ctx, &mut surface, &mut app, (1135., 317.));
+    assert!(app.admin.confirm.is_none(), "当前快照不可移除");
+    click_at(&mut ctx, &mut surface, &mut app, (1135., 383.));
+    let Some(admin::Confirm::Remove(id, revision, drive)) = app.admin.confirm.take() else {
+        panic!("历史快照应弹出移除确认框");
+    };
+    assert_eq!((id, revision), (old.id, old.revision));
+    assert!(drive.contains("Z:") && drive.contains("12345678"));
+    app.send(Work::Admin(admin::Request::Remove(id, revision)));
+    step(&mut app, None, "");
+    assert!(app.admin.section == Some(Section::Maintenance));
+    assert_eq!(app.admin.volume, offline);
+    let volumes = app.admin.volumes.as_ref().unwrap();
+    assert_eq!(volumes.len(), 3);
+    assert!(
+        volumes
+            .values()
+            .all(|list| list.all.len() == 1 && list.all[0].current)
+    );
+    assert_eq!(app.scope, r"C:\");
+    assert_eq!(app.tree_gen, generation);
+    assert_eq!(app.history.snapshots.len(), 1);
 }
 
 #[test]

@@ -1,11 +1,46 @@
 use crate::{
-    Editor, Lens, Section,
-    admin::Confirm,
+    Editor, Lens, Section, Work,
+    admin::{Confirm, Request},
     theme::{self, Palette},
     zh::*,
 };
 use cpui::{IconName as Icon, Tone, Ui};
-use dir_lens::model::Annotation;
+use dir_lens::{
+    db::{self, DirectoryUpdate},
+    model::{Annotation, Result, Snapshot},
+    settings::Unit,
+};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub struct SnapshotList {
+    pub all: Vec<Snapshot>,
+    pub updates: Vec<DirectoryUpdate>,
+    pub expanded_updates: Option<i64>,
+}
+
+pub type Volumes = BTreeMap<(String, String), SnapshotList>;
+
+pub fn load_volumes(conn: &rusqlite::Connection) -> Result<Volumes> {
+    let mut volumes = Volumes::new();
+    for s in db::all_snapshots(conn)? {
+        let key = (s.scope.clone(), s.volume_id.clone());
+        volumes.entry(key).or_default().all.push(s);
+    }
+    for ((scope, volume), list) in &mut volumes {
+        list.updates = db::directory_updates(conn, scope, volume)?;
+    }
+    Ok(volumes)
+}
+
+fn drive_name(scope: &str, volume: &str) -> String {
+    let serial = volume.split(':').next().unwrap_or_default();
+    if serial.is_empty() {
+        format!("{scope} · 未绑定卷")
+    } else {
+        format!("{scope} · {serial}")
+    }
+}
 
 pub struct Draft {
     pub scope: String,
@@ -18,6 +53,11 @@ pub struct Draft {
 }
 
 impl Lens {
+    pub fn load_volumes(&mut self) {
+        self.admin.volumes = None;
+        self.send(Work::Admin(Request::Snapshots));
+    }
+
     pub fn show_maintenance(&mut self) {
         self.open_settings(Section::Maintenance);
     }
@@ -127,6 +167,55 @@ impl Lens {
                         });
                 }
                 ui.separator();
+                let busy = self.busy();
+                ui.row().w_fill().gap(12).children(|ui| {
+                    ui.text("快照管理").font_semibold();
+                    if let Some(volumes) = &self.admin.volumes {
+                        let options: Vec<_> = volumes
+                            .iter()
+                            .map(|(key, list)| {
+                                let (scope, volume) = key;
+                                let drive = self
+                                    .drives
+                                    .iter()
+                                    .find(|d| d.scope == *scope && d.volume_id == *volume);
+                                let label = match drive {
+                                    Some(d) if !d.label.is_empty() && !volume.is_empty() => {
+                                        format!("{scope} {}", d.label)
+                                    }
+                                    None if !volume.is_empty() => {
+                                        format!("{} · 未挂载", drive_name(scope, volume))
+                                    }
+                                    _ => drive_name(scope, volume),
+                                };
+                                (key.clone(), format!("{label} · {} 份", list.all.len()))
+                            })
+                            .collect();
+                        if !options.is_empty() {
+                            ui.select(&mut self.admin.volume, &options).w(300);
+                        }
+                    } else if self.pending {
+                        ui.spinner();
+                    } else if ui.button("重新加载快照").small().disabled(busy).clicked() {
+                        self.load_volumes();
+                    }
+                });
+                if let Some(volumes) = &mut self.admin.volumes {
+                    if let Some(list) = volumes.get_mut(&self.admin.volume) {
+                        ui.key(&self.admin.volume, |ui| {
+                            list.show(
+                                ui,
+                                &self.prefs.unit,
+                                &self.drafts,
+                                &mut self.admin.confirm,
+                                busy,
+                            );
+                        });
+                    } else {
+                        ui.text("所有驱动器均无快照。").text_sm().muted();
+                    }
+                }
+                ui.separator();
                 ui.row().w_fill().gap(12).children(|ui| {
                     ui.text("分析缓存 · 所有驱动器").font_semibold();
                     ui.spacer();
@@ -141,11 +230,9 @@ impl Lens {
                         self.admin.confirm = Some(Confirm::Clear);
                     }
                 });
-                ui.text(
-                    "清除缓存会移除所有驱动器的快照，保留标注、规则和设置。要移除单份历史快照，请前往「历史对比」。",
-                )
-                .text_sm()
-                .muted();
+                ui.text("清除缓存会移除所有驱动器的快照，保留标注、规则和设置。")
+                    .text_sm()
+                    .muted();
             });
         if let Some(i) = discard {
             self.admin.confirm = Some(Confirm::Discard(i));
@@ -178,109 +265,131 @@ impl Lens {
                         }
                     }
                 });
-                ui.text("只能移除历史记录，保留磁盘上的源文件和标注。磁盘已用空间取自整盘采集时。")
-                    .muted()
-                    .text_sm();
-                if self.history.all.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .bg(p.card)
-                        .bordered()
-                        .rounded(10)
-                        .p(16)
-                        .children(|ui| {
-                            ui.text("此卷还没有快照。").text_sm().muted();
-                        });
-                }
-                for s in &self.history.all {
-                    let updates = self.history.update_count(s.id);
-                    let expanded = self.history.expanded_updates == Some(s.id);
-                    let (badge_txt, badge_col) = if s.current {
-                        ("当前", (p.selected_bg, p.accent_fg))
-                    } else if s.state == "complete" {
-                        ("历史", p.neutral)
-                    } else {
-                        ("未完成", p.suspect)
-                    };
-                    ui.row()
-                        .w_fill()
-                        .bg(p.card)
-                        .bordered()
-                        .shadow_sm()
-                        .p(14)
-                        .gap(12)
-                        .rounded(10)
-                        .children(|ui| {
-                            ui.text(format!("#{}  {}", s.id, date(Some(s.started as i64))))
-                                .w(204)
-                                .tabular_nums(true)
-                                .font_semibold();
-                            theme::pill(ui, badge_txt, badge_col);
-                            ui.text(format!("{} 个目录", count(s.count)))
-                                .tabular_nums(true)
-                                .w_fill();
-                            if updates > 0
-                                && ui
-                                    .button(format!("局部更新 {updates} 次"))
-                                    .icon(if expanded {
-                                        Icon::ChevronDown
-                                    } else {
-                                        Icon::ChevronRight
-                                    })
-                                    .small()
-                                    .clicked()
-                            {
-                                self.history.expanded_updates = (!expanded).then_some(s.id);
-                            }
-                            ui.text(amount(s.volume_used_bytes.as_deref(), &self.prefs.unit))
-                                .tabular_nums(true)
-                                .w(116)
-                                .tooltip("采集时卷已用空间");
-                            if ui
-                                .button("移除")
-                                .small()
-                                .disabled(
-                                    s.current
-                                        || s.state == "collecting"
-                                        || self.drafts.iter().any(|d| d.snap == s.id),
-                                )
-                                .clicked()
-                            {
-                                self.admin.confirm = Some(Confirm::Remove(s.id, s.revision));
-                            }
-                        });
-                    if expanded {
-                        let unit = &self.prefs.unit;
-                        for update in self.history.updates.iter().filter(|u| u.snapshot == s.id) {
-                            let path = update.path.to_string_lossy();
-                            let show =
-                                |n: Option<i64>| amount(n.map(|n| n.to_string()).as_deref(), unit);
-                            let change = update
-                                .before
-                                .zip(update.after)
-                                .map(|(a, b)| i128::from(b) - i128::from(a));
-                            ui.row().w_fill().px(16).gap(12).children(|ui| {
-                                ui.text(date(Some(update.updated)))
-                                    .tabular_nums(true)
-                                    .muted();
-                                ui.text(path.as_ref())
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(path.as_ref());
-                                ui.text(format!(
-                                    "{} → {}",
-                                    show(update.before),
-                                    show(update.after)
-                                ))
-                                .tabular_nums(true);
-                                ui.text(crate::history::delta(change, unit))
-                                    .w(96)
-                                    .tabular_nums(true);
-                            });
-                        }
-                    }
-                }
+                self.history.list.show(
+                    ui,
+                    &self.prefs.unit,
+                    &self.drafts,
+                    &mut self.admin.confirm,
+                    false,
+                );
             });
         self.scroll.track(area);
+    }
+}
+
+impl SnapshotList {
+    pub fn update_count(&self, id: i64) -> usize {
+        self.updates.iter().filter(|u| u.snapshot == id).count()
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        unit: &Unit,
+        drafts: &[Draft],
+        confirm: &mut Option<Confirm>,
+        busy: bool,
+    ) {
+        let p = Palette::of(&ui.theme());
+        ui.text("移除单份快照会保留源文件和标注。当前快照、采集中的快照和有草稿的快照不可移除。")
+            .muted()
+            .text_sm();
+        if self.all.is_empty() {
+            ui.column()
+                .w_fill()
+                .bg(p.card)
+                .bordered()
+                .rounded(10)
+                .p(16)
+                .children(|ui| {
+                    ui.text("此卷还没有快照。").text_sm().muted();
+                });
+        }
+        for s in &self.all {
+            let updates = self.update_count(s.id);
+            let expanded = self.expanded_updates == Some(s.id);
+            let (badge_txt, badge_col) = if s.current {
+                ("当前", (p.selected_bg, p.accent_fg))
+            } else if s.state == "complete" {
+                ("历史", p.neutral)
+            } else {
+                ("未完成", p.suspect)
+            };
+            ui.row()
+                .w_fill()
+                .bg(p.card)
+                .bordered()
+                .shadow_sm()
+                .p(14)
+                .gap(12)
+                .rounded(10)
+                .children(|ui| {
+                    ui.text(format!("#{}  {}", s.id, date(Some(s.started as i64))))
+                        .w(204)
+                        .tabular_nums(true)
+                        .font_semibold();
+                    theme::pill(ui, badge_txt, badge_col);
+                    ui.text(format!("{} 个目录", count(s.count)))
+                        .tabular_nums(true)
+                        .w_fill();
+                    if updates > 0
+                        && ui
+                            .button(format!("局部更新 {updates} 次"))
+                            .icon(if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            })
+                            .small()
+                            .clicked()
+                    {
+                        self.expanded_updates = (!expanded).then_some(s.id);
+                    }
+                    ui.text(amount(s.volume_used_bytes.as_deref(), unit))
+                        .tabular_nums(true)
+                        .w(116)
+                        .tooltip("采集时卷已用空间");
+                    if ui
+                        .button("移除")
+                        .small()
+                        .disabled(
+                            busy || s.current
+                                || s.state == "collecting"
+                                || drafts.iter().any(|d| d.snap == s.id),
+                        )
+                        .clicked()
+                    {
+                        *confirm = Some(Confirm::Remove(
+                            s.id,
+                            s.revision,
+                            drive_name(&s.scope, &s.volume_id),
+                        ));
+                    }
+                });
+            if expanded {
+                for update in self.updates.iter().filter(|u| u.snapshot == s.id) {
+                    let path = update.path.to_string_lossy();
+                    let show = |n: Option<i64>| amount(n.map(|n| n.to_string()).as_deref(), unit);
+                    let change = update
+                        .before
+                        .zip(update.after)
+                        .map(|(a, b)| i128::from(b) - i128::from(a));
+                    ui.row().w_fill().px(16).gap(12).children(|ui| {
+                        ui.text(date(Some(update.updated)))
+                            .tabular_nums(true)
+                            .muted();
+                        ui.text(path.as_ref())
+                            .w_fill()
+                            .truncate()
+                            .tooltip(path.as_ref());
+                        ui.text(format!("{} → {}", show(update.before), show(update.after)))
+                            .tabular_nums(true);
+                        ui.text(crate::history::delta(change, unit))
+                            .w(96)
+                            .tabular_nums(true);
+                    });
+                }
+            }
+        }
     }
 }

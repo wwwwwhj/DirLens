@@ -1022,7 +1022,7 @@ impl Lens {
                             ui.text(format_args!("已载入 {dirs} 个目录"))
                                 .tabular_nums(true);
                         }
-                        let updates = self.history.update_count(s.id);
+                        let updates = self.history.list.update_count(s.id);
                         if w > 1080. || updates == 0 {
                             ui.text(format!("采集于 {}", date(Some(s.started as i64))))
                                 .tabular_nums(true);
@@ -1046,7 +1046,7 @@ impl Lens {
                                 .tooltip("查看更新目录、时间和大小变化")
                                 .clicked()
                         {
-                            self.history.expanded_updates = Some(s.id);
+                            self.history.list.expanded_updates = Some(s.id);
                             self.history.manage = true;
                             self.navigate(Tab::History);
                         }

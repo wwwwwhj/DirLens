@@ -1,5 +1,6 @@
 use crate::{
     AppSettings, Editor, Lens, Work, inspector,
+    maintenance::{Volumes, load_volumes},
     theme::{self, Palette},
     zh::*,
 };
@@ -18,6 +19,7 @@ use std::{
 };
 
 pub enum Request {
+    Snapshots,
     Remove(i64, u32),
     Clear,
     List,
@@ -33,7 +35,8 @@ pub enum Request {
     Cancel,
 }
 pub enum Reply {
-    Refresh,
+    Snapshots(Volumes),
+    Refresh(Option<i64>),
     Rules(RuleBook),
     Message(String),
     Changed(String),
@@ -48,7 +51,7 @@ pub struct RuleBook {
     custom: Vec<CustomRule>,
 }
 pub enum Confirm {
-    Remove(i64, u32),
+    Remove(i64, u32, String),
     Clear,
     Discard(usize),
     Delete(String, String),
@@ -72,6 +75,8 @@ pub struct Admin {
     full: Option<serde_json::Value>,
     pub section: Option<Section>,
     pub confirm: Option<Confirm>,
+    pub volumes: Option<Volumes>,
+    pub volume: (String, String),
     pub rules: Option<RuleBook>,
     builtin: bool,
     filter: String,
@@ -85,13 +90,14 @@ pub fn handle(svc: &Service, action: Request) -> Result<Reply> {
     let dialog = || FileDialog::new().add_filter("JSON", &["json"]);
     let cancelled = || Ok(Reply::Message("已取消".into()));
     Ok(match action {
+        Request::Snapshots => Reply::Snapshots(svc.db.read(load_volumes)?),
         Request::Remove(id, revision) => {
             svc.remove_snapshot(id, revision)?;
-            Reply::Refresh
+            Reply::Refresh(Some(id))
         }
         Request::Clear => {
             svc.clear()?;
-            Reply::Refresh
+            Reply::Refresh(None)
         }
         Request::List => {
             let all = svc.explanation_rules()?;
@@ -210,8 +216,20 @@ impl Lens {
 
     pub fn admin_reply(&mut self, r: Reply) {
         match r {
-            Reply::Refresh => {
+            Reply::Snapshots(volumes) => {
+                if !volumes.contains_key(&self.admin.volume)
+                    && let Some((key, _)) = volumes.first_key_value()
+                {
+                    self.admin.volume = key.clone();
+                }
+                self.admin.volumes = Some(volumes);
+            }
+            Reply::Refresh(removed) => {
                 self.notice = "快照已更新".into();
+                if removed.is_some_and(|id| !self.history.list.all.iter().any(|s| s.id == id)) {
+                    self.load_volumes();
+                    return;
+                }
                 self.refresh(None);
                 if self.admin.section.is_none() {
                     self.tab = crate::Tab::History;
@@ -322,9 +340,9 @@ impl Lens {
             let mut confirmed = false;
             let mut cancelled = false;
             match c {
-                Confirm::Remove(id, _) => {
+                Confirm::Remove(id, _, drive) => {
                     confirmed = ui
-                        .alert_dialog("admin_confirm", format!("移除历史快照 #{id}？"))
+                        .alert_dialog("admin_confirm", format!("移除 {drive} 的快照 #{id}？"))
                         .description("只移除此份分析记录，操作无法撤销。")
                         .cancel("取消")
                         .confirm("确认移除")
@@ -424,7 +442,7 @@ impl Lens {
                             self.drafts.remove(i);
                             return;
                         }
-                        Confirm::Remove(id, revision) => Request::Remove(id, revision),
+                        Confirm::Remove(id, revision, _) => Request::Remove(id, revision),
                         Confirm::Clear => Request::Clear,
                         Confirm::Delete(id, _) => Request::Delete(id),
                         Confirm::Import(json, _, replace) => Request::Import(json, replace),

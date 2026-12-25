@@ -1,5 +1,6 @@
 use crate::{
     Lens, Work,
+    maintenance::SnapshotList,
     theme::{self, Palette},
     zh::*,
 };
@@ -12,9 +13,7 @@ use dir_lens::{
 
 #[derive(Default)]
 pub struct History {
-    pub all: Vec<Snapshot>,
-    pub updates: Vec<dir_lens::db::DirectoryUpdate>,
-    pub expanded_updates: Option<i64>,
+    pub list: SnapshotList,
     pub manage: bool,
     pub snapshots: Vec<Snapshot>,
     pub result: Option<Comparison>,
@@ -81,20 +80,17 @@ fn change_label(row: &Change, u: &Unit) -> (Option<i128>, String) {
     (n, label)
 }
 impl History {
-    pub fn update_count(&self, id: i64) -> usize {
-        self.updates.iter().filter(|u| u.snapshot == id).count()
-    }
-
     pub fn updated_at(&self, id: i64, path: &str) -> Option<i64> {
         let path = std::path::Path::new(path);
-        self.updates
+        self.list
+            .updates
             .iter()
             .find(|u| u.snapshot == id && path.starts_with(&u.path))
             .map(|u| u.updated)
     }
 
     pub fn set(&mut self, mut all: Vec<Snapshot>) {
-        self.all = all.clone();
+        self.list.all = all.clone();
         all.retain(|s| s.state == "complete" && !s.volume_id.is_empty());
         all.sort_by_key(|s| std::cmp::Reverse(s.id));
         self.snapshots = all;
@@ -128,7 +124,7 @@ impl History {
         if let Some(old) = self.snapshots.iter_mut().find(|v| v.id == s.id) {
             *old = s.clone();
         }
-        if let Some(old) = self.all.iter_mut().find(|old| old.id == s.id) {
+        if let Some(old) = self.list.all.iter_mut().find(|old| old.id == s.id) {
             *old = s.clone();
         }
         self.reset_result();
@@ -321,7 +317,7 @@ impl Lens {
                 run = true;
                 return;
             }
-            let updates = h.update_count(h.before) + h.update_count(h.after);
+            let updates = h.list.update_count(h.before) + h.list.update_count(h.after);
             if updates > 0 {
                 ui.alert(format!("所选快照共含 {updates} 次局部更新。部分目录数据晚于整盘采集时间，磁盘已用空间仍按整盘采集时计算。")).warning();
             }

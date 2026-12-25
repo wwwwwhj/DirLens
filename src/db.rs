@@ -684,6 +684,15 @@ pub fn snapshots(conn: &Connection, scope: &str) -> Result<Vec<Snapshot>> {
         .query_map([scope], read_snapshot)?
         .collect::<rusqlite::Result<_>>()?)
 }
+pub fn all_snapshots(conn: &Connection) -> Result<Vec<Snapshot>> {
+    // 维护页也要能找回已拔出或盘符被复用的卷。
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SNAPSHOT} FROM snapshot ORDER BY id DESC"
+    ))?;
+    Ok(stmt
+        .query_map([], read_snapshot)?
+        .collect::<rusqlite::Result<_>>()?)
+}
 pub fn mounted_snapshots(conn: &Connection, scope: &str, mounted: &str) -> Result<Vec<Snapshot>> {
     let mut rows = snapshots(conn, scope)?;
     // 未绑定卷的旧快照仅供历史查阅，不能用作当前卷的分析依据。

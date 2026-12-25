@@ -423,7 +423,7 @@ impl Lens {
             }
             Event::History(all, updates) => {
                 self.history.set(all);
-                self.history.updates = updates;
+                self.history.list.updates = updates;
             }
             Event::PathTrend(path, points) => {
                 self.pending = false;
@@ -524,6 +524,9 @@ impl Lens {
                 }
                 if root {
                     self.tree_loaded = true;
+                    if self.admin.section == Some(Section::Maintenance) && self.job.is_none() {
+                        self.load_volumes();
+                    }
                 }
                 if root
                     && self.tree.filter.exact.is_some()
