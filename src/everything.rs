@@ -364,6 +364,10 @@ fn direct_file_search_with_prefix(prefix: &str, path: &Path) -> Vec<u16> {
     {
         return path_search(&format!("{prefix}parent:"), path);
     }
+    regex_path_search(prefix, path, r"\\[^\\]+$")
+}
+
+fn regex_path_search(prefix: &str, path: &Path, suffix: &str) -> Vec<u16> {
     // Everything 1.4 treats ampersands literally and has no quote escape inside parent:"…".
     let mut search: Vec<_> = format!("{prefix}path:regex:\"^").encode_utf16().collect();
     for unit in path.as_os_str().encode_wide() {
@@ -376,7 +380,7 @@ fn direct_file_search_with_prefix(prefix: &str, path: &Path) -> Vec<u16> {
             search.push(unit);
         }
     }
-    search.extend(r"\\[^\\]+$".encode_utf16().chain([34, 0]));
+    search.extend(suffix.encode_utf16().chain([34, 0]));
     search
 }
 
@@ -475,6 +479,50 @@ impl Everything {
                 sort: PATH_ASC,
                 files: false,
                 require_size: false,
+            },
+            cancel,
+        )
+    }
+    pub(crate) fn query_branch(
+        &self,
+        root: &Path,
+        files: bool,
+        offset: u32,
+        status: &ProviderStatus,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        // 必须同时命中目录本身，才能区分空目录和未被索引的路径。
+        let (search, size) = if files {
+            (
+                path_search("file: case:path:", &subtree_path_with_sep(root)),
+                status.file_size,
+            )
+        } else {
+            (
+                regex_path_search("folder: case:", root, r"(?:\\|$)"),
+                status.folder_size,
+            )
+        };
+        self.request(
+            Query {
+                search,
+                offset,
+                max: if files { ROLLUP_BATCH } else { BATCH },
+                flags: FULL_PATH
+                    | if size == Some(true) { SIZE } else { 0 }
+                    | if status.attributes == Some(true) {
+                        ATTRIBUTES
+                    } else {
+                        0
+                    }
+                    | if status.date_modified == Some(true) {
+                        DATE_MODIFIED
+                    } else {
+                        0
+                    },
+                sort: PATH_ASC,
+                files,
+                require_size: files && size == Some(true),
             },
             cancel,
         )
@@ -1223,7 +1271,8 @@ mod tests {
         assert_eq!(quote.total_count, 0);
 
         let temporary = TestDir::new("sdk-files");
-        let dir = temporary.0.join("中文 空格 & 目录");
+        let dir = temporary.0.join("中文 空格 & 目录 (a)[1]+");
+        std::fs::create_dir(temporary.0.join("中文 空格 & 目录 (a)[1]+2")).unwrap();
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), [0; 3]).unwrap();
         std::fs::write(dir.join("b.dat"), [0; 17]).unwrap();
@@ -1252,6 +1301,17 @@ mod tests {
         let named = query(&dir, FileSort::NameAsc, 0, 2);
         assert_eq!(named.rows[0].name, "a.txt");
         assert_eq!(named.page_bytes.as_deref(), Some("20"));
+        let branch = |files| {
+            sdk.query_branch(&dir, files, 0, &status, Arc::new(AtomicBool::new(false)))
+                .unwrap()
+        };
+        let dirs = branch(false);
+        assert_eq!(dirs.total, 2);
+        assert!(dirs.rows.iter().any(|r| r.path == dir));
+        assert!(dirs.rows.iter().any(|r| r.path == dir.join("nested")));
+        let files = branch(true);
+        assert_eq!(files.total, 3);
+        assert!(files.rows.iter().all(|r| r.path.starts_with(&dir)));
         sdk.shutdown();
     }
 

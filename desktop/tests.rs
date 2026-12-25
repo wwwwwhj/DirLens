@@ -275,6 +275,23 @@ fn mixed_pages_annotation_and_cancel() {
     app.task(Task::Rollup);
     step(&mut app, None, "");
     assert!(!app.tree.filter.files);
+    let before = app.snap.clone().unwrap();
+    app.tree.selected = find(&app, "合成测试目录 000000");
+    app.activate();
+    step(&mut app, None, "");
+    app.task(Task::DirectoryUpdate(first_id));
+    step(&mut app, None, "updated_branch");
+    let updated = app.snap.as_ref().unwrap();
+    assert_eq!(updated.revision, before.revision + 1, "{}", app.notice);
+    assert_eq!(
+        (updated.id, updated.started, updated.finished),
+        (id, before.started, before.finished)
+    );
+    assert_eq!(app.tree.entry().unwrap().id, Some(first_id));
+    assert!(app.tree.open(app.tree.selected));
+    assert_eq!(app.history.update_count(id), 1);
+    assert!(app.history.updated_at(id, r"C:\合成测试目录 000000\子目录 000").is_some());
+    assert!(app.history.updated_at(id, r"C:\合成测试目录 0000001").is_none());
     app.navigate(Tab::Space);
     step(&mut app, None, "");
     assert!(
@@ -305,6 +322,7 @@ fn mixed_pages_annotation_and_cancel() {
     );
     assert_eq!(app.history.snapshots.len(), 2);
     app.history.manage = true;
+    app.history.expanded_updates = Some(id);
     step(&mut app, None, "snapshots");
     app.history.manage = false;
     let r = app.history.result.as_ref().unwrap();

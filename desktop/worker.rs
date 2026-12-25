@@ -21,6 +21,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum Task {
     Inventory,
+    DirectoryUpdate(i64),
     Rollup,
     Reclassify,
     Catalog,
@@ -66,7 +67,7 @@ pub enum Event {
     Summary(Box<db::ClassificationSummary>),
     Residue(crate::analysis::Report),
     Preferences(AppSettings),
-    History(Vec<Snapshot>),
+    History(Vec<Snapshot>, Vec<db::DirectoryUpdate>),
     Map(db::Page),
     Insights(Box<StorageInsights>),
     Large(Vec<LargeFileItem>),
@@ -373,7 +374,14 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         .or_else(|| all.iter().find(|s| s.current && s.state == "complete"))
                         .or_else(|| all.iter().find(|s| s.state == "partial"))
                         .cloned();
-                    notify(Event::History(all));
+                    let updates = if let Some(s) = &snapshot {
+                        let scope = s.scope.clone();
+                        let volume = s.volume_id.clone();
+                        svc.db.read(move |c| db::directory_updates(c, &scope, &volume))?
+                    } else {
+                        Vec::new()
+                    };
+                    notify(Event::History(all, updates));
                     let rows = match &snapshot {
                         Some(s) => filter.read(&svc, s, &Load::Root)?,
                         None => Vec::new(),
@@ -420,6 +428,10 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     match task {
                         Task::Catalog => svc.refresh_catalog()?,
                         Task::Inventory => svc.start(&scope)?,
+                        Task::DirectoryUpdate(node) => {
+                            let s = current()?;
+                            svc.start_directory_update(s.id, s.revision, node)?
+                        }
                         Task::Rollup => svc.start_rollup(current()?.id)?,
                         Task::Reclassify => svc.start_reclassify(current()?.id)?,
                     };

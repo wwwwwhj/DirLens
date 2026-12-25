@@ -147,6 +147,9 @@ impl Lens {
                         ui.text(format!("共 {}", amount(total, u)))
                             .tabular_nums(true)
                             .muted();
+                        if self.history.update_count(snap.id) > 0 {
+                            ui.text(format!("整盘采集于 {}", date(Some(snap.started as i64)))).text_sm().muted();
+                        }
                         if let Some(r) = ratio {
                             theme::pill(
                                 ui,

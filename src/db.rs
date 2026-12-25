@@ -17,8 +17,11 @@ use std::{
 
 mod capture;
 pub(crate) mod files;
+mod refresh;
 mod search_blocks;
 pub(crate) use capture::Capture;
+pub use refresh::{DirectoryUpdate, directory_updates};
+pub(crate) use refresh::refresh_directory;
 
 pub const MAX_ROWS: u32 = 1_000_000;
 const NEW_PAGE_BYTES: u32 = 16 * 1024;
@@ -510,7 +513,13 @@ fn initialize(path: &Path) -> Result<Connection> {
         tx.commit()?;
     }
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS main.snapshot_cache(
+        "CREATE TABLE IF NOT EXISTS main.directory_update(
+             snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             revision INTEGER NOT NULL, native BLOB NOT NULL, updated INTEGER NOT NULL,
+             before_bytes INTEGER, after_bytes INTEGER,
+             PRIMARY KEY(snapshot, revision)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS main.snapshot_cache(
              snapshot INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
              kind TEXT NOT NULL,
              version INTEGER NOT NULL,
@@ -697,6 +706,7 @@ fn enum_tag<T: Serialize>(value: &T) -> Result<String> {
 }
 
 pub struct Prepared {
+    node_id: Option<i64>,
     native: Vec<u8>,
     parent_len: usize,
     name: String,
@@ -773,6 +783,7 @@ pub fn prepare(
                 shared
             };
             Ok(Prepared {
+                node_id: None,
                 native,
                 parent_len,
                 name: row
@@ -822,9 +833,9 @@ fn append_rows(
     let mut missing = 0;
     let mut first = None;
     {
-        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified,has_children)
+        let mut dir = tx.prepare_cached("INSERT INTO directory(snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,size_state,parent_id,system_scope,junk_class,deletability,modified,has_children,id)
             VALUES (?1,?2,CASE WHEN ?15 IS NULL THEN ?3 ELSE X'' END,?4,?5,?6,?7,?8,?9,?10,
-                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,?15,?11,?12,?13,?14,?16)
+                CASE WHEN ?6 IS NULL THEN 'not_indexed' ELSE 'indexed' END,?15,?11,?12,?13,?14,?16,?17)
             ON CONFLICT DO NOTHING")?;
         let mut lookup_parent =
             tx.prepare_cached("SELECT id FROM directory WHERE snapshot=?1 AND native=?2")?;
@@ -895,6 +906,7 @@ fn append_rows(
                 row.modified,
                 parent_id,
                 nodes.contains_key(row.native.as_slice()),
+                row.node_id,
             ])? == 0
             {
                 continue;
@@ -905,7 +917,7 @@ fn append_rows(
             let node = tx.last_insert_rowid();
             nodes.insert(&row.native, node);
             missing += u32::from(row.bytes.is_none());
-            first.get_or_insert(node);
+            first = Some(first.map_or(node, |n: i64| n.min(node)));
             added += 1;
         }
     }
@@ -1734,10 +1746,7 @@ pub fn publish_rollup(
                 }
             }
             if detached {
-                save_class_summary(tx, id)?;
-                save_software_summary(tx, id)?;
-                save_project_summary(tx, id)?;
-                save_insight_summary(tx, id)?;
+                save_summaries(tx, id)?;
             }
             Ok(tx.query_row("SELECT COUNT(*) FROM main.directory WHERE snapshot=?1 AND (bytes IS NULL OR size_state='partial')",[id],|r|r.get::<_,i64>(0))?)
         },
@@ -1844,10 +1853,7 @@ pub fn reclassify(
             )?;
             if detached {
                 capture::Counts::read(tx, "main")?.save(tx, "main")?;
-                save_class_summary(tx, id)?;
-                save_software_summary(tx, id)?;
-                save_project_summary(tx, id)?;
-                save_insight_summary(tx, id)?;
+                save_summaries(tx, id)?;
             }
             Ok(())
         },
@@ -4499,7 +4505,14 @@ fn has_schema_index(conn: &Connection, schema: &str, name: &str) -> Result<bool>
         .exists([name])?)
 }
 
-pub(super) fn save_class_summary(conn: &Connection, id: i64) -> Result<()> {
+fn save_summaries(conn: &Connection, id: i64) -> Result<()> {
+    save_class_summary(conn, id)?;
+    save_software_summary(conn, id)?;
+    save_project_summary(conn, id)?;
+    save_insight_summary(conn, id)
+}
+
+fn save_class_summary(conn: &Connection, id: i64) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS main.class_summary(
              slot INTEGER PRIMARY KEY, count INTEGER NOT NULL, bytes TEXT, missing INTEGER NOT NULL);",
@@ -4558,8 +4571,8 @@ pub fn classification_summary(conn: &Connection, id: i64) -> Result<Classificati
             top_candidates_missing_size: missing,
         });
     }
-    // 文件名随内容变更，备注不影响分类。只留最近一份汇总数字。
-    let generation = files::file(conn, id)?;
+    // 局部更新保留文件名，复用分类汇总还需核对快照版本。
+    let generation = files::file(conn, id)?.map(|name| format!("{name}:{}", info.revision));
     let cached = conn
         .query_row(
             "SELECT count,bytes,missing FROM class_totals WHERE slot=1 AND name=?1",

@@ -277,12 +277,10 @@ impl Service {
         let _gate = lock_or_recover(&self.admission);
         let queue = lock_or_recover(&self.queue);
         if queue.items.iter().any(|item| {
-            item.view.finished.is_none() && matches!(item.view.kind, "reclassify" | "rollup")
+            item.view.finished.is_none()
+                && matches!(item.view.kind, "reclassify" | "rollup" | "directory_update")
         }) {
-            return Err(Error::new(
-                "job_busy",
-                "请等待补算或重新识别任务结束后再修改标注",
-            ));
+            return Err(Error::new("job_busy", "请等待快照更新任务结束后再修改标注"));
         }
         drop(queue);
         save()
@@ -1030,6 +1028,106 @@ impl Service {
         verify_volume(&latest)?;
         Ok(page)
     }
+    pub fn start_directory_update(&self, snapshot: i64, revision: u32, node: i64) -> Result<u32> {
+        let (info, root) = self
+            .db
+            .read(move |c| db::directory_path(c, snapshot, Some(node)))?;
+        if info.revision != revision {
+            return Err(Error::new("snapshot_stale", "快照已变化，请刷新后重试"));
+        }
+        let (id, cancel) = self.reserve("directory_update", Some(info.scope.clone()))?;
+        self.update(id, |job| job.snapshot_id = Some(snapshot));
+        let svc = self.clone();
+        self.spawn_job(id, "directory-update", move || {
+            let result = svc.update_directory(id, &info, &root, &cancel);
+            svc.complete(id, result);
+        })?;
+        Ok(id)
+    }
+
+    fn update_directory(
+        &self,
+        id: u32,
+        info: &Snapshot,
+        root: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let status = self.provider();
+        if !matches!(status.state, "ready" | "fixture") {
+            return Err(status
+                .error
+                .unwrap_or_else(|| Error::new("provider_not_ready", status.state)));
+        }
+        let rules = self.rules(&self.catalog()?)?;
+        let own = [self.config_dir.as_path(), self.data_dir.as_path()];
+        let cancelled = || Error::new("cancelled_between_batches", "已停止目录更新");
+        let status = &status;
+        let pages = |files| {
+            branch_pages(root, move |offset| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(cancelled());
+                }
+                let batch = if self.fixture {
+                    let rows = if files {
+                        fixture_files(root)
+                    } else {
+                        let mut rows = vec![NativeRow {
+                            path: root.to_owned(),
+                            bytes: None,
+                            attributes: None,
+                            modified: None,
+                        }];
+                        rows.extend(
+                            fixture(&info.scope, 99_870)
+                                .rows
+                                .into_iter()
+                                .filter(|r| r.path.parent() == Some(root)),
+                        );
+                        rows
+                    };
+                    let total = rows.len() as u32;
+                    Batch {
+                        rows,
+                        received: total,
+                        total,
+                    }
+                } else {
+                    self.sdk
+                        .query_branch(root, files, offset, status, cancel.clone())?
+                };
+                self.update(id, |job| {
+                    job.downloaded = offset.saturating_add(batch.received);
+                    job.listed_total = Some(batch.total);
+                });
+                Ok(batch)
+            })
+            .map(move |batch| {
+                let mut rows = batch?;
+                rows.retain(|row| {
+                    !own.iter()
+                        .any(|p| software::path_matches(&row.path, p, true))
+                });
+                Ok(rows)
+            })
+        };
+        let dirs = pages(false).map(|batch| db::prepare(&info.scope, batch?, &rules, &[]));
+        let snapshot = info.id;
+        let writer = self.db.write_task(move |conn| db::files::branch_writer(conn, snapshot))?;
+        db::refresh_directory(
+            writer,
+            info,
+            root,
+            dirs,
+            pages(true),
+            || {
+                verify_volume(info)?;
+                self.begin_publish(id, cancel)
+                    .then_some(())
+                    .ok_or_else(cancelled)
+            },
+        )
+    }
+
     pub fn start_rollup(&self, snapshot_id: i64) -> Result<u32> {
         let info = self.db.call(move |conn| db::snapshot(conn, snapshot_id))?;
         if !info.can_rollup() {
@@ -1442,6 +1540,54 @@ impl Service {
     }
 }
 
+fn branch_pages<'a>(
+    root: &'a Path,
+    mut fetch: impl FnMut(u32) -> Result<Batch> + 'a,
+) -> impl Iterator<Item = Result<Vec<NativeRow>>> + 'a {
+    let scope = root.to_string_lossy();
+    let mut next = Some(0);
+    let mut total = None;
+    let mut boundary = None;
+    let mut pages = 0;
+    std::iter::from_fn(move || {
+        let offset = next.take()?;
+        Some((|| {
+            let batch = fetch(offset)?;
+            let end = offset.saturating_add(batch.received);
+            pages += 1;
+            // 局部覆盖会移除消失的子项，页间必须重读并核对上一页的末项。
+            if pages > ROLLUP_MAX_PAGES
+                || total.is_some_and(|n| n != batch.total)
+                || batch.rows.len() != batch.received as usize
+                || end > batch.total
+                || (end < batch.total && batch.received <= 1)
+                || boundary
+                    .as_ref()
+                    .is_some_and(|p| batch.rows.first().map(|r| &r.path) != Some(p))
+                || batch
+                    .rows
+                    .iter()
+                    .any(|r| !r.path.starts_with(root) || !in_scope(&scope, &r.path))
+            {
+                return Err(Error::new(
+                    "inventory_incomplete",
+                    "目录索引在读取时发生变化或分页不完整，已保留原数据",
+                ));
+            }
+            total = Some(batch.total);
+            if end < batch.total {
+                next = Some(end - 1);
+                boundary = batch.rows.last().map(|r| r.path.clone());
+            }
+            Ok(batch
+                .rows
+                .into_iter()
+                .skip(usize::from(offset != 0))
+                .collect())
+        })())
+    })
+}
+
 fn limit_inventory_page(offset: u32, batch: &mut Batch, limit: u32) -> bool {
     // 按 SDK 原始位置计算预算，重叠段不重复占用名额。最后一页也可能越界。
     let remaining = limit.saturating_sub(offset);
@@ -1800,6 +1946,39 @@ fn fixture_rollup(scope: &str) -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_update_checks_page_boundaries_and_path_components() {
+        let root = Path::new(r"C:\下载");
+        let read = |second: &'static str| {
+            branch_pages(root, move |offset| {
+                let names = if offset == 0 {
+                    ["a", "b"]
+                } else {
+                    [second, "c"]
+                };
+                Ok(Batch {
+                    total: 3,
+                    received: 2,
+                    rows: names
+                        .into_iter()
+                        .map(|name| NativeRow {
+                            path: root.join(name),
+                            bytes: None,
+                            attributes: None,
+                            modified: None,
+                        })
+                        .collect(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+        };
+        let pages = read("b").unwrap();
+        assert_eq!(pages[1].len(), 1);
+        assert_eq!(pages[1][0].path, root.join("c"));
+        assert!(read("a").is_err());
+        assert!(read(r"C:\下载2\b").is_err());
+    }
 
     #[test]
     fn logical_drive_capacity_and_fixture_capacity_are_consistent() {

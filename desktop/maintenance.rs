@@ -178,7 +178,7 @@ impl Lens {
                         }
                     }
                 });
-                ui.text("只能移除历史记录，保留磁盘上的源文件和标注。")
+                ui.text("只能移除历史记录，保留磁盘上的源文件和标注。磁盘已用空间取自整盘采集时。")
                     .muted()
                     .text_sm();
                 if self.history.all.is_empty() {
@@ -193,6 +193,8 @@ impl Lens {
                         });
                 }
                 for s in &self.history.all {
+                    let updates = self.history.update_count(s.id);
+                    let expanded = self.history.expanded_updates == Some(s.id);
                     let (badge_txt, badge_col) = if s.current {
                         ("当前", (p.selected_bg, p.accent_fg))
                     } else if s.state == "complete" {
@@ -217,6 +219,19 @@ impl Lens {
                             ui.text(format!("{} 个目录", count(s.count)))
                                 .tabular_nums(true)
                                 .w_fill();
+                            if updates > 0
+                                && ui
+                                    .button(format!("局部更新 {updates} 次"))
+                                    .icon(if expanded {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    })
+                                    .small()
+                                    .clicked()
+                            {
+                                self.history.expanded_updates = (!expanded).then_some(s.id);
+                            }
                             ui.text(amount(s.volume_used_bytes.as_deref(), &self.prefs.unit))
                                 .tabular_nums(true)
                                 .w(116)
@@ -234,6 +249,36 @@ impl Lens {
                                 self.admin.confirm = Some(Confirm::Remove(s.id, s.revision));
                             }
                         });
+                    if expanded {
+                        let unit = &self.prefs.unit;
+                        for update in self.history.updates.iter().filter(|u| u.snapshot == s.id) {
+                            let path = update.path.to_string_lossy();
+                            let show =
+                                |n: Option<i64>| amount(n.map(|n| n.to_string()).as_deref(), unit);
+                            let change = update
+                                .before
+                                .zip(update.after)
+                                .map(|(a, b)| i128::from(b) - i128::from(a));
+                            ui.row().w_fill().px(16).gap(12).children(|ui| {
+                                ui.text(date(Some(update.updated)))
+                                    .tabular_nums(true)
+                                    .muted();
+                                ui.text(path.as_ref())
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(path.as_ref());
+                                ui.text(format!(
+                                    "{} → {}",
+                                    show(update.before),
+                                    show(update.after)
+                                ))
+                                .tabular_nums(true);
+                                ui.text(crate::history::delta(change, unit))
+                                    .w(96)
+                                    .tabular_nums(true);
+                            });
+                        }
+                    }
                 }
             });
         self.scroll.track(area);

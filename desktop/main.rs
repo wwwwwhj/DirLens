@@ -73,7 +73,9 @@ struct Lens {
     pending: bool,
     tree_gen: u64,
     expanding: HashSet<i64>,
-    refresh_after_read: bool,
+    refresh_after_read: Option<&'static str>,
+    restore_selection: Option<String>,
+    restore_open: HashSet<i64>,
     failed: bool,
     notice: String,
     search: String,
@@ -130,7 +132,9 @@ impl Lens {
             pending: false,
             tree_gen: 0,
             expanding: HashSet::new(),
-            refresh_after_read: false,
+            refresh_after_read: None,
+            restore_selection: None,
+            restore_open: HashSet::new(),
             failed: false,
             notice: String::new(),
             search: String::new(),
@@ -265,16 +269,33 @@ impl Lens {
 
     fn refresh(&mut self, preview: Option<i64>) {
         // 后台刷新只重置分析视图，不能切走设置页，否则确认框的 Esc 和取消按钮会失效。
-        self.tab = Tab::Tree;
         self.scroll = Default::default();
-        self.tree.filter.sort = self.prefs.default_sort.clone();
-        self.tree.filter.files = self.prefs.show_files;
+        self.restore_open.clear();
+        self.restore_selection = None;
+        if self.refresh_after_read.take() == Some("directory_update") {
+            self.restore_selection = self
+                .tree
+                .entry()
+                .filter(|_| self.picked)
+                .map(|e| e.path.clone());
+            for (i, row) in self.tree.rows.iter().enumerate() {
+                if self.tree.open(i)
+                    && let Some(id) = row.entry().and_then(|e| e.id)
+                {
+                    self.restore_open.insert(id);
+                }
+            }
+        } else {
+            self.tab = Tab::Tree;
+            self.tree.filter.sort = self.prefs.default_sort.clone();
+            self.tree.filter.files = self.prefs.show_files;
+            self.reset();
+        }
         self.space = Default::default();
         self.analysis = Default::default();
         self.history = Default::default();
         self.clear_list_cache();
         self.browse.clear_trail();
-        self.reset();
         self.selected(false);
         self.snap = None;
         self.tree_gen += 1;
@@ -331,13 +352,17 @@ impl Lens {
         if self.busy() {
             return;
         }
-        if matches!(kind, Task::Inventory) && self.drafts.iter().any(|d| d.scope == self.scope) {
+        if matches!(kind, Task::Inventory | Task::DirectoryUpdate(_))
+            && self.drafts.iter().any(|d| d.scope == self.scope)
+        {
             self.show_maintenance();
-            self.notice = "请先保存或放弃此卷的标注草稿，再采集。".into();
+            self.notice = "请先保存或放弃此卷的标注草稿，再采集或更新。".into();
             return;
         }
         self.notice.clear();
-        self.tab = Tab::Tree;
+        if !matches!(kind, Task::DirectoryUpdate(_)) {
+            self.tab = Tab::Tree;
+        }
         self.send(Work::Start(kind, self.scope.clone()));
     }
 
@@ -395,8 +420,9 @@ impl Lens {
                     self.refresh(None);
                 }
             }
-            Event::History(all) => {
+            Event::History(all, updates) => {
                 self.history.set(all);
+                self.history.updates = updates;
             }
             Event::PathTrend(path, points) => {
                 self.pending = false;
@@ -459,7 +485,34 @@ impl Lens {
                 if !root {
                     self.notice.clear();
                 }
+                let reopen: Vec<_> = rows
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Entry(e) if self.tree.expandable(e) => {
+                            e.id.filter(|id| self.restore_open.remove(id))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 self.tree.apply(load, rows);
+                for node in reopen {
+                    self.load(Load::Children(node));
+                }
+                if let Some(path) = &self.restore_selection
+                    && let Some(i) = self
+                        .tree
+                        .rows
+                        .iter()
+                        .position(|r| r.entry().is_some_and(|e| &e.path == path))
+                {
+                    self.restore_selection = None;
+                    self.tree.selected = i;
+                    self.selected(true);
+                }
+                if self.expanding.is_empty() {
+                    self.restore_open.clear();
+                    self.restore_selection = None;
+                }
                 if root {
                     self.tree_loaded = true;
                 }
@@ -496,10 +549,8 @@ impl Lens {
                     self.notify(msg, tone);
                     self.job = None;
                     // 发布可能与正在读取的子页并发。先消费旧响应，避免用旧行号更新新的根列表。
-                    if self.pending || !self.expanding.is_empty() {
-                        self.refresh_after_read = true;
-                    } else {
-                        self.refresh(None);
+                    if job.kind != "directory_update" || job.state == "complete" {
+                        self.refresh_after_read = Some(job.kind);
                     }
                 } else {
                     if self.job.is_none() {
@@ -562,6 +613,8 @@ impl Lens {
                 self.notice.clear();
             }
             Event::Error(e) => {
+                self.restore_open.clear();
+                self.restore_selection = None;
                 self.pending = false;
                 self.history.loading = None;
                 self.expanding.clear();
@@ -574,8 +627,11 @@ impl Lens {
                 self.notify(e.to_string(), Tone::Danger);
             }
         }
-        if self.refresh_after_read && !self.pending && self.expanding.is_empty() && !self.failed {
-            self.refresh_after_read = false;
+        if self.refresh_after_read.is_some()
+            && !self.pending
+            && self.expanding.is_empty()
+            && !self.failed
+        {
             self.refresh(None);
         }
     }

@@ -34,6 +34,7 @@ impl WorkspaceScroll {
 enum RowMenu {
     Open(Option<i64>),
     Focus(i64, String),
+    Update(i64),
     Copy(String),
     Check,
     Note,
@@ -286,6 +287,7 @@ impl Lens {
         let ratio_col = width >= 930.;
         let parent_basis = self.prefs.percent_basis == dir_lens::settings::PercentBasis::Parent;
         let is_current = self.current();
+        let can_update = is_current && self.ready() && !self.busy();
         let now = now_ms();
         ui.column().fill().bg(p.grid_bg).gap(0).children(|ui| {
             ui.row()
@@ -643,6 +645,16 @@ impl Lens {
                                         *menu_action = Some((i, RowMenu::Copy(e_path.clone())));
                                     }
                                     ui.menu_separator();
+                                    if let Some(id) = e_id {
+                                        if ui.menu_item("更新此目录及子项")
+                                            .icon(Icon::Refresh)
+                                            .disabled(!can_update)
+                                            .clicked()
+                                        {
+                                            *menu_action = Some((i, RowMenu::Update(id)));
+                                        }
+                                        ui.menu_separator();
+                                    }
                                     if ui
                                         .menu_item("检查关联进程与维护命令")
                                         .icon(Icon::Refresh)
@@ -683,6 +695,7 @@ impl Lens {
                 match action {
                     RowMenu::Open(id) => self.send(Work::Open(id)),
                     RowMenu::Focus(id, path) => self.enter(id, path),
+                    RowMenu::Update(id) => self.task(Task::DirectoryUpdate(id)),
                     RowMenu::Copy(path) => {
                         ui.copy_text(&path);
                         self.notify("已复制完整路径", Tone::Success);
@@ -770,6 +783,16 @@ impl Lens {
                             .py(12)
                             .gap(12)
                             .children_with_response(|ui| {
+                                if !editing {
+                                    let updated = self.history.updated_at(s.id, &e.path);
+                                    let label = if updated.is_some() {
+                                        "局部更新"
+                                    } else {
+                                        "整盘采集"
+                                    };
+                                    let time = date(Some(updated.unwrap_or(s.started as i64)));
+                                    ui.text(format!("{label}  {time}")).text_sm().muted();
+                                }
                                 action = inspector::show(
                                     ui,
                                     e,
@@ -833,6 +856,7 @@ impl Lens {
                                         "software" => "刷新软件登记",
                                         "rollup" => "补算大小",
                                         "reclassify" => "重新识别",
+                                        "directory_update" => "更新目录及子项",
                                         _ => "正在采集",
                                     },
                                 };
@@ -993,13 +1017,33 @@ impl Lens {
                             ui.text(format_args!("已载入 {dirs} 个目录"))
                                 .tabular_nums(true);
                         }
-                        if w > 1080. {
+                        let updates = self.history.update_count(s.id);
+                        if w > 1080. || updates == 0 {
+                            ui.text(format!("采集于 {}", date(Some(s.started as i64))))
+                                .tabular_nums(true);
+                        }
+                        if w > 1080. && (updates == 0 || w > 1300.) {
                             ui.text(format_args!(
                                 "磁盘已用 {} / {}",
                                 amount(s.volume_used_bytes.as_deref(), &self.prefs.unit),
                                 amount(s.volume_total_bytes.as_deref(), &self.prefs.unit)
                             ))
-                            .tabular_nums(true);
+                            .tabular_nums(true)
+                            .tooltip("整盘采集时的已用空间与容量");
+                        }
+                        if updates > 0
+                            && ui
+                                .button(format!("局部更新 {updates} 次"))
+                                .icon(Icon::Refresh)
+                                .small()
+                                .ghost()
+                                .disabled(self.busy())
+                                .tooltip("查看更新目录、时间和大小变化")
+                                .clicked()
+                        {
+                            self.history.expanded_updates = Some(s.id);
+                            self.history.manage = true;
+                            self.navigate(Tab::History);
                         }
                     }
                 });

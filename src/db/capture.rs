@@ -9,7 +9,7 @@ use rusqlite::{OpenFlags, TransactionBehavior};
 use std::collections::HashMap;
 
 const COLUMNS: &str = "id,snapshot,native,parent,name,search,bytes,attrs,purpose,owner_level,attribution,parent_id,size_state,has_children,system_scope,junk_class,deletability,modified";
-const TYPES: [&str; 4] = ["purpose", "system_scope", "junk_class", "deletability"];
+pub(super) const TYPES: [&str; 4] = ["purpose", "system_scope", "junk_class", "deletability"];
 
 #[derive(Default)]
 pub(super) struct Counts([HashMap<String, u32>; 4]);
@@ -237,10 +237,7 @@ impl Capture {
              CREATE INDEX IF NOT EXISTS directory_purpose_size ON directory(purpose,bytes DESC,name COLLATE NOCASE,id);
              CREATE INDEX IF NOT EXISTS directory_attribution ON directory(attribution);",
         )?;
-        super::save_class_summary(conn, id)?;
-        super::save_software_summary(conn, id)?;
-        super::save_project_summary(conn, id)?;
-        super::save_insight_summary(conn, id)?;
+        super::save_summaries(conn, id)?;
         // 先持久化独立文件，再用管理库的短事务切换。中断时旧快照仍是唯一可见的当前代次。
         super::phase("file_commit");
         conn.execute_batch("COMMIT")?;

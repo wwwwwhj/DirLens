@@ -132,6 +132,120 @@ pub(super) fn activate(conn: &Connection, id: i64, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct BranchWriter {
+    db: Connection,
+    payload: Option<(String, String)>,
+}
+
+// 只在常驻连接上切换日志模式，分页查询和事务留给任务线程，避免堵住详情读取和取消请求。
+pub(crate) fn branch_writer(conn: &mut Connection, id: i64) -> Result<BranchWriter> {
+    release(conn)?;
+    let catalog = conn.path().ok_or_else(invalid)?;
+    let open = |path: &Path| -> Result<Connection> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=FILE;
+            PRAGMA cache_size=-4096; PRAGMA synchronous=FULL;",
+        )?;
+        super::configure_writer(&db)?;
+        Ok(db)
+    };
+    let Some(name) = file(conn, id)? else {
+        return Ok(BranchWriter {
+            db: open(Path::new(catalog))?,
+            payload: None,
+        });
+    };
+    let src = path(conn, &name)?;
+    check_file(&src)?;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(&src)?;
+    let identity = crate::storage::payload_id(&handle)?;
+    if !conn
+        .prepare("SELECT 1 FROM snapshot_file WHERE id=?1 AND name=?2 AND ready=1 AND identity=?3")?
+        .exists(params![id, name, identity])?
+    {
+        return Err(invalid());
+    }
+    let db = open(&src)?;
+    if db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? != "delete"
+        || !db
+            .prepare("SELECT 1 FROM payload WHERE id=?1 AND name=?2")?
+            .exists(params![id, name])?
+    {
+        return Err(invalid());
+    }
+    // 两库都使用磁盘回滚日志，SQLite 才能在断电时一起回滚数据与管理记录。
+    if conn.query_row("PRAGMA main.journal_mode=DELETE", [], |r| {
+        r.get::<_, String>(0)
+    })? != "delete"
+    {
+        return Err(Error::new("database_busy", "快照正在使用，请稍后重试"));
+    }
+    if let Err(error) = db.execute("ATTACH DATABASE ?1 AS catalog", [catalog]) {
+        let _ = conn.execute_batch("PRAGMA main.journal_mode=WAL");
+        return Err(error.into());
+    }
+    let writer = BranchWriter {
+        db,
+        payload: Some((name, identity)),
+    };
+    writer
+        .db
+        .execute_batch("PRAGMA catalog.synchronous=FULL; PRAGMA catalog.cache_size=-2048;")?;
+    let page: u64 = writer
+        .db
+        .query_row("PRAGMA catalog.page_size", [], |r| r.get(0))?;
+    writer.db.execute_batch(&format!(
+        "PRAGMA catalog.max_page_count={}",
+        super::MAX_DB_BYTES / page
+    ))?;
+    Ok(writer)
+}
+
+impl BranchWriter {
+    pub(super) fn edit(
+        mut self,
+        info: &super::Snapshot,
+        edit: impl FnOnce(&Connection, &str) -> Result<()>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let catalog = if let Some((name, identity)) = &self.payload {
+            if tx.query_row("PRAGMA catalog.journal_mode", [], |r| r.get::<_, String>(0))? != "delete"
+                || !tx.prepare("SELECT 1 FROM catalog.snapshot_file WHERE id=?1 AND name=?2 AND ready=1 AND identity=?3")?
+                    .exists(params![info.id,name,identity])?
+            {
+                return Err(invalid());
+            }
+            "catalog"
+        } else {
+            "main"
+        };
+        if !tx.prepare(&format!("SELECT 1 FROM {catalog}.snapshot WHERE id=?1 AND revision=?2 AND current=1 AND state='complete'"))?
+            .exists(params![info.id,info.revision])? {
+            return Err(Error::new("snapshot_stale", "快照在更新期间已变化"));
+        }
+        edit(&tx, catalog)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for BranchWriter {
+    fn drop(&mut self) {
+        // 事务已结束，恢复 WAL 失败不能把成功提交报告成失败。
+        if self.payload.is_some()
+            && let Err(error) = self.db.execute_batch("PRAGMA catalog.journal_mode=WAL")
+        {
+            eprintln!("管理库暂时保留回滚日志模式，重启后恢复 WAL ({error})");
+        }
+    }
+}
+
 // 旧单库在同一事务更新。独立库只改未发布的副本，避免跨库 WAL 提交和读者锁等待。
 pub(super) fn revise<T>(
     conn: &mut Connection,
