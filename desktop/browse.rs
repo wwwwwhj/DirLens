@@ -414,7 +414,7 @@ impl Lens {
                         self.toolbar_actions(ui);
                     });
                     ui.row().w_fill().gap(8).children(|ui| {
-                        self.toolbar_filters(ui, w, blocked, (w - 400.).clamp(150., 360.));
+                        self.toolbar_filters(ui, w, blocked, (w - 540.).clamp(150., 360.));
                     });
                 });
         }
@@ -506,10 +506,10 @@ impl Lens {
                 return;
             }
         }
-        if self.tree.filter.hierarchical()
+        if self.tree.filter.can_show_files()
             && ui
                 .checkbox(&mut self.tree.filter.files, "文件")
-                .tooltip("从本地快照显示直属文件（离线）")
+                .tooltip("包含本地快照中的文件")
                 .disabled(blocked)
                 .changed()
         {
@@ -517,6 +517,21 @@ impl Lens {
             self.load(Load::Root);
         }
         let mut quick = self.tree.filter.quick;
+        let mut days = self.tree.filter.age.map_or(0, |(days, _)| days);
+        let time_changed = ui
+            .select(&mut days, &[
+                (0, "全部时间"),
+                (90, "3个月未更"),
+                (180, "半年未更"),
+                (365, "1年未更"),
+                (730, "2年未更"),
+                (1095, "3年未更"),
+                (1825, "5年未更"),
+            ])
+            .small()
+            .w(110)
+            .disabled(blocked)
+            .changed();
         let options = [
             (Quick::All, "全部分类"),
             (Quick::Safe, "可清理"),
@@ -535,8 +550,13 @@ impl Lens {
             .w(122)
             .disabled(blocked)
             .changed()
+            || time_changed
         {
             self.remember();
+            if time_changed {
+                self.tree.filter.age = (days != 0)
+                    .then(|| (days, now_ms() - i64::from(days) * 86_400_000));
+            }
             self.tree.filter.quick = quick;
             self.tree.filter.root = None;
             self.tree.filter.exact = None;

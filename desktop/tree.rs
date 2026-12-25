@@ -79,6 +79,8 @@ pub enum Quick {
 #[derive(Clone)]
 pub struct Filter {
     pub quick: Quick,
+    // 固定本轮筛选的截止时间，翻页时避免临界项目移动。
+    pub age: Option<(u16, i64)>,
     pub exact: Option<String>,
     pub mode: Mode,
     pub purpose: Option<dir_lens::model::Purpose>,
@@ -94,6 +96,7 @@ impl Default for Filter {
     fn default() -> Self {
         Self {
             quick: Quick::All,
+            age: None,
             exact: None,
             mode: Mode::Branch,
             purpose: None,
@@ -109,8 +112,13 @@ impl Default for Filter {
 
 impl Filter {
     pub fn hierarchical(&self) -> bool {
+        self.age.is_none() && self.query.is_empty() && self.all_categories()
+    }
+    pub fn can_show_files(&self) -> bool {
+        self.all_categories() && (self.query.is_empty() || self.age.is_some())
+    }
+    fn all_categories(&self) -> bool {
         self.mode == Mode::Branch
-            && self.query.is_empty()
             && self.software.is_none()
             && self.quick == Quick::All
     }
@@ -138,6 +146,7 @@ impl Filter {
             };
             let view = View {
                 parent,
+                modified_through: self.age.map(|(_, cutoff)| cutoff),
                 mode: if self.mode == Mode::Branch && !self.hierarchical() {
                     Mode::All
                 } else {
@@ -174,7 +183,7 @@ impl Filter {
             }
         }
         if self.files
-            && self.hierarchical()
+            && self.can_show_files()
             && !matches!(load, Load::Directories(_))
         {
             let offset = if let Load::Files(_, n) = load { *n } else { 0 };
@@ -186,7 +195,22 @@ impl Filter {
                 Sort::Smallest => FileSort::SizeAsc,
                 _ => FileSort::SizeDesc,
             };
-            if let Some(page) = svc.local_directory_files(id, parent, sort, offset, LIMIT)? {
+            if let Some((_, cutoff)) = self.age {
+                let view = View {
+                    modified_through: Some(cutoff),
+                    sort: self.sort.clone(),
+                    search: self.query.clone(),
+                    ..View::default()
+                };
+                let page = svc.aged_files(id, view, offset, LIMIT + 1)?;
+                let more = page.len() > LIMIT as usize;
+                for f in page.into_iter().take(LIMIT as usize) {
+                    rows.push(Item::file(f.file, f.parent, f.parent_bytes));
+                }
+                if more {
+                    rows.push(Item::More(Load::Files(None, offset + LIMIT), "加载更多文件…".into()));
+                }
+            } else if let Some(page) = svc.local_directory_files(id, parent, sort, offset, LIMIT)? {
                 let parent_bytes = if page.rows.is_empty() {
                     None
                 } else if let Some(node) = parent {
@@ -202,19 +226,7 @@ impl Filter {
                     snap.volume_used_bytes.clone()
                 };
                 for f in page.rows {
-                    rows.push(Item::Entry(Box::new(Entry {
-                        id: None,
-                        parent,
-                        parent_bytes: parent_bytes.clone(),
-                        children: false,
-                        name: f.name,
-                        path: f.path,
-                        bytes: f.bytes,
-                        state: f.size_state,
-                        attrs: f.attributes,
-                        modified: f.modified,
-                        info: f.attribution,
-                    })));
+                    rows.push(Item::file(f, parent, parent_bytes.clone()));
                 }
                 if let Some(next) = page.next_offset {
                     rows.push(Item::More(
@@ -231,6 +243,24 @@ impl Filter {
             rows.push(Item::Empty(parent));
         }
         Ok(rows)
+    }
+}
+
+impl Item {
+    fn file(f: dir_lens::model::FileEntry, parent: Option<i64>, parent_bytes: Option<String>) -> Self {
+        Self::Entry(Box::new(Entry {
+            id: None,
+            parent,
+            parent_bytes,
+            children: false,
+            name: f.name,
+            path: f.path,
+            bytes: f.bytes,
+            state: f.size_state,
+            attrs: f.attributes,
+            modified: f.modified,
+            info: f.attribution,
+        }))
     }
 }
 

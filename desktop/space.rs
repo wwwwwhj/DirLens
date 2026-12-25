@@ -7,11 +7,12 @@ use crate::{
 };
 use cpui::{IconName as Icon, Rect, Sizing, Tone, Ui};
 use dir_lens::{
-    db::Page,
+    db::{Page, duplicates},
     insights::StorageInsights,
     model::LargeFileItem,
     settings::Unit,
 };
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 #[derive(Default)]
 pub struct Space {
@@ -21,6 +22,7 @@ pub struct Space {
     files: FileFilters,
     map_groups: bool,
     pub large: Option<Vec<LargeFileItem>>,
+    pub duplicates: Duplicates,
     pub insights: Option<Box<StorageInsights>>,
     pub mode: u8,
     trail: Vec<(i64, String)>,
@@ -80,6 +82,14 @@ impl Lens {
                 s.insights = None;
                 Work::Insights
             }
+            4 if force => {
+                let d = &mut s.duplicates;
+                let progress = Arc::new(duplicates::Progress::default());
+                d.progress = Some(progress.clone());
+                d.report = None;
+                d.selected = 0;
+                Work::Duplicates(d.minimum, progress)
+            }
             _ => return,
         };
         self.notice.clear();
@@ -114,14 +124,17 @@ impl Lens {
                         g.item(1, "大文件");
                         g.item(2, "软件占用");
                         g.item(3, "空间洞察");
+                        g.item(4, "重复文件");
                     });
                 });
-                force = ui
-                    .button("刷新分析")
-                    .icon(Icon::Refresh)
-                    .small()
-                    .disabled(self.pending)
-                    .clicked();
+                if s.mode != 4 {
+                    force = ui
+                        .button("刷新分析")
+                        .icon(Icon::Refresh)
+                        .small()
+                        .disabled(self.pending)
+                        .clicked();
+                }
             });
             let used = snap.volume_used_bytes.as_deref();
             let total = snap.volume_total_bytes.as_deref();
@@ -178,6 +191,27 @@ impl Lens {
                     }
                 });
             if self.pending {
+                if let Some(progress) = &s.duplicates.progress {
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.spinner();
+                        let n = progress.examined.load(Relaxed);
+                        let read = amount(Some(&progress.bytes_read.load(Relaxed).to_string()), u);
+                        ui.text(if n == 0 {
+                            "正在从快照筛选同大小文件…".to_owned()
+                        } else {
+                            format!("正在核验文件内容 · 已处理 {n} 项 · 已读取 {read}")
+                        });
+                        ui.spacer();
+                        let cancelling = progress.cancelled();
+                        if ui.button(if cancelling { "取消中…" } else { "取消查找" })
+                            .disabled(cancelling).clicked()
+                        {
+                            progress.cancel();
+                        }
+                    });
+                    ui.request_repaint_after(std::time::Duration::from_millis(150));
+                    return;
+                }
                 ui.column()
                     .fill()
                     .bg(p.card)
@@ -401,6 +435,45 @@ impl Lens {
                 1 => {
                     if let Some(files) = &s.large {
                         path = s.files.show(ui, files, u, &mut self.scroll);
+                    }
+                }
+                4 => {
+                    let d = &mut s.duplicates;
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.text("单个文件");
+                        if ui.select(&mut d.minimum, &[
+                            (1, "所有非空文件"),
+                            (1 << 20, "至少 1 MB"),
+                            (10 << 20, "至少 10 MB"),
+                            (100 << 20, "至少 100 MB"),
+                            (1 << 30, "至少 1 GB"),
+                        ]).w(144).changed() {
+                            d.report = None;
+                        }
+                        ui.spacer();
+                        force = ui.button(if d.report.is_some() { "重新查找" } else { "开始查找" })
+                            .icon(Icon::Search).primary().clicked();
+                    });
+                    ui.text("只读核验当前盘同大小文件的 SHA-256，跳过云占位、重解析点和无法读取的文件。硬链接只计一次。")
+                        .text_sm().muted();
+                    if let Some(report) = &d.report {
+                        let extra = amount(Some(&report.extra_bytes.to_string()), u);
+                        ui.row().w_fill().gap(12).children(|ui| {
+                            ui.text(format!("{} 组重复文件", report.groups.len())).font_semibold();
+                            ui.text(format!("重复逻辑占用 {extra}"))
+                                .tooltip("每组扣除一份后合计，实际可释放空间可能不同。");
+                            ui.spacer();
+                            ui.text(format!("已核验 {} 项 · 跳过 {} 项", report.checked, report.skipped))
+                                .text_sm().muted();
+                        });
+                        if report.groups.is_empty() {
+                            ui.empty("没有确认重复的文件").description("可降低文件大小门槛，或更新快照后重新查找。");
+                        } else {
+                            path = duplicate_groups(ui, report, &mut d.selected, u, &mut self.scroll, &mut copied_msg);
+                        }
+                    } else if self.notice.is_empty() {
+                        ui.empty("查找内容相同的文件").icon(Icon::Search)
+                            .description("从当前快照中筛选候选项，再读取本机文件。扫描可能耗时较长，可随时取消。");
                     }
                 }
                 2 => {
@@ -727,6 +800,91 @@ impl Lens {
             self.space_request(force);
         }
     }
+}
+
+pub struct Duplicates {
+    minimum: u64,
+    selected: usize,
+    pub progress: Option<Arc<duplicates::Progress>>,
+    pub report: Option<duplicates::Report>,
+}
+
+impl Default for Duplicates {
+    fn default() -> Self {
+        Self { minimum: 1 << 20, selected: 0, progress: None, report: None }
+    }
+}
+
+fn duplicate_groups(
+    ui: &mut Ui<'_>,
+    report: &duplicates::Report,
+    selected: &mut usize,
+    unit: &Unit,
+    scroll: &mut crate::view::WorkspaceScroll,
+    copied: &mut Option<String>,
+) -> Option<String> {
+    let p = Palette::of(&ui.theme());
+    let mut target = None;
+    ui.row().fill().gap(12).children(|ui| {
+        ui.column().w(220).h_fill().p(10).gap(8).rounded(10).bordered().bg(p.card).children(|ui| {
+            ui.text("按重复占用排序").text_sm().muted();
+            let area = ui.list(report.groups.len()).fill().row_height(58.).scroll_smooth().show(|ui, i| {
+                let group = &report.groups[i];
+                let size = amount(Some(&group.extra_bytes().to_string()), unit);
+                let name = group.paths[0].rsplit('\\').next().unwrap_or_default();
+                let (_, row) = ui.column().fill().px(8).justify_center().gap(4).rounded(6)
+                    .when(i == *selected, |s| s.bg(p.selected_bg))
+                    .hover(|s| s.bg(p.hover_bg))
+                    .children_with_response(|ui| {
+                        ui.text(name).w_fill().truncate().font_medium();
+                        ui.row().w_fill().children(|ui| {
+                            ui.text(format!("#{} · {} 份", i + 1, group.paths.len())).text_sm().muted();
+                            ui.spacer();
+                            ui.text(size).tabular_nums(true).text_sm();
+                        });
+                    });
+                if row.hovered() {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                }
+                if row.clicked() {
+                    *selected = i;
+                }
+            });
+            scroll.track(area);
+        });
+        let group = &report.groups[*selected];
+        ui.column().fill().p(12).gap(8).rounded(10).bordered().bg(p.card).children(|ui| {
+            let size = amount(Some(&group.bytes.to_string()), unit);
+            ui.text(format!("第 {} 组 · 每份 {size} · 共 {} 份", *selected + 1, group.paths.len()))
+                .font_semibold();
+            ui.text("内容相同的文件可能各有用途，请核对路径。").text_sm().muted();
+            ui.separator();
+            let area = ui.list(group.paths.len()).fill().row_height(64.).scroll_smooth()
+                .row_key(|i| &group.paths[i])
+                .show(|ui, i| {
+                    let path = &group.paths[i];
+                    let file = std::path::Path::new(path);
+                    let parent = file.parent().and_then(|p| p.to_str());
+                    ui.row().fill().px(6).gap(8).rounded(6)
+                        .when(i % 2 == 1, |s| s.bg(p.grid_alt)).children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(file.file_name().unwrap_or_default().to_string_lossy())
+                                    .w_fill().truncate().font_medium().tooltip(path);
+                                ui.text(parent.unwrap_or_default()).w_fill().truncate().text_sm().muted().tooltip(path);
+                            });
+                            if ui.button("复制路径").small().ghost().clicked() {
+                                ui.copy_text(path);
+                                *copied = Some("已复制文件路径".into());
+                            }
+                            if ui.button("定位").small().clicked() {
+                                target = parent.map(str::to_owned);
+                            }
+                        });
+                });
+            scroll.track(area);
+        });
+    });
+    target
 }
 
 #[derive(Default)]

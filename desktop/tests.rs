@@ -261,6 +261,27 @@ fn mixed_pages_annotation_and_cancel() {
             .as_deref(),
         Some("107520")
     );
+    // 截止时刻包含第 3 个目录。两个 a.txt 和子目录内第一份日志也应跨层命中。
+    app.tree.filter.age = Some((180, 1_735_689_720_000));
+    app.load(Load::Root);
+    step(&mut app, None, "aged");
+    let entries: Vec<_> = app.tree.rows.iter().filter_map(|r| r.entry()).collect();
+    assert_eq!(entries.iter().filter(|e| e.id.is_some()).count(), 3);
+    assert_eq!(entries.iter().filter(|e| e.id.is_none()).count(), 3);
+    assert!(entries.iter().all(|e| e.modified.is_some_and(|t| t <= 1_735_689_720_000)));
+    app.tree.filter.age = Some((365, 1_735_689_600_000 + 100 * 3_600_000));
+    app.tree.filter.sort = Sort::Oldest;
+    app.tree.filter.query = "历史记录".into();
+    app.load(Load::Root);
+    step(&mut app, None, "");
+    assert!(matches!(app.tree.rows.last().unwrap().item, Item::More(Load::Files(None, 100), _)));
+    app.tree.selected = 100;
+    app.activate();
+    step(&mut app, None, "");
+    assert_eq!(app.tree.rows.len(), 101);
+    assert_eq!(app.tree.rows[100].entry().unwrap().name, "历史记录 100.log");
+    app.reset();
+    app.tree.filter.sort = app.prefs.default_sort.clone();
     app.tree.filter.files = false;
     app.load(Load::Root);
     step(&mut app, None, "");
@@ -338,6 +359,21 @@ fn mixed_pages_annotation_and_cancel() {
         assert!(app.notice.is_empty(), "{}", app.notice);
     }
     assert_eq!(app.space.large.as_ref().map(Vec::len), Some(111));
+    app.space.mode = 4;
+    app.space_request(false);
+    assert!(!app.pending && app.space.duplicates.report.is_none());
+    app.space_request(true);
+    step(&mut app, None, "duplicates-empty");
+    assert!(app.space.duplicates.report.as_ref().unwrap().groups.is_empty());
+    app.space.duplicates.report = Some(dir_lens::db::duplicates::Report {
+        groups: vec![dir_lens::db::duplicates::Group {
+            bytes: 12345678,
+            paths: vec![r"C:\资料\设计素材\产品宣传册.pdf".into(), r"C:\旧版备份\宣传册副本.pdf".into()],
+        }],
+        skipped: 2, checked: 6, extra_bytes: 12345678,
+    });
+    dpi(&mut app, 1400, 880, 1., "duplicates");
+    dpi(&mut app, 760, 580, 1., "duplicates-small");
     app.space.mode = 1;
     dpi(&mut app, 1400, 880, 1., "large");
     assert!(app.space.groups.is_some() && app.space.insights.is_some());

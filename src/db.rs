@@ -16,6 +16,7 @@ use std::{
 };
 
 mod capture;
+pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
 mod search_blocks;
@@ -1451,6 +1452,70 @@ pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFi
     Ok(items)
 }
 
+pub struct AgedFile {
+    pub parent: Option<i64>,
+    pub parent_bytes: Option<String>,
+    pub file: FileEntry,
+}
+
+pub(crate) fn aged_files(
+    conn: &Connection, id: i64, view: &View, offset: u32, limit: u32, rules: &Rules,
+) -> Result<Vec<AgedFile>> {
+    if !has_files(conn, id)? {
+        return Ok(Vec::new());
+    }
+    let schema = files::bind(conn, id)?;
+    let info = snapshot(conn, id)?;
+    let order = match view.sort {
+        Sort::Name => "f.name COLLATE NOCASE",
+        Sort::NameDesc => "f.name COLLATE NOCASE DESC",
+        Sort::Oldest => "f.modified",
+        Sort::Newest => "f.modified DESC",
+        Sort::Smallest => "(f.bytes IS NULL),f.bytes",
+        _ => "f.bytes DESC",
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.parent_id,d.native,d.bytes,d.size_state,f.name,f.bytes,f.modified,f.attrs
+         FROM {schema}.file f LEFT JOIN {schema}.directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+         WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2
+         AND (?3='' OR instr(coalesce(d.search || '\\',?4) || lower(f.name),?3)>0)
+         ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
+    ))?;
+    let mut rows = stmt.query(params![
+        id, view.modified_through, view.search.trim().to_lowercase(), info.scope.to_lowercase(),
+        limit, offset
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let parent = row.get(0)?;
+        let native: Option<Vec<u8>> = row.get(1)?;
+        let name: String = row.get(4)?;
+        let path = joined_file_path(&info.scope, native.as_deref(), &name);
+        let bytes: Option<i64> = row.get(5)?;
+        let attributes = row.get(7)?;
+        out.push(AgedFile {
+            parent,
+            parent_bytes: if parent.is_none() {
+                info.volume_used_bytes.clone()
+            } else if row.get::<_, Option<String>>(3)?.as_deref() == Some("partial") {
+                None
+            } else {
+                row.get::<_, Option<i64>>(2)?.map(|n| n.to_string())
+            },
+            file: FileEntry {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                bytes: bytes.map(|n| n.to_string()),
+                size_state: if bytes.is_some() { "indexed" } else { "not_indexed" },
+                attributes,
+                modified: row.get(6)?,
+                attribution: rules.explain_file(&path, attributes),
+            },
+        });
+    }
+    Ok(out)
+}
+
 pub fn direct_files(
     conn: &Connection,
     id: i64,
@@ -1871,6 +1936,8 @@ pub fn reclassify(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct View {
     pub parent: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_through: Option<i64>,
     pub search: String,
     pub sort: Sort,
     pub mode: Mode,
@@ -2030,6 +2097,10 @@ fn directory_filter(
         .transpose()?;
     let mut sql = String::from(" WHERE d.snapshot=:id");
     let mut args = vec![(":id", id.into())];
+    if let Some(cutoff) = view.modified_through {
+        sql.push_str(" AND d.modified BETWEEN 1 AND :cutoff");
+        args.push((":cutoff", cutoff.into()));
+    }
     if let Some(parent) = &view.parent {
         let exists = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM directory WHERE id=?1 AND snapshot=?2)",
@@ -2318,6 +2389,7 @@ fn page_from(
     // taking a page would drop matches and advance the cursor by the wrong amount.
     let hits = if largest_search
         && info.state == "complete"
+        && view.modified_through.is_none()
         && view.purpose.is_none()
         && !view.missing_size
         && !view.system_only
@@ -3938,6 +4010,7 @@ mod size_tests {
             .map(|(path, size)| (path.as_str(), *size))
             .collect::<Vec<_>>();
         let (home, mut conn, id) = populate("search-order", &rows);
+        conn.execute("UPDATE directory SET modified=id WHERE id%3=0", []).unwrap();
         let info = finish(&mut conn, id, "complete").unwrap();
         let view = View {
             mode: Mode::All,
@@ -3955,6 +4028,12 @@ mod size_tests {
         search_blocks::refresh(&home.0.join("db.sqlite3")).unwrap();
         assert_eq!(first(view.clone()), original);
         assert_eq!(first(missing), filtered);
+        // 全量搜索块不能先截取一页再按日期过滤，否则会漏掉后面的匹配项。
+        let aged = View { modified_through: Some(51), ..view.clone() };
+        let matches = page(&conn, id, info.revision, aged, None, 17).unwrap();
+        assert_eq!(matches.rows.len(), 17);
+        assert!(matches.next.is_none());
+        assert!(matches.rows.iter().all(|d| d.modified.is_some_and(|t| (1..=51).contains(&t))));
         for term in [" wInDoWs ", "少见", "not-present", "item-03"] {
             let view = View {
                 mode: Mode::All,

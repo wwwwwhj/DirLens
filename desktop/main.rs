@@ -232,6 +232,7 @@ impl Lens {
     fn reset(&mut self) {
         self.browse.address = false;
         self.tree.filter.quick = Default::default();
+        self.tree.filter.age = None;
         self.tree.filter.exact = None;
         self.tree.filter.mode = Default::default();
         self.tree.filter.purpose = None;
@@ -408,7 +409,7 @@ impl Lens {
                     let changed = self.tree.filter.files != p.show_files;
                     self.tree.filter.files = p.show_files;
                     if changed && self.tab == Tab::Tree && self.snap.is_some()
-                        && self.tree.filter.hierarchical()
+                        && self.tree.filter.can_show_files()
                     {
                         self.load(Load::Root);
                     }
@@ -447,6 +448,14 @@ impl Lens {
             Event::Large(f) => {
                 self.pending = false;
                 self.space.large = Some(f);
+            }
+            Event::Duplicates(report) => {
+                self.pending = false;
+                self.space.duplicates.progress = None;
+                if report.is_none() {
+                    self.toast("已取消重复文件查找", Tone::Warning);
+                }
+                self.space.duplicates.report = report;
             }
             Event::Software(g) => {
                 self.pending = false;
@@ -613,6 +622,7 @@ impl Lens {
                 self.notice.clear();
             }
             Event::Error(e) => {
+                self.space.duplicates.progress = None;
                 self.restore_open.clear();
                 self.restore_selection = None;
                 self.pending = false;

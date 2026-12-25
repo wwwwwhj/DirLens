@@ -920,6 +920,14 @@ impl Service {
         ))
     }
 
+    pub fn aged_files(&self, id: i64, view: db::View, offset: u32, limit: u32) -> Result<Vec<db::AgedFile>> {
+        if !(1..=200).contains(&limit) || view.modified_through.is_none() {
+            return Err(Error::new("limits", "请指定截止时间，每页文件数必须在 1 到 200 之间"));
+        }
+        let rules = self.rules(&self.catalog()?)?;
+        self.db.read(move |conn| db::aged_files(conn, id, &view, offset, limit, &rules))
+    }
+
     pub fn local_directory_files(
         &self,
         id: i64,

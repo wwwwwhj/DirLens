@@ -40,6 +40,7 @@ pub enum Work {
     Client(crate::client::Request),
     Insights,
     Large,
+    Duplicates(u64, Arc<db::duplicates::Progress>),
     Software,
     Compare(growth::SnapshotRef, growth::SnapshotRef, String),
     Breakdown(growth::SnapshotRef, growth::SnapshotRef, growth::Change),
@@ -71,6 +72,7 @@ pub enum Event {
     Map(db::Page),
     Insights(Box<StorageInsights>),
     Large(Vec<LargeFileItem>),
+    Duplicates(Option<db::duplicates::Report>),
     Software(Box<crate::catalog::CatalogView>),
     PathTrend(String, Vec<(String, Option<String>)>),
     Compared(growth::Comparison),
@@ -316,6 +318,9 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     })?)
                 }
                 Work::Large => Event::Large(svc.large_files(current()?.id)?),
+                Work::Duplicates(minimum, progress) => Event::Duplicates(
+                    db::duplicates::scan(&svc.db, current()?.id, minimum, &progress)?,
+                ),
                 Work::Software => {
                     let s = current()?;
                     let summary = get_summary(&svc, s, &mut summary_cache)?;
