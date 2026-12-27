@@ -358,11 +358,19 @@ fn mixed_pages_annotation_and_cancel() {
     assert!(app.history.updated_at(id, r"C:\合成测试目录 0000001").is_none());
     app.navigate(Tab::Space);
     step(&mut app, None, "");
+    dpi(&mut app, 760, 580, 1.25, "space-dense");
     assert!(
         app.tab == Tab::Space && app.space.map.as_ref().is_some_and(|p| !p.rows.is_empty()),
         "{}",
         app.notice
     );
+    // 分布图不列 0 B 目录，仍可直接切回本层完整列表。
+    click_at(&mut ctx, &mut surface, &mut app, (272., 131.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Tree && app.tree.filter.root.is_none());
+    assert!(app.tree.rows.iter().filter_map(|r| r.entry()).any(|e| e.bytes.as_deref() == Some("0")));
+    app.navigate(Tab::Space);
+    assert!(!app.pending);
     for mode in [SpaceMode::Large, SpaceMode::Locations] {
         app.space.mode = mode;
         app.space_request(false);
@@ -392,9 +400,17 @@ fn mixed_pages_annotation_and_cancel() {
     })));
     dpi(&mut app, 1400, 880, 1., "duplicates");
     dpi(&mut app, 760, 580, 1., "duplicates-small");
+    let report = app.space.duplicates.report.as_mut().unwrap();
+    report.groups.push(dir_lens::db::duplicates::Group {
+        bytes: 2097152,
+        paths: vec![r"C:\素材\照片.png".into(), r"C:\旧版备份\照片.png".into()],
+    });
+    report.extra_bytes += 2097152;
+    dpi_dark(&mut app, 760, 580, 1., "duplicates-multiple");
     app.space.mode = SpaceMode::Large;
     dpi(&mut app, 1400, 880, 1., "large");
     dpi_dark(&mut app, 760, 580, 1., "large-small");
+    dpi(&mut app, 760, 580, 1., "large-compact");
     // 缓存之前有 111 个行号，替换数据后只应展示新行，窄窗口仍需保留定位操作。
     app.receive(Event::Large(vec![LargeFileItem {
         path: r"C:\很长的项目名称\素材归档\二〇二四年第一季度多媒体素材和设计源文件打包备份.zip".into(),
@@ -829,12 +845,29 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     step(&mut app, None, "");
     dpi(&mut app, 1400, 880, 1., "space");
     dpi_dark(&mut app, 1400, 880, 1., "dark_space");
+    dpi(&mut app, 760, 580, 1., "space-small");
     assert_eq!(app.space.map.as_ref().map(|p| p.rows.len()), Some(12), "{}", app.notice);
-    app.send(Work::PathTrend(r"C:\设计素材".into()));
+    // 先从排行定位叶子目录，再从图中选回父目录，确保操作使用当前选中路径。
+    click_at(&mut ctx, &mut surface, &mut app, (1042., 262.));
+    click_at(&mut ctx, &mut surface, &mut app, (1325., 798.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Tree);
+    assert_eq!(app.tree.entry().unwrap().path, r"C:\Windows.old");
+    app.navigate(Tab::Space);
+    assert!(!app.pending);
+    click_at(&mut ctx, &mut surface, &mut app, (200., 250.));
+    click_at(&mut ctx, &mut surface, &mut app, (1020., 798.));
     step(&mut app, None, "");
     let points = &app.space.trend.as_ref().unwrap().1;
     assert_eq!(points.last().unwrap().1, Some((68 * gib).to_string()));
     assert_eq!(points[points.len() - 2].1, Some((56 * gib).to_string()));
+    click_at(&mut ctx, &mut surface, &mut app, (1105., 798.));
+    step(&mut app, None, "");
+    assert!(app.space.trend.is_none());
+    assert_eq!(app.space.map.as_ref().unwrap().rows[0].path, r"C:\设计素材\源文件");
+    click_at(&mut ctx, &mut surface, &mut app, (56., 131.));
+    step(&mut app, None, "");
+    assert_eq!(app.space.map.as_ref().unwrap().rows.len(), 12);
     app.space.mode = SpaceMode::Locations;
     app.space_request(false);
     step(&mut app, None, "");
@@ -1106,22 +1139,23 @@ fn categories_rules_and_dpi() {
     dpi(&mut app, 1400, 880, 1., "software");
     dpi_dark(&mut app, 760, 580, 1., "software-small");
     dpi_dark(&mut app, 1400, 880, 1., "software-dark");
+    dpi(&mut app, 760, 580, 1.25, "software-compact");
     let mut ctx = Context::new(style(Theme::light()));
     let mut click = |app: &mut Lens, pos| click_at(&mut ctx, &mut surface, app, pos);
-    click(&mut app, (212., 91.));
-    assert!(app.analysis.software_mode == catalog::Mode::Map);
-    dpi(&mut app, 1400, 880, 1., "software-map");
-    click(&mut app, (282., 91.));
+    click(&mut app, (120., 275.));
+    dpi(&mut app, 1400, 880, 1., "software-single");
+    click(&mut app, (128., 91.));
     assert!(app.analysis.software_mode == catalog::Mode::Installed);
     dpi(&mut app, 760, 580, 1., "installed");
-    click(&mut app, (141., 91.));
+    click(&mut app, (56., 91.));
     assert!(app.analysis.software_mode == catalog::Mode::Ranking);
+    click(&mut app, (120., 227.));
     let software = app.analysis.software.as_ref().unwrap();
     assert_eq!(software.summary.group_bytes.len(), apps.len() + 1);
     let group = &software.summary.group_bytes[0];
     assert_eq!(software.summary.software_purposes[&group.0].len(), 4);
     let key = group.0.clone();
-    click(&mut app, (1100., 417.));
+    click(&mut app, (1100., 404.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.quick == Quick::Purpose(Purpose::BuildOutput));
     assert_eq!(app.tree.filter.software.as_ref(), Some(&key));
@@ -1182,7 +1216,7 @@ fn categories_rules_and_dpi() {
     let projects = app.space.projects.as_ref().unwrap();
     assert_eq!(projects.len(), entries.len());
     assert_eq!(projects[0].bytes.as_deref(), Some("3990000000"));
-    click(&mut app, (1314., 336.));
+    click(&mut app, (1314., 252.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.mode == db::Mode::Development);
     assert_eq!(app.tree.rows.len(), 1);
@@ -1199,7 +1233,7 @@ fn categories_rules_and_dpi() {
     assert!(!app.panel && !app.picked && app.inspection.is_none());
     app.panel = true;
     app.navigate(Tab::Space);
-    click(&mut app, (1314., 238.));
+    click(&mut app, (1314., 154.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.mode == db::Mode::Development);
     assert!(app.tree.filter.query.is_empty());
@@ -1226,10 +1260,10 @@ fn categories_rules_and_dpi() {
     assert_eq!(report.regret_tiers[0].item_count, 3);
     assert!(report.regret_tiers[0].items[0].name.ends_with(".iso"));
     assert_eq!(report.regret_tiers[1].id, "tier4_silent_hogs");
-    click(&mut app, (139., 328.));
+    click(&mut app, (139., 244.));
     dpi_dark(&mut app, 760, 580, 1., "locations-other");
     app.navigate(Tab::Software);
-    click(&mut app, (354., 91.));
+    click(&mut app, (199., 91.));
     assert!(app.analysis.software_mode == catalog::Mode::Changes);
     step(&mut app, None, "");
     dpi(&mut app, 1400, 880, 1., "residue");

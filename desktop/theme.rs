@@ -216,38 +216,21 @@ impl Palette {
         }
     }
 
-    /// 8 组协调低饱和高级色渐变（顶亮底深），确保白色文字在任意色块上 ≥4.5:1。
-    pub fn treemap_stops(&self, index: usize) -> (Color, Color) {
-        const LIGHT: [(u32, u32); 8] = [
-            (0x2D64A8, 0x1E4B85), // 深海蓝
-            (0x1E7D82, 0x135E63), // 青黛
-            (0x5252A3, 0x3D3C82), // 靛青
-            (0x3B7299, 0x2A5575), // 冷钢蓝
-            (0xA45C36, 0x824627), // 暖琥珀棕
-            (0x2F7462, 0x205749), // 松石绿
-            (0x7E4E82, 0x5E3862), // 暮梅紫
-            (0x47657A, 0x324A5C), // 石板青
-        ];
-        const DARK: [(u32, u32); 8] = [
-            (0x245591, 0x193D6B),
-            (0x19696E, 0x104B4F),
-            (0x45458F, 0x33326E),
-            (0x305F82, 0x21445E),
-            (0x8C4B2B, 0x6B371E),
-            (0x255E50, 0x184238),
-            (0x693E6E, 0x4D2C52),
-            (0x385263, 0x273B48),
-        ];
-        let pair = if self.dark {
-            DARK[index % DARK.len()]
+    /// 色块与排行共用配色。只用强调蓝标记选中项，避免把普通目录看作风险提示。
+    pub fn treemap_swatch(&self, index: usize, selected: bool) -> Color {
+        if selected {
+            return Color::hex(0x0868D3);
+        }
+        let colors = if self.dark {
+            [
+                0x243F60, 0x17484F, 0x333F66, 0x24445A, 0x343D50, 0x214C48, 0x423E60, 0x2A4055,
+            ]
         } else {
-            LIGHT[index % LIGHT.len()]
+            [
+                0xC3DEFB, 0xB9E8EF, 0xC7D6FD, 0xCDE3F8, 0xDBE2F1, 0xC9ECEB, 0xDEDEF7, 0xD0DDEC,
+            ]
         };
-        (Color::hex(pair.0), Color::hex(pair.1))
-    }
-
-    pub fn treemap_swatch(&self, index: usize) -> Color {
-        self.treemap_stops(index).0
+        Color::hex(colors[index % colors.len()])
     }
 }
 

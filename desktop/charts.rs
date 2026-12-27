@@ -3,17 +3,15 @@ use crate::{
     theme::{self, Palette},
     zh::*,
 };
-use cpui::{Color, ColorStop, Font, GradientShape, Painter, Rect, Sizing, StrokeStyle, Ui};
+use cpui::{Color, Font, Painter, Rect, Sizing, Ui};
 use dir_lens::settings::Unit;
 use std::{borrow::Cow, time::Instant};
 
 pub struct TreemapItem<'a> {
-    pub color_index: usize,
     pub name: &'a str,
     pub path: &'a str,
     pub weight: f64,
     pub detail: String,
-    pub pct: Option<f64>,
 }
 
 pub struct TreemapEvent {
@@ -110,15 +108,14 @@ pub fn treemap_canvas(
     key: &'static str,
     items: &[TreemapItem<'_>],
     selected: Option<usize>,
-    show_footer: bool,
-    hint: &str,
+    footer_hint: Option<&str>,
 ) -> TreemapEvent {
     let t = ui.theme();
     let pal = Palette::of(&t);
     let weights: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.weight > 0.)
+        .filter(|(_, v)| v.weight.is_finite() && v.weight > 0.)
         .map(|(i, v)| (i, v.weight))
         .collect();
     if weights.is_empty() {
@@ -130,6 +127,8 @@ pub fn treemap_canvas(
             double_clicked: None,
         };
     }
+    let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
+    let share = |item: &TreemapItem<'_>| theme::short_pct(item.weight / total);
     // 鼠标一次只会跨过两个区块，避免为整张图的每一项维护动画。
     let initial = || (None::<usize>, None::<usize>, Instant::now());
     let (current, previous, since) = ui.local((key, "hover"), initial);
@@ -149,14 +148,11 @@ pub fn treemap_canvas(
             let (w, h) = p.size();
             let r = p.response();
             let area = r.rect();
-            let white = Color::hex(0xFFFFFF);
-            let sub_white = Color::hex(0xFFFFFF).alpha(0.86);
-            let stroke_col = Color::hex(0xFFFFFF).alpha(0.92);
             split(&weights, Rect::new(0., 0., w, h), &mut |i, b| {
                 if b.w < 4. || b.h < 4. {
                     return;
                 }
-                let inset = Rect::new(b.x + 1.5, b.y + 1.5, (b.w - 3.).max(1.), (b.h - 3.).max(1.));
+                let inset = Rect::new(b.x + 2., b.y + 2., (b.w - 4.).max(1.), (b.h - 4.).max(1.));
                 let over = r.hovered()
                     && mouse.is_some_and(|(x, y)| {
                         let (lx, ly) = (x - area.x, y - area.y);
@@ -178,92 +174,53 @@ pub fn treemap_canvas(
                 } else {
                     0.
                 };
-                let (top_base, bot_base) = pal.treemap_stops(items[i].color_index);
-                let lift = (hover * 0.14) + if is_sel { 0.08 * selected_fade } else { 0.0 };
-                let top = top_base.mix(white, lift);
-                let bot = bot_base.mix(white, lift * 0.7);
-                let radius = 6.0_f32.min(inset.w / 3.0).min(inset.h / 3.0);
-                p.fill_gradient(
-                    inset,
-                    radius,
-                    GradientShape::Linear(155.0),
-                    &[ColorStop::new(top, 0.0), ColorStop::new(bot, 1.0)],
-                );
-                // 选中项绘精致亮边，非选中悬停项绘微弱高光边。
-                if is_sel || hover > 0.05 {
-                    let mut border = cpui::Path::new();
-                    border
-                        .move_to(inset.x + radius, inset.y)
-                        .line_to(inset.x + inset.w - radius, inset.y)
-                        .quad_to(
-                            inset.x + inset.w,
-                            inset.y,
-                            inset.x + inset.w,
-                            inset.y + radius,
-                        )
-                        .line_to(inset.x + inset.w, inset.y + inset.h - radius)
-                        .quad_to(
-                            inset.x + inset.w,
-                            inset.y + inset.h,
-                            inset.x + inset.w - radius,
-                            inset.y + inset.h,
-                        )
-                        .line_to(inset.x + radius, inset.y + inset.h)
-                        .quad_to(
-                            inset.x,
-                            inset.y + inset.h,
-                            inset.x,
-                            inset.y + inset.h - radius,
-                        )
-                        .line_to(inset.x, inset.y + radius)
-                        .quad_to(inset.x, inset.y, inset.x + radius, inset.y)
-                        .close();
-                    let col = if is_sel {
-                        stroke_col
-                    } else {
-                        white.alpha(0.45 * hover)
-                    };
-                    let width = if is_sel {
-                        1.2 + 0.8 * selected_fade
-                    } else {
-                        1.2
-                    };
-                    p.stroke_path(&border, StrokeStyle::new(width), col);
-                }
-                if inset.h < 28. || inset.w < 46. {
+                let base = pal.treemap_swatch(i, is_sel);
+                let fill = if is_sel {
+                    base.mix(
+                        Color::hex(0x004898),
+                        0.24 * (1. - selected_fade) + 0.14 * hover,
+                    )
+                } else {
+                    base.mix(pal.accent_fg, 0.12 * hover)
+                };
+                let radius = 8.0_f32.min(inset.w / 3.0).min(inset.h / 3.0);
+                p.rounded(inset, radius, fill);
+                let ink = if is_sel {
+                    Color::hex(0xFFFFFF)
+                } else {
+                    t.foreground
+                };
+                if inset.h < 24. || inset.w < 38. {
                     return;
                 }
                 let item = &items[i];
                 let display_name = item.name.rsplit('\\').next().unwrap_or(item.name);
-                let title_size = if inset.w > 220. && inset.h > 88. {
-                    15.5
+                let roomy = inset.w > 220. && inset.h > 88.;
+                let (pad, title_size) = if roomy {
+                    (14., 17.)
+                } else if inset.w < 72. || inset.h < 36. {
+                    (5., 12.)
                 } else {
-                    12.5
+                    (9., 13.)
                 };
                 let title_font = Font::ui(title_size).bold();
-                if let Some(label) = fit_text(p, title_font, display_name, inset.w - 16.) {
-                    p.text(title_font, (inset.x + 8., inset.y + 7.), label, white);
+                let max_w = inset.w - 2. * pad;
+                if let Some(label) = fit_text(p, title_font, display_name, max_w) {
+                    p.text(title_font, (inset.x + pad, inset.y + pad), label, ink);
                 }
-                if inset.h >= 50. {
-                    let meta_font = Font::ui(11.5);
-                    let max_meta_w = inset.w - 16.;
-                    let full = item
-                        .pct
-                        .map(|ratio| format!("{} · {}", item.detail, theme::short_pct(ratio)));
+                if inset.h >= 52. {
+                    let meta_font = Font::ui(if roomy { 13. } else { 12. });
+                    let full = format!("{} · {}", item.detail, share(item));
                     // 优先显示完整「大小 · 占比」，放不下时退回完整「大小」，绝不截断单位。
-                    let chosen = full
-                        .as_deref()
-                        .filter(|s| p.measure(meta_font, s) <= max_meta_w)
-                        .or_else(|| {
-                            (p.measure(meta_font, &item.detail) <= max_meta_w)
-                                .then_some(item.detail.as_str())
-                        });
+                    let chosen = [full.as_str(), item.detail.as_str()]
+                        .into_iter()
+                        .find(|s| p.measure(meta_font, s) <= max_w);
                     if let Some(text) = chosen {
                         p.text(
                             meta_font,
-                            (inset.x + 8., inset.y + title_size + 13.),
+                            (inset.x + pad, inset.y + pad + title_size + 6.),
                             text,
-                            sub_white,
+                            if is_sel { ink } else { ink.alpha(0.86) },
                         );
                     }
                 }
@@ -278,8 +235,7 @@ pub fn treemap_canvas(
     if hovered.is_some() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
-    if show_footer {
-        let active = hovered.or(selected);
+    if let Some(hint) = footer_hint {
         ui.row()
             .w_fill()
             .px(10)
@@ -289,9 +245,9 @@ pub fn treemap_canvas(
             .bg(pal.card)
             .border(1, t.border)
             .children(|ui| {
-                if let Some(i) = active.filter(|&i| i < items.len()) {
+                if let Some(i) = hovered {
                     let item = &items[i];
-                    theme::swatch(ui, pal.treemap_swatch(item.color_index), 10.);
+                    theme::swatch(ui, pal.treemap_swatch(i, false), 10.);
                     ui.text(item.path)
                         .text_sm()
                         .font_medium()
@@ -302,17 +258,18 @@ pub fn treemap_canvas(
                         .text_sm()
                         .font_semibold()
                         .tabular_nums(true);
-                    if let Some(ratio) = item.pct {
-                        theme::pill(
-                            ui,
-                            theme::short_pct(ratio),
-                            (pal.selected_bg, pal.accent_fg),
-                        );
-                    }
+                    theme::pill(ui, share(item), (pal.selected_bg, pal.accent_fg));
                 } else {
                     ui.text(hint).text_sm().muted();
                 }
             });
+    } else if let Some(i) = hovered {
+        // 小区块放不下名称或大小时，悬停仍能核对完整路径和占比。
+        let item = &items[i];
+        theme::cursor_tooltip(
+            ui,
+            &format!("{}\n{} · {}", item.path, item.detail, share(item)),
+        );
     }
     TreemapEvent {
         clicked,
@@ -321,17 +278,13 @@ pub fn treemap_canvas(
 }
 
 pub fn treemap(ui: &mut Ui<'_>, items: &[(&str, f64, String)]) -> Option<usize> {
-    let total: f64 = items.iter().filter(|v| v.1 > 0.).map(|v| v.1).sum();
     let wrapped: Vec<TreemapItem<'_>> = items
         .iter()
-        .enumerate()
-        .map(|(color_index, (name, weight, detail))| TreemapItem {
-            color_index,
+        .map(|(name, weight, detail)| TreemapItem {
             name,
             path: name,
             weight: *weight,
             detail: detail.clone(),
-            pct: (total > 0. && *weight > 0.).then_some(*weight / total),
         })
         .collect();
     treemap_canvas(
@@ -339,8 +292,7 @@ pub fn treemap(ui: &mut Ui<'_>, items: &[(&str, f64, String)]) -> Option<usize> 
         "chart_tm",
         &wrapped,
         None,
-        true,
-        "悬停查看详情 · 点击区块查看对应项",
+        Some("悬停查看详情 · 点击区块查看对应项"),
     )
     .clicked
 }
