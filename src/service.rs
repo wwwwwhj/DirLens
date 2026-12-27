@@ -869,6 +869,14 @@ impl Service {
     }
 
     pub fn storage_insights(&self, snapshot_id: i64) -> Result<crate::insights::StorageInsights> {
+        self.storage_report(snapshot_id, false)
+    }
+
+    pub fn special_locations(&self, snapshot_id: i64) -> Result<crate::insights::StorageInsights> {
+        self.storage_report(snapshot_id, true)
+    }
+
+    fn storage_report(&self, snapshot_id: i64, locations_only: bool) -> Result<crate::insights::StorageInsights> {
         let info = self.db.call(move |conn| db::snapshot(conn, snapshot_id))?;
         if !self.fixture && info.current {
             verify_volume(&info)?;
@@ -876,9 +884,14 @@ impl Service {
         let catalog = self.catalog()?;
         let catalog_for_db = catalog.clone();
         let inputs = self.db.read(move |conn| {
-            crate::insights::load_snapshot_insight_inputs(conn, snapshot_id, &catalog_for_db)
+            if locations_only {
+                // 特殊位置只查快照中的指定路径和下载项，避免旧快照临时重建整卷分类。
+                crate::insights::load_location_inputs(conn, info, &catalog_for_db)
+            } else {
+                crate::insights::load_snapshot_insight_inputs(conn, snapshot_id, &catalog_for_db)
+            }
         })?;
-        Ok(crate::insights::build_storage_insights(
+        let mut report = crate::insights::build_storage_insights(
             inputs,
             &catalog,
             None,
@@ -886,7 +899,11 @@ impl Service {
             true,
             true,
             self.fixture,
-        ))
+        );
+        if locations_only {
+            report.regret_tiers.retain(|t| matches!(t.id, "tier3_old_downloads_installers" | "tier4_silent_hogs"));
+        }
+        Ok(report)
     }
 
     pub fn aged_files(&self, id: i64, view: db::View, offset: u32, limit: u32) -> Result<Vec<db::AgedFile>> {

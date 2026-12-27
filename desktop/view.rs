@@ -7,7 +7,7 @@ use crate::{
     zh::*,
 };
 use cpui::{Appearance, IconName as Icon, Key, ToastPosition, Tone, Ui};
-use dir_lens::db::Sort;
+use dir_lens::{db::Sort, model::Level};
 
 pub const SORTS: &[(Sort, &str)] = &[
     (Sort::Largest, "占用从大到小"),
@@ -60,7 +60,6 @@ impl Lens {
             if self.tree.filter.software.is_none() {
                 self.focus = None;
             }
-            self.analysis.projects = None;
             self.tree.filter.query = self.search.trim().to_owned();
             self.load(Load::Root);
         }
@@ -94,8 +93,8 @@ impl Lens {
                     .clicked()
                 {
                     ui.open_dialog("navigation");
-                    if self.current() && self.analysis.summary.is_none() {
-                        self.send(Work::Classify);
+                    if self.current() && self.analysis.purposes.is_none() {
+                        self.send(Work::Purposes);
                     }
                 }
                 ui.row().gap(6).children(|ui| {
@@ -105,18 +104,17 @@ impl Lens {
                 let mut tab = self.tab;
                 let items = [
                     (Tab::Tree, "目录树"),
-                    (Tab::Junk, "垃圾与缓存"),
-                    (Tab::Software, "按软件"),
-                    (Tab::Dev, "开发环境"),
-                    (Tab::Residue, "疑似残留"),
                     (Tab::Space, "空间分析"),
+                    (Tab::Software, "软件占用"),
                     (Tab::History, "历史对比"),
                 ];
                 ui.row().disabled(locked).ml(4).children(|ui| {
-                    if w < 1040. {
+                    if w < 940. {
                         ui.select(&mut tab, &items).w(128);
                     } else {
-                        ui.tabs(&mut tab, &items).line();
+                        ui.with_theme(theme::navigation(t), |ui| {
+                            ui.tabs(&mut tab, &items).line();
+                        });
                     }
                 });
                 if !locked && tab != self.tab {
@@ -193,7 +191,7 @@ impl Lens {
                         Appearance::Light
                     });
                 }
-                if self.tab.list() {
+                if self.tab == Tab::Tree {
                     let btn = ui
                         .button("详情")
                         .icon(Icon::PanelRight)
@@ -317,7 +315,8 @@ impl Lens {
                         });
                     }
                     if owner {
-                        ui.text("所属软件 / 作用").w(156);
+                        ui.text("关联软件 / 类型").w(156)
+                            .tooltip("优先显示软件候选，没有候选时显示目录用途或文件类型");
                     }
                     if modified {
                         ui.text("修改时间").w(158);
@@ -385,7 +384,7 @@ impl Lens {
                 return;
             }
             let tree = &self.tree;
-            let step = theme::tree_step(name_width, tree.rows.iter().map(|r| r.depth));
+            let step = theme::tree_step(name_width, tree.stats().deepest);
             let row_h = self.browse.height();
             let mut click = None;
             let mut menu_action: Option<(usize, RowMenu)> = None;
@@ -443,7 +442,7 @@ impl Lens {
                                         .w_fill();
                                     return (false, None);
                                 };
-                                let ((toggle, name_hit), _) = ui
+                                let ((toggle, name_hit, kind), _) = ui
                                     .row()
                                     .w_fill()
                                     .gap(6)
@@ -474,21 +473,10 @@ impl Lens {
                                             ui.row().w(22).children(|_| {});
                                             false
                                         };
-                                        ui.icon(if e.id.is_none() {
-                                            Icon::FileText
-                                        } else if open {
-                                            Icon::FolderOpen
-                                        } else {
-                                            Icon::Folder
-                                        })
-                                        .size(16)
-                                        .text_color(if e.id.is_some() {
-                                            p.accent_fg
-                                        } else {
-                                            t.muted_foreground
-                                        });
-                                        let name_hit = ui.stack().w_fill().h_fill().children(|ui| {
-                                            ui.row().fill().children(|ui| {
+                                        // 图标和名称共用命中区，点击任意一处都能展开目录。
+                                        let (kind, name_hit) = ui.stack().w_fill().h_fill().children(|ui| {
+                                            let kind = ui.row().fill().gap(6).children(|ui| {
+                                                let kind = crate::icons::entry(ui, e, open, 18.);
                                                 ui.text(if self.tree.filter.hierarchical() {
                                                     &e.name
                                                 } else {
@@ -497,10 +485,12 @@ impl Lens {
                                                 .truncate()
                                                 .w_fill()
                                                 .when(selected, |s| s.font_medium());
+                                                kind
                                             });
-                                            ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                            let hit = ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
                                                 .track_pointer()
-                                                .paint(|_| {})
+                                                .paint(|_| {});
+                                            (kind, hit)
                                         });
                                         if name_hit.hovered() {
                                             if can_toggle {
@@ -508,7 +498,7 @@ impl Lens {
                                             }
                                             hover_path = Some(e.path.clone());
                                         }
-                                        (clicked, Some(name_hit))
+                                        (clicked, Some(name_hit), kind)
                                     });
                                 ui.row().w(98).justify_end().children(|ui| {
                                     ui.text(format_args!(
@@ -559,17 +549,22 @@ impl Lens {
                                 }
                                 let c = &e.info.classification;
                                 if owner {
-                                    ui.text(
-                                        e.info
-                                            .candidates
-                                            .first()
-                                            .map_or(c.summary.as_str(), |c| c.name.as_str()),
-                                    )
-                                    .text_sm()
-                                    .muted()
-                                    .w(156)
-                                    .truncate()
-                                    .tooltip(&c.summary);
+                                    ui.row().w(156).gap(6).children(|ui| {
+                                        // 多个候选没有确定归属，单独展示首个软件的标志容易误导。
+                                        match e.info.candidates.as_slice() {
+                                            [app] if e.info.owner_level != Level::Conflicting => {
+                                                crate::icons::software(ui, &app.name, 16.);
+                                                ui.text(&app.name).text_sm().muted().w_fill().truncate()
+                                                    .tooltip(format!("{} · {}\n{}", app.name, label(LEVEL, app.level), c.summary));
+                                            }
+                                            [] => {
+                                                ui.text(kind).text_sm().muted().tooltip(&c.summary);
+                                            }
+                                            _ => {
+                                                ui.text("归属待核对").text_sm().muted().tooltip(&c.summary);
+                                            }
+                                        }
+                                    });
                                 }
                                 if modified {
                                     if let Some(badge) = stale_badge(e.modified, now)
@@ -831,8 +826,8 @@ impl Lens {
 
     fn workspace(&mut self, ui: &mut Ui<'_>, w: f32, h: f32) {
         let p = Palette::of(&ui.theme());
-        let enter = theme::enter_progress(ui, self.tab_at, 0.14);
         self.header(ui, w);
+        let enter = theme::enter_progress(ui, self.tab_at, 0.14);
         ui.separator();
         ui.column()
             .fill()
@@ -840,12 +835,8 @@ impl Lens {
             .opacity(0.84 + 0.16 * enter)
             .translate(0.0, (1.0 - enter) * 4.0)
             .children(|ui| {
-                if self.tab.list() {
-                    if self.tab == Tab::Tree {
-                        self.toolbar(ui, w);
-                    } else {
-                        self.category_bar(ui, w);
-                    }
+                if self.tab == Tab::Tree {
+                    self.toolbar(ui, w);
                     if let Some(j) = &self.job {
                         ui.row()
                             .w_fill()
@@ -884,58 +875,52 @@ impl Lens {
                             });
                         ui.separator();
                     }
-                    if self.tab == Tab::Dev && self.analysis.projects.is_some() {
-                        self.projects_view(ui);
+                    let two_row_bar = w < 1140.;
+                    let header_h = if two_row_bar { 240. } else { 198. };
+                    self.keys(
+                        ui,
+                        ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
+                    );
+                    let open = ui.spring_with(
+                        "inspector_panel",
+                        if self.panel { 1.0 } else { 0.0 },
+                        theme::spring_panel(),
+                    );
+                    if self.panel && open > 0.99 {
+                        let pw = self.panel_width;
+                        let mut panel_w = pw;
+                        ui.resizable(&mut panel_w)
+                            .size_second()
+                            .min(300)
+                            .max(520)
+                            .min_rest(380)
+                            .first(|ui| self.grid(ui, (w - pw).max(320.)))
+                            .second(|ui| self.details(ui, pw));
+                        self.panel_width = panel_w;
+                    } else if !self.panel && open <= 0.01 {
+                        self.grid(ui, w);
                     } else {
-                        let two_row_bar = (self.tab == Tab::Tree && w < 1140.)
-                            || (self.tab != Tab::Tree && w < 1080.);
-                        let header_h = if two_row_bar { 240. } else { 198. };
-                        self.keys(
-                            ui,
-                            ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
-                        );
-                        let open = ui.spring_with(
-                            "inspector_panel",
-                            if self.panel { 1.0 } else { 0.0 },
-                            theme::spring_panel(),
-                        );
-                        if self.panel && open > 0.99 {
-                            let pw = self.panel_width;
-                            let mut panel_w = pw;
-                            ui.resizable(&mut panel_w)
-                                .size_second()
-                                .min(300)
-                                .max(520)
-                                .min_rest(380)
-                                .first(|ui| self.grid(ui, (w - pw).max(320.)))
-                                .second(|ui| self.details(ui, pw));
-                            self.panel_width = panel_w;
-                        } else if !self.panel && open <= 0.01 {
-                            self.grid(ui, w);
-                        } else {
-                            let pane = (self.panel_width * open).max(1.);
-                            ui.row().fill().gap(0).children(|ui| {
-                                ui.column()
-                                    .fill()
-                                    .gap(0)
-                                    .children(|ui| self.grid(ui, (w - pane).max(320.)));
-                                ui.vertical_separator();
-                                ui.column()
-                                    .w(pane)
-                                    .h_fill()
-                                    .overflow_hidden()
-                                    .opacity(open.clamp(0., 1.))
-                                    .children(|ui| self.details(ui, self.panel_width));
-                            });
-                        }
+                        let pane = (self.panel_width * open).max(1.);
+                        ui.row().fill().gap(0).children(|ui| {
+                            ui.column()
+                                .fill()
+                                .gap(0)
+                                .children(|ui| self.grid(ui, (w - pane).max(320.)));
+                            ui.vertical_separator();
+                            ui.column()
+                                .w(pane)
+                                .h_fill()
+                                .overflow_hidden()
+                                .opacity(open.clamp(0., 1.))
+                                .children(|ui| self.details(ui, self.panel_width));
+                        });
                     }
                 } else {
                     ui.key(self.tab as u8, |ui| match self.tab {
                         Tab::Space => self.space_view(ui, w),
                         Tab::History => self.history_view(ui, w),
-                        Tab::Residue => self.residue_view(ui),
                         Tab::Software => self.catalog_view(ui, w),
-                        Tab::Tree | Tab::Dev | Tab::Junk => unreachable!(),
+                        Tab::Tree => unreachable!(),
                     });
                 }
             });
@@ -959,6 +944,7 @@ impl Lens {
                 }
             }
             ui.separator();
+            let show_list = self.admin.section.is_none() && self.tab == Tab::Tree;
             ui.row()
                 .w_fill()
                 .h(34)
@@ -995,26 +981,17 @@ impl Lens {
                     } else if let Some(e) = self
                         .tree
                         .entry()
-                        .filter(|_| self.admin.section.is_none() && self.tab.list() && self.picked)
+                        .filter(|_| show_list && self.picked)
                     {
                         ui.text(&e.path).w_fill().truncate();
                     } else {
                         ui.spacer();
                     }
                     if let Some(s) = &self.snap
-                        && self.admin.section.is_none()
-                        && self.tab.list()
+                        && show_list
                     {
-                        let (mut dirs, mut files) = (0usize, 0usize);
-                        for r in &self.tree.rows {
-                            if let Some(e) = r.entry() {
-                                if e.id.is_some() {
-                                    dirs += 1;
-                                } else {
-                                    files += 1;
-                                }
-                            }
-                        }
+                        let stats = self.tree.stats();
+                        let (dirs, files) = (stats.dirs, stats.files);
                         if files > 0 {
                             ui.text(format_args!("已载入 {dirs} 个目录 · {files} 个文件"))
                                 .tabular_nums(true);

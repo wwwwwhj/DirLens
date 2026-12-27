@@ -200,13 +200,7 @@ pub fn show(
     let stale_age = stale_half_year(e.modified, now_ms());
 
     ui.row().w_fill().gap(8).children(|ui| {
-        ui.icon(if e.id.is_some() {
-            Icon::FolderOpen
-        } else {
-            Icon::FileText
-        })
-        .text_color(p.accent_fg)
-        .size(22);
+        crate::icons::entry(ui, e, false, 24.);
         ui.heading(&e.name).w_fill();
     });
     ui.text(&e.path).selectable().muted().text_sm();
@@ -218,12 +212,8 @@ pub fn show(
                 p.system_scope(c.system_scope),
             );
         }
-        if c.junk_class != JunkClass::Unknown {
-            theme::pill(
-                ui,
-                label(JUNK_CLASS, c.junk_class),
-                p.junk_class(c.junk_class),
-            );
+        if info.purpose != Purpose::Unknown {
+            theme::pill(ui, label(PURPOSE, info.purpose), p.cache);
         }
         theme::pill(
             ui,
@@ -494,14 +484,17 @@ pub fn show(
         .gap(8)
         .children(|ui| {
             ui.text("关联软件与分类").font_semibold();
-            ui.text(format_args!(
-                "{} · {} · {}",
-                label(SOFTWARE_CATEGORY, c.software_category),
-                label(PURPOSE, info.purpose),
-                label(LEVEL, info.purpose_level)
-            ))
-            .text_sm()
-            .muted();
+            if c.software_category != SoftwareCategory::Unknown || info.purpose != Purpose::Unknown {
+                ui.row().gap(8).children(|ui| {
+                    if c.software_category != SoftwareCategory::Unknown {
+                        ui.text(label(SOFTWARE_CATEGORY, c.software_category)).text_sm().muted();
+                    }
+                    if info.purpose != Purpose::Unknown {
+                        ui.text(label(PURPOSE, info.purpose)).text_sm().muted();
+                        ui.text(label(LEVEL, info.purpose_level)).text_sm().muted();
+                    }
+                });
+            }
             for candidate in &info.candidates {
                 let level_text = if candidate.level == Level::Heuristic
                     && (candidate.id.starts_with("path:")
@@ -512,18 +505,20 @@ pub fn show(
                     label(LEVEL, candidate.level)
                 };
                 ui.row().w_fill().gap(6).children(|ui| {
-                    ui.text(&candidate.name).font_medium().w_fill().truncate();
+                    crate::icons::software(ui, &candidate.name, 17.);
+                    ui.text(&candidate.name).font_medium().w_fill().truncate().tooltip(&candidate.name);
                     theme::pill(ui, level_text, p.neutral);
                 });
             }
             for conflict in &info.conflicts {
                 ui.alert(conflict).danger();
             }
+            if info.evidence.is_empty() {
+                ui.text("当前没有可核对的证据。").text_sm().muted();
+                return;
+            }
             ui.collapsible(format_args!("证据与观察 · {} 项", info.evidence.len()))
                 .children(|ui| {
-                    if info.evidence.is_empty() {
-                        ui.text("当前没有可核对的证据。").text_sm().muted();
-                    }
                     for v in &info.evidence {
                         ui.column()
                             .w_fill()

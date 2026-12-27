@@ -1,32 +1,55 @@
 use crate::{
-    Lens, Tab, Work,
+    Lens, Work,
     charts::TreemapItem,
+    icons::{self, KINDS, kind},
     theme::{self, Palette},
-    tree::Load,
     zh::*,
 };
 use cpui::{IconName as Icon, Rect, Sizing, Tone, Ui};
 use dir_lens::{
-    db::{Page, duplicates},
+    db::{Page, ProjectUsage, duplicates},
     insights::StorageInsights,
     model::LargeFileItem,
     settings::Unit,
 };
 use std::{sync::{Arc, atomic::Ordering::Relaxed}, time::Instant};
 
+mod locations;
+mod projects;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    #[default]
+    Distribution,
+    Large,
+    Duplicates,
+    Projects,
+    Locations,
+}
+
 #[derive(Default)]
 pub struct Space {
     pub map: Option<Page>,
-    pub groups: Option<Box<crate::catalog::CatalogView>>,
-    pub trend: Option<(String, Vec<(String, Option<String>)>)>,
+    pub trend: Option<(String, Vec<crate::charts::TrendPoint>)>,
     files: FileFilters,
-    map_groups: bool,
     pub large: Option<Vec<LargeFileItem>>,
     pub duplicates: Duplicates,
+    pub projects: Option<Vec<ProjectUsage>>,
     pub insights: Option<Box<StorageInsights>>,
-    pub mode: u8,
+    pub mode: Mode,
+    category: Option<usize>,
     trail: Vec<(i64, String)>,
     selected: usize,
+}
+
+impl Space {
+    pub fn accept_large(&mut self, files: Vec<LargeFileItem>) {
+        // 保留用户输入，只丢弃依赖上一批数据的行号和大小分组。
+        self.files.group = None;
+        self.files.rows = None;
+        self.files.sizes.clear();
+        self.large = Some(files);
+    }
 }
 
 pub(crate) fn split(items: &[(usize, f64)], rect: Rect, draw: &mut impl FnMut(usize, Rect)) {
@@ -64,25 +87,24 @@ impl Lens {
     pub fn space_request(&mut self, force: bool) {
         let s = &mut self.space;
         let work = match s.mode {
-            0 if force || s.map.is_none() => {
+            Mode::Distribution if force || s.map.is_none() => {
                 s.map = None;
                 s.selected = 0;
                 Work::Map(s.trail.last().map(|v| v.0))
             }
-            1 if force || s.large.is_none() => {
+            Mode::Large if force || s.large.is_none() => {
                 s.large = None;
-                s.files.group = None;
                 Work::Large
             }
-            2 if force || s.groups.is_none() => {
-                s.groups = None;
-                Work::Software
+            Mode::Projects if force || s.projects.is_none() => {
+                s.projects = None;
+                Work::Projects
             }
-            3 if force || s.insights.is_none() => {
+            Mode::Locations if force || s.insights.is_none() => {
                 s.insights = None;
                 Work::Insights
             }
-            4 if force => {
+            Mode::Duplicates if force => {
                 let d = &mut s.duplicates;
                 let progress = Arc::new(duplicates::Progress::default());
                 d.last_read = (Instant::now(), 0);
@@ -112,8 +134,8 @@ impl Lens {
         let mut force = false;
         let mut switch = false;
         let mut focus = None;
-        let mut group = None;
         let mut path = None;
+        let mut project = None;
         let mut trend = None;
         let mut copied_msg = None;
         ui.column().fill().p(20).gap(12).bg(p.canvas).children(|ui| {
@@ -121,15 +143,21 @@ impl Lens {
                 ui.heading("空间分析");
                 ui.spacer();
                 ui.row().disabled(self.pending).children(|ui| {
-                    switch = ui.segmented(&mut s.mode).children(|g| {
-                        g.item(0, "目录分布");
-                        g.item(1, "大文件");
-                        g.item(2, "软件占用");
-                        g.item(3, "空间洞察");
-                        g.item(4, "重复文件");
+                    switch = ui.with_theme(theme::navigation(t), |ui| {
+                        ui.segmented(&mut s.mode).children(|g| {
+                            g.item(Mode::Distribution, "目录分布");
+                            g.item(Mode::Large, "大文件");
+                            g.item(Mode::Duplicates, "重复文件");
+                            g.item(Mode::Projects, "开发项目");
+                            g.item(Mode::Locations, "特殊位置");
+                        })
                     });
                 });
-                if s.mode != 4 {
+                if switch {
+                    self.notice.clear();
+                    ui.clear_focus();
+                }
+                if s.mode != Mode::Duplicates {
                     force = ui
                         .button("刷新分析")
                         .icon(Icon::Refresh)
@@ -255,8 +283,8 @@ impl Lens {
             if !self.notice.is_empty() {
                 ui.alert(&self.notice).danger();
             }
-            match s.mode {
-                0 => {
+            ui.key(s.mode, |ui| match s.mode {
+                Mode::Distribution => {
                     ui.row().w_fill().gap(8).children(|ui| {
                         if ui
                             .button("上一级")
@@ -302,7 +330,8 @@ impl Lens {
                         .sum();
                     let items: Vec<TreemapItem<'_>> = rows
                         .iter()
-                        .map(|d| {
+                        .enumerate()
+                        .map(|(color_index, d)| {
                             let weight = d
                                 .bytes
                                 .as_ref()
@@ -315,6 +344,7 @@ impl Lens {
                                 amount(d.bytes.as_deref(), u)
                             );
                             TreemapItem {
+                                color_index,
                                 name: &d.name,
                                 path: &d.path,
                                 weight,
@@ -364,7 +394,8 @@ impl Lens {
                                     .show(|ui, i| {
                                         let d = &rows[i];
                                         let active = i == s.selected;
-                                        let bg = if active { p.selected_bg } else { p.card };
+                                        let selected = ui.animate_with("selected", if active { 1. } else { 0. }, theme::motion_fast());
+                                        let bg = p.card.mix(p.accent_fg, selected * 0.12);
                                         let (name_clicked, r) = ui
                                             .row()
                                             .fill()
@@ -454,12 +485,12 @@ impl Lens {
                             });
                     });
                 }
-                1 => {
+                Mode::Large => {
                     if let Some(files) = &s.large {
-                        path = s.files.show(ui, files, u, &mut self.scroll);
+                        path = s.files.show(ui, files, u, &mut self.scroll, &mut copied_msg);
                     }
                 }
-                4 => {
+                Mode::Duplicates => {
                     let d = &mut s.duplicates;
                     ui.row().w_fill().gap(10).children(|ui| {
                         ui.text("单个文件");
@@ -476,7 +507,7 @@ impl Lens {
                         force = ui.button(if d.report.is_some() { "重新查找" } else { "开始查找" })
                             .icon(Icon::Search).primary().clicked();
                     });
-                    ui.text("先比较同大小文件的采样，再用完整 SHA-256 确认重复。跳过云占位和重解析点，硬链接只计一次。")
+                    ui.text("点击查找后会读取本机文件。先采样，再用完整 SHA-256 核验。跳过云占位和重解析点，硬链接只计一次。")
                         .text_sm().muted();
                     if let Some(report) = &d.report {
                         let extra = amount(Some(&report.extra_bytes.to_string()), u);
@@ -500,329 +531,33 @@ impl Lens {
                         }
                     } else if self.notice.is_empty() {
                         ui.empty("查找内容相同的文件").icon(Icon::Search)
-                            .description("从当前快照中筛选候选项，再读取本机文件。扫描可能耗时较长，可随时取消。");
+                            .description("先从当前快照筛选同大小文件。查找可能耗时较长，可随时取消。");
                     }
                 }
-                2 => {
-                    if let Some(book) = &s.groups {
-                        let groups = &book.groups;
-                        ui.row().w_fill().gap(12).children(|ui| {
-                            ui.text("软件占用已去重，选择软件查看关联目录。")
-                                .text_sm()
-                                .w_fill()
-                                .muted();
-                            ui.segmented(&mut s.map_groups).children(|g| {
-                                g.item(false, "列表");
-                                g.item(true, "矩形图");
-                            });
-                        });
-                        if s.map_groups {
-                            let items: Vec<_> = groups
-                                .iter()
-                                .take(100)
-                                .map(|g| {
-                                    (
-                                        g.1.as_str(),
-                                        g.3.as_ref().and_then(|v| v.parse().ok()).unwrap_or(0.),
-                                        amount(g.3.as_deref(), u),
-                                    )
-                                })
-                                .collect();
-                            if let Some(i) = crate::charts::treemap(ui, &items) {
-                                group = Some((groups[i].0.clone(), groups[i].1.clone()));
-                            }
-                        } else {
-                            let size = |g: &Option<String>| {
-                                g.as_ref().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.)
-                            };
-                            let peak = groups.first().map_or(1., |g| size(&g.3).max(1.));
-                            ui.column()
-                                .fill()
-                                .bg(p.card)
-                                .bordered()
-                                .shadow_sm()
-                                .rounded(10)
-                                .p(10)
-                                .children(|ui| {
-                                    let area = ui.list(groups.len())
-                                        .fill()
-                                        .row_height(46.)
-                                        .scroll_smooth()
-                                        .show(|ui, i| {
-                                            let (id, title, n, bytes) = &groups[i];
-                                            let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
-                                            ui.row()
-                                                .fill()
-                                                .px(10)
-                                                .rounded(6)
-                                                .bg(bg)
-                                                .hover(|st| st.bg(bg.mix(t.accent, 0.06)))
-                                                .gap(14)
-                                                .children(|ui| {
-                                                    ui.text(title)
-                                                        .font_medium()
-                                                        .w_fill()
-                                                        .truncate()
-                                                        .tooltip(title);
-                                                    theme::meter_bar(
-                                                        ui,
-                                                        ("sgrp", i),
-                                                        size(bytes) / peak,
-                                                        112.into(),
-                                                        6.,
-                                                        theme::MeterKind::Relative,
-                                                    );
-                                                    ui.row().w(104).justify_end().children(|ui| {
-                                                        ui.text(amount(bytes.as_deref(), u))
-                                                            .tabular_nums(true);
-                                                    });
-                                                    ui.text(format!("{n} 个目录"))
-                                                        .text_sm()
-                                                        .tabular_nums(true)
-                                                        .muted()
-                                                        .w(96);
-                                                    if ui.button("查看目录").small().clicked() {
-                                                        group = Some((id.clone(), title.clone()));
-                                                    }
-                                                });
-                                        });
-                                    self.scroll.track(area);
-                                });
-                        }
+                Mode::Projects => {
+                    if let Some(rows) = &s.projects {
+                        project = projects::show(ui, rows, u, &mut self.scroll);
                     }
                 }
-                _ => {
+                Mode::Locations => {
                     if let Some(report) = &s.insights {
-                        let now = now_ms();
-                        let (_, area) = ui.scroll().fill().gap(12).children_with_response(|ui| {
-                            for warning in &report.warnings {
-                                ui.alert(warning).warning();
-                            }
-                            ui.text("维护分级 · 仅供核查，不能视为可释放空间")
-                                .font_semibold();
-                            for (idx, tier) in report.regret_tiers.iter().enumerate() {
-                                let badge_color = match idx {
-                                    0 => p.safe,
-                                    1 => p.cache,
-                                    2 => p.suspect,
-                                    _ => p.danger,
-                                };
-                                ui.column()
-                                    .w_fill()
-                                    .bg(p.card)
-                                    .bordered()
-                                    .shadow_sm()
-                                    .rounded(10)
-                                    .p(12)
-                                    .gap(8)
-                                    .children(|ui| {
-                                        ui.row().w_fill().gap(8).children(|ui| {
-                                            theme::pill(
-                                                ui,
-                                                format!("{} 项", tier.item_count),
-                                                badge_color,
-                                            );
-                                            ui.text(tier.title).font_semibold().w_fill();
-                                            ui.text(amount(tier.known_bytes.as_deref(), u))
-                                                .font_semibold()
-                                                .tabular_nums(true);
-                                        });
-                                        ui.collapsible(format!(
-                                            "查看明细 · {}",
-                                            tier.description
-                                        ))
-                                        .children(|ui| {
-                                            if tier.missing_size_count > 0 {
-                                                ui.text(format!(
-                                                    "{} 项大小未知",
-                                                    tier.missing_size_count
-                                                ))
-                                                .text_sm()
-                                                .muted();
-                                            }
-                                            for item in &tier.items {
-                                                ui.column()
-                                                    .w_fill()
-                                                    .bg(p.toolbar)
-                                                    .bordered()
-                                                    .rounded(8)
-                                                    .p(10)
-                                                    .gap(6)
-                                                    .children(|ui| {
-                                                        ui.row().w_fill().gap(10).children(|ui| {
-                                                            ui.text(&item.path)
-                                                                .text_sm()
-                                                                .font_medium()
-                                                                .w_fill()
-                                                                .selectable();
-                                                            if let Some(badge) =
-                                                                stale_badge(item.modified, now)
-                                                            {
-                                                                theme::pill(
-                                                                    ui,
-                                                                    badge,
-                                                                    p.suspect,
-                                                                );
-                                                            }
-                                                            ui.text(amount(
-                                                                item.bytes.as_deref(),
-                                                                u,
-                                                            ))
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .tabular_nums(true);
-                                                            if item.node_id.is_some()
-                                                                && ui
-                                                                    .button("目录详情")
-                                                                    .small()
-                                                                    .clicked()
-                                                            {
-                                                                path = Some(item.path.clone());
-                                                            }
-                                                        });
-                                                        ui.text(&item.reason)
-                                                            .text_sm()
-                                                            .muted();
-                                                        if let Some(msg) = crate::inspector::commands(
-                                                            ui,
-                                                            &item.commands,
-                                                        ) {
-                                                            copied_msg = Some(msg);
-                                                        }
-                                                        if let Some(note) = &item.precondition {
-                                                            ui.alert(note).warning();
-                                                        }
-                                                    });
-                                            }
-                                        });
-                                    });
-                            }
-                            ui.text("重点位置").font_semibold();
-                            for card in &report.hotspots {
-                                ui.column()
-                                    .w_fill()
-                                    .bg(p.card)
-                                    .bordered()
-                                    .shadow_sm()
-                                    .rounded(10)
-                                    .p(14)
-                                    .gap(8)
-                                    .children(|ui| {
-                                        ui.row().w_fill().gap(10).children(|ui| {
-                                            ui.text(&card.title).font_semibold().w_fill();
-                                            ui.text(amount(card.bytes.as_deref(), u))
-                                                .font_semibold()
-                                                .tabular_nums(true);
-                                            if card.node_id.is_some()
-                                                && ui.button("目录详情").small().clicked()
-                                            {
-                                                path = Some(card.path.clone());
-                                            }
-                                        });
-                                        ui.text(&card.path).text_sm().selectable();
-                                        ui.text(&card.note).text_sm().muted();
-                                        if let Some(msg) =
-                                            crate::inspector::commands(ui, &card.commands)
-                                        {
-                                            copied_msg = Some(msg);
-                                        }
-                                    });
-                            }
-                            use dir_lens::insights::CheckStatus::*;
-                            let downloads = &report.old_downloads;
-                            let installers = &report.old_installers;
-                            if matches!(downloads.status, Complete | Partial)
-                                || matches!(installers.status, Complete | Partial)
-                                || !downloads.items.is_empty()
-                                || !installers.items.is_empty()
-                            {
-                                ui.text("较早的下载和安装包").font_semibold();
-                                let status = |v| match v {
-                                    Complete => "完整",
-                                    Partial => "部分",
-                                    Skipped => "已跳过",
-                                    Failed => "失败",
-                                };
-                                ui.column()
-                                    .w_fill()
-                                    .bg(p.card)
-                                    .bordered()
-                                    .shadow_sm()
-                                    .rounded(10)
-                                    .p(14)
-                                    .gap(8)
-                                    .children(|ui| {
-                                        ui.text(format!(
-                                            "历史下载（{}） {} 项 · 逻辑 {} · 本地 {}    ·    安装包（{}） {}",
-                                            status(downloads.status),
-                                            downloads.file_count,
-                                            amount(Some(&downloads.known_bytes), u),
-                                            amount(downloads.local_bytes.as_deref(), u),
-                                            status(installers.status),
-                                            amount(Some(&installers.total_bytes), u)
-                                        ))
-                                        .font_medium();
-                                        ui.text(installers.excluded_exe_note).text_sm().muted();
-                                        for (item_path, age_days, item_bytes) in report
-                                            .old_downloads
-                                            .items
-                                            .iter()
-                                            .map(|f| (&f.path, f.age_days, &f.bytes))
-                                            .chain(
-                                                report
-                                                    .old_installers
-                                                    .items
-                                                    .iter()
-                                                    .map(|f| (&f.path, f.age_days, &f.bytes)),
-                                            )
-                                        {
-                                            ui.row().w_fill().gap(10).children(|ui| {
-                                                ui.text(item_path)
-                                                    .text_sm()
-                                                    .w_fill()
-                                                    .truncate()
-                                                    .selectable();
-                                                theme::pill(
-                                                    ui,
-                                                    format!("{age_days} 天"),
-                                                    p.neutral,
-                                                );
-                                                ui.row().w(96).justify_end().children(|ui| {
-                                                    ui.text(amount(Some(item_bytes), u))
-                                                        .text_sm()
-                                                        .tabular_nums(true);
-                                                });
-                                            });
-                                        }
-                                    });
-                            }
-                        });
-                        self.scroll.track(area);
+                        path = locations::show(ui, report, &mut s.category, u,
+                            &mut self.scroll, &mut copied_msg);
                     }
                 }
-            }
+            });
         });
         if let Some(msg) = copied_msg {
             self.toast(msg, Tone::Success);
         }
-        if let Some(pr) = path {
+        if let Some(query) = project {
+            self.open_development(query);
+        } else if let Some(pr) = path {
             self.locate(pr);
-        } else if let Some((key, name)) = group {
-            self.open_group(key, name, None);
         } else if let Some(pr) = trend {
             self.send(Work::PathTrend(pr));
         } else if let Some((id, pr)) = focus {
-            if self.tab.list() && self.tab != Tab::Tree {
-                self.save_list_tab(self.tab);
-            }
-            self.list_cache.remove(&Tab::Tree);
-            self.remember();
-            self.tab = Tab::Tree;
-            self.tab_at = std::time::Instant::now();
-            self.reset();
-            self.focus = Some(pr);
-            self.tree.filter.root = Some(id);
-            self.load(Load::Root);
+            self.enter(id, pr);
         } else if force || switch {
             self.space_request(force);
         }
@@ -851,6 +586,21 @@ impl Default for Duplicates {
     }
 }
 
+fn file_actions(ui: &mut Ui<'_>, path: &str, copied: &mut Option<String>) -> Option<String> {
+    if ui.button("复制路径").small().ghost().clicked() {
+        ui.copy_text(path);
+        *copied = Some("已复制文件路径".into());
+    }
+    let parent = std::path::Path::new(path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|p| !p.is_empty() && !p.contains('\u{fffd}'));
+    if ui.button("定位").small().tooltip("在目录树中定位父目录").disabled(parent.is_none()).clicked() {
+        return parent.map(str::to_owned);
+    }
+    None
+}
+
 fn duplicate_groups(
     ui: &mut Ui<'_>,
     report: &duplicates::Report,
@@ -872,7 +622,10 @@ fn duplicate_groups(
                     .when(i == *selected, |s| s.bg(p.selected_bg))
                     .hover(|s| s.bg(p.hover_bg))
                     .children_with_response(|ui| {
-                        ui.text(name).w_fill().truncate().font_medium();
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            icons::file(ui, name, 17.);
+                            ui.text(name).w_fill().truncate().font_medium();
+                        });
                         ui.row().w_fill().children(|ui| {
                             ui.text(format!("#{} · {} 份", i + 1, group.paths.len())).text_sm().muted();
                             ui.spacer();
@@ -903,17 +656,15 @@ fn duplicate_groups(
                     let parent = file.parent().and_then(|p| p.to_str());
                     ui.row().fill().px(6).gap(8).rounded(6)
                         .when(i % 2 == 1, |s| s.bg(p.grid_alt)).children(|ui| {
+                            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                            icons::file(ui, name, 23.);
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.text(file.file_name().unwrap_or_default().to_string_lossy())
+                                ui.text(name)
                                     .w_fill().truncate().font_medium().tooltip(path);
                                 ui.text(parent.unwrap_or_default()).w_fill().truncate().text_sm().muted().tooltip(path);
                             });
-                            if ui.button("复制路径").small().ghost().clicked() {
-                                ui.copy_text(path);
-                                *copied = Some("已复制文件路径".into());
-                            }
-                            if ui.button("定位").small().clicked() {
-                                target = parent.map(str::to_owned);
+                            if let Some(folder) = file_actions(ui, path, copied) {
+                                target = Some(folder);
                             }
                         });
                 });
@@ -929,82 +680,101 @@ struct FileFilters {
     kind: usize,
     same: bool,
     group: Option<String>,
+    sizes: Vec<(Option<String>, String)>,
+    rows: Option<Vec<usize>>,
 }
 
-const KINDS: [(&str, &str); 8] = [
-    ("全部类型", ""),
-    ("模型", "gguf safetensors onnx pt ckpt"),
-    ("虚拟磁盘", "vhd vhdx vmdk vdi"),
-    ("安装包与镜像", "exe msi msix iso"),
-    ("压缩包", "zip rar 7z tar gz"),
-    ("媒体", "mp4 mkv mov avi wav"),
-    ("日志与转储", "log dmp"),
-    ("其他", ""),
-];
-
-fn kind(path: &str) -> usize {
-    let ext = path.rsplit('.').next().unwrap_or_default();
-    KINDS
-        .iter()
-        .position(|(_, list)| list.split_whitespace().any(|s| s.eq_ignore_ascii_case(ext)))
-        .unwrap_or(7)
+#[test]
+fn same_size_groups_precede_text_and_type_filters() {
+    let files = [
+        (r"C:\a.iso", "300"),
+        (r"C:\示例\B.ZIP", "200"),
+        (r"C:\c.iso", "200"),
+        (r"C:\d.log", "100"),
+        (r"C:\e.log", "100"),
+    ].map(|(path, bytes)| LargeFileItem {
+        path: path.into(),
+        bytes: bytes.into(),
+        modified: None,
+        attributes: None,
+    });
+    let mut filters = FileFilters { same: true, ..Default::default() };
+    assert_eq!(filters.matching(&files), &[1, 2, 3, 4]);
+    filters.rows = None;
+    filters.term = " 示例\\b ".into();
+    filters.kind = kind("archive.zip");
+    assert_eq!(filters.matching(&files), &[1]);
+    filters.rows = None;
+    filters.group = Some("100".into());
+    assert!(filters.matching(&files).is_empty());
 }
 
 impl FileFilters {
+    fn matching(&mut self, files: &[LargeFileItem]) -> &[usize] {
+        self.rows.get_or_insert_with(|| {
+            let term = self.term.trim().to_lowercase();
+            (0..files.len()).filter(|&i| {
+                let f = &files[i];
+                // 快照按字节数降序返回，同大小文件一定相邻。分组不受其他筛选影响。
+                (!self.same || self.group.as_ref().map_or_else(
+                    || (i > 0 && files[i - 1].bytes == f.bytes)
+                        || files.get(i + 1).is_some_and(|next| next.bytes == f.bytes),
+                    |b| b == &f.bytes,
+                )) && (self.kind == 0 || kind(&f.path) == self.kind)
+                    && (term.is_empty() || f.path.to_lowercase().contains(&term))
+            }).collect()
+        })
+    }
+
     fn show(
         &mut self,
         ui: &mut Ui<'_>,
         files: &[LargeFileItem],
         u: &Unit,
         scroll: &mut crate::view::WorkspaceScroll,
+        copied: &mut Option<String>,
     ) -> Option<String> {
-        let mut counts = std::collections::BTreeMap::new();
-        for f in files {
-            *counts.entry(f.bytes.as_str()).or_insert(0usize) += 1;
-        }
         let mut target = None;
         let t = ui.theme();
         let p = Palette::of(&t);
+        let mut changed = false;
         ui.row().w_fill().gap(10).children(|ui| {
-            ui.text_input(&mut self.term)
+            changed |= ui.text_input(&mut self.term)
                 .icon(Icon::Search)
                 .placeholder("搜索文件路径")
                 .max_length(256)
-                .w_fill();
+                .w_fill().changed();
             let kinds: Vec<_> = KINDS.iter().enumerate().map(|(i, pr)| (i, pr.0)).collect();
-            ui.select(&mut self.kind, &kinds).w(136);
-            if ui.checkbox(&mut self.same, "仅看同大小候选").changed() {
+            changed |= ui.select(&mut self.kind, &kinds).w(136).changed();
+            if ui.checkbox(&mut self.same, "仅同大小").changed() {
                 self.group = None;
+                changed = true;
             }
             if self.same {
-                let mut options = vec![(None, "全部候选组".to_owned())];
-                options.extend(
-                    counts
-                        .iter()
-                        .filter(|(_, n)| **n > 1)
-                        .map(|(&b, n)| (Some(b.to_owned()), format!("{b} B · {n} 项"))),
-                );
-                ui.select(&mut self.group, &options).w(205);
+                if self.sizes.is_empty() {
+                    self.sizes.push((None, "全部同大小分组".to_owned()));
+                    for group in files.chunk_by(|a, b| a.bytes == b.bytes).filter(|g| g.len() > 1) {
+                        let b = &group[0].bytes;
+                        self.sizes.push((Some(b.clone()), format!("{b} B · {} 项", group.len())));
+                    }
+                }
+                changed |= ui.select(&mut self.group, &self.sizes).w(200).changed();
+            }
+            if ui.button("清空").small().ghost()
+                .disabled(self.term.is_empty() && self.kind == 0 && !self.same).clicked()
+            {
+                *self = Self::default();
+                changed = true;
             }
         });
-        let term = self.term.trim().to_lowercase();
-        let rows: Vec<_> = files
-            .iter()
-            .filter(|f| {
-                (!self.same
-                    || counts[f.bytes.as_str()] > 1
-                        && self.group.as_ref().is_none_or(|b| b == &f.bytes))
-                    && (self.kind == 0 || kind(&f.path) == self.kind)
-                    && (term.is_empty() || f.path.to_lowercase().contains(&term))
-            })
-            .collect();
+        if changed {
+            self.rows = None;
+        }
+        let rows = self.matching(files);
         ui.text(format!(
-            "匹配 {} / {} 项 · 本地快照前 1,000 项。同大小按筛选前的精确字节数分组，不代表内容重复。",
-            rows.len(),
-            files.len()
-        ))
-        .text_sm()
-        .muted();
+            "匹配 {} / {} 项 · 快照中最大的 1,000 个非空文件。同大小按筛选前的字节数分组，内容可能不同。",
+            rows.len(), files.len()
+        )).text_sm().muted();
         ui.column()
             .fill()
             .bg(p.card)
@@ -1014,22 +784,29 @@ impl FileFilters {
             .p(8)
             .children(|ui| {
                 if rows.is_empty() {
-                    ui.empty("没有匹配的文件")
-                        .icon(Icon::Search)
-                        .description("当前快照未包含大文件数据；若是旧版快照请点击顶栏「采集快照」重新采集，或放宽筛选条件。");
+                    if files.is_empty() {
+                        ui.empty("快照中没有非空文件").icon(Icon::HardDrive)
+                            .description("请确认这份快照是否包含文件清单。");
+                    } else {
+                        ui.empty("没有匹配的文件").icon(Icon::Search)
+                            .description("可更换关键词或点击「清空」恢复全部结果。");
+                    }
                     return;
                 }
                 let now = now_ms();
-                let mut hover_path: Option<String> = None;
+                let mut hover_path = None;
                 let area = ui.list(rows.len())
                     .fill()
                     .row_height(64.)
                     .scroll_smooth()
+                    .row_key(|i| rows[i])
                     .show(|ui, i| {
-                        let f = rows[i];
+                        let f = &files[rows[i]];
                         let attr = dir_lens::inspect::decode_attributes(f.attributes);
                         let stale = stale_badge(f.modified, now);
-                        let (parent, name) = f.path.rsplit_once('\\').unwrap_or(("", &f.path));
+                        let file = std::path::Path::new(&f.path);
+                        let parent = file.parent().and_then(|p| p.to_str()).unwrap_or_default();
+                        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or(&f.path);
                         let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
                         ui.row()
                             .fill()
@@ -1039,6 +816,7 @@ impl FileFilters {
                             .hover(|st| st.bg(bg.mix(t.accent, 0.06)))
                             .gap(12)
                             .children(|ui| {
+                                let label = icons::file(ui, name, 24.);
                                 let info_hit = ui
                                     .stack()
                                     .w_fill()
@@ -1047,15 +825,14 @@ impl FileFilters {
                                         ui.column().fill().justify_center().gap(4).children(
                                             |ui| {
                                                 ui.row().w_fill().gap(6).children(|ui| {
-                                                    ui.text(name).font_semibold().truncate();
-                                                    theme::pill(
-                                                        ui,
-                                                        KINDS[kind(&f.path)].0,
-                                                        p.neutral,
-                                                    );
+                                                    ui.text(name).w_fill().font_semibold().truncate();
+                                                    theme::pill(ui, label, p.neutral);
                                                     if let Some(badge) = &stale {
                                                         theme::pill(ui, badge, p.suspect);
                                                     }
+                                                });
+                                                ui.row().w_fill().gap(6).children(|ui| {
+                                                    ui.text(parent).text_sm().w_fill().truncate().muted();
                                                     for (yes, label, color) in [
                                                         (attr.cloud_placeholder, "云占位", p.cache),
                                                         (attr.cloud_partial, "按需缓存", p.cache),
@@ -1068,11 +845,6 @@ impl FileFilters {
                                                         }
                                                     }
                                                 });
-                                                ui.text(parent)
-                                                    .text_sm()
-                                                    .w_fill()
-                                                    .truncate()
-                                                    .muted();
                                             },
                                         );
                                         ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
@@ -1080,32 +852,26 @@ impl FileFilters {
                                             .paint(|_| {})
                                     });
                                 if info_hit.hovered() {
-                                    hover_path = Some(f.path.clone());
+                                    hover_path = Some(f.path.as_str());
                                 }
-                                ui.row().w(104).justify_end().children(|ui| {
+                                ui.column().w(136).items_end().gap(4).children(|ui| {
                                     ui.text(amount(Some(&f.bytes), u))
                                         .tabular_nums(true)
                                         .font_medium()
                                         .tooltip(format!("{} B", f.bytes));
+                                    ui.text(date(f.modified)).text_sm().tabular_nums(true).muted();
                                 });
-                                ui.text(date(f.modified))
-                                    .text_sm()
-                                    .tabular_nums(true)
-                                    .muted()
-                                    .w(126);
-                                if ui
-                                    .button("定位")
-                                    .small()
-                                    .disabled(parent.len() <= 2 || parent.contains('\u{fffd}'))
-                                    .clicked()
-                                {
-                                    target = Some(parent.to_owned());
+                                if let Some(folder) = file_actions(ui, &f.path, copied) {
+                                    target = Some(folder);
                                 }
                             });
                     });
+                if changed {
+                    ui.set_scroll_offset(&area, 0.);
+                }
                 scroll.track(area);
                 if let Some(p) = hover_path {
-                    theme::cursor_tooltip(ui, &p);
+                    theme::cursor_tooltip(ui, p);
                 }
             });
         target

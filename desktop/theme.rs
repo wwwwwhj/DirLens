@@ -1,10 +1,25 @@
 use cpui::{Color, Easing, Motion, Sizing, Spring, Theme, Ui};
-use dir_lens::model::{Deletability, JunkClass, RiskLevel, SystemScope};
+use dir_lens::model::{Deletability, RiskLevel, SystemScope};
 use std::{hash::Hash, time::Instant};
 
 /// 明暗双主题基准样式：保留 Alabaster / Warm Graphite 精密工作台层次，
 /// 并确保按钮白字、强调色文字与弹窗遮罩在双主题下都拥有清晰对比度。
 pub fn style(t: Theme) -> Theme {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animations = 1i32;
+    // 跟随 Windows 的“动画效果”，查询失败时仍使用主题默认值。
+    let disabled = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut animations).cast()),
+            Default::default(),
+        )
+        .is_ok() && animations == 0
+    };
+    let motion = if disabled || t.motion == 0. { 0. } else { 0.16 };
     let base = t.with_font_size(13.).with_radius(8.);
     if base.is_dark() {
         Theme {
@@ -33,7 +48,7 @@ pub fn style(t: Theme) -> Theme {
             shadow: Color::hex(0x000000).alpha(0.36),
             scrim: Color::hex(0x000000).alpha(0.52),
             selection: Color::hex(0x0A84FF).alpha(0.30),
-            motion: 0.15,
+            motion,
             ..base
         }
     } else {
@@ -63,7 +78,7 @@ pub fn style(t: Theme) -> Theme {
             shadow: Color::hex(0x0F172A).alpha(0.08),
             scrim: Color::hex(0x1D1D1F).alpha(0.32),
             selection: Color::hex(0x007AFF).alpha(0.20),
-            motion: 0.15,
+            motion,
             ..base
         }
     }
@@ -86,7 +101,6 @@ pub struct Palette {
     pub selected_border: Color,
     pub hover_bg: Color,
     pub system: (Color, Color),
-    pub junk: (Color, Color),
     pub suspect: (Color, Color),
     pub cache: (Color, Color),
     pub safe: (Color, Color),
@@ -123,7 +137,6 @@ impl Palette {
                 selected_border: Color::hex(0x68B8FF).alpha(0.42),
                 hover_bg: Color::hex(0xFFFFFF).alpha(0.06),
                 system: (Color::hex(0x5E5CE6).alpha(0.24), Color::hex(0xB4B2FF)),
-                junk: (Color::hex(0xF43F5E).alpha(0.22), Color::hex(0xFDA4AF)),
                 suspect: (Color::hex(0xF59E0B).alpha(0.20), Color::hex(0xFCD34D)),
                 cache: (Color::hex(0x38BDF8).alpha(0.20), Color::hex(0x7DD3FC)),
                 safe: (Color::hex(0x22C55E).alpha(0.20), Color::hex(0x86EFAC)),
@@ -149,7 +162,6 @@ impl Palette {
                 selected_border: Color::hex(0x007AFF).alpha(0.32),
                 hover_bg: Color::hex(0x0F172A).alpha(0.045),
                 system: (Color::hex(0x5856D6).alpha(0.11), Color::hex(0x3D3BB3)),
-                junk: (Color::hex(0xE11D48).alpha(0.11), Color::hex(0xA61134)),
                 suspect: (Color::hex(0xD97706).alpha(0.13), Color::hex(0x8A4B00)),
                 cache: (Color::hex(0x0284C7).alpha(0.11), Color::hex(0x005E8E)),
                 safe: (Color::hex(0x16A34A).alpha(0.12), Color::hex(0x116632)),
@@ -172,20 +184,10 @@ impl Palette {
 
     pub fn deletability(&self, d: Deletability) -> (Color, Color) {
         match d {
-            Deletability::Deletable => self.safe,
+            Deletability::Deletable => self.cache,
             Deletability::ConditionalDelete | Deletability::OfficialToolOnly => self.suspect,
             Deletability::DoNotDelete => self.danger,
             Deletability::Unknown => self.neutral,
-        }
-    }
-
-    pub fn junk_class(&self, j: JunkClass) -> (Color, Color) {
-        match j {
-            JunkClass::Junk => self.junk,
-            JunkClass::SuspectedJunk => self.suspect,
-            JunkClass::RebuildableCache | JunkClass::LogTemp => self.cache,
-            JunkClass::CoreData | JunkClass::ProgramFiles => self.system,
-            JunkClass::UserContent | JunkClass::Unknown => self.neutral,
         }
     }
 
@@ -200,20 +202,12 @@ impl Palette {
 
     pub fn meter_fill(&self, ratio: f64, kind: MeterKind) -> Color {
         match kind {
-            MeterKind::Relative => self.meter_blue,
+            // 占父目录的比例不表示风险，只有整卷容量接近用尽才用警示色。
+            MeterKind::Relative | MeterKind::Usage => self.meter_blue,
             MeterKind::Drive => {
                 if ratio >= 0.90 {
                     self.meter_coral
                 } else if ratio >= 0.75 {
-                    self.meter_amber
-                } else {
-                    self.meter_blue
-                }
-            }
-            MeterKind::Usage => {
-                if ratio >= 0.70 {
-                    self.meter_coral
-                } else if ratio >= 0.35 {
                     self.meter_amber
                 } else {
                     self.meter_blue
@@ -261,6 +255,11 @@ pub fn motion_fast() -> Motion {
     Motion::new(0.14).cubic_bezier(0.22, 1.0, 0.36, 1.0)
 }
 
+pub fn navigation(mut t: Theme) -> Theme {
+    t.foreground = Palette::of(&t).accent_fg;
+    t
+}
+
 pub fn motion_meter() -> Motion {
     Motion::new(0.28).cubic_bezier(0.22, 1.0, 0.36, 1.0)
 }
@@ -281,6 +280,11 @@ pub fn enter_progress(ui: &mut Ui<'_>, since: Instant, duration_secs: f32) -> f3
     ui.request_repaint();
     let t = (elapsed / duration_secs).clamp(0.0, 1.0);
     Easing::CubicBezier(0.22, 1.0, 0.36, 1.0).at(t)
+}
+
+pub fn reveal(ui: &mut Ui<'_>, key: impl Hash) -> f32 {
+    let since = ui.local(("reveal", key), Instant::now);
+    enter_progress(ui, since, 0.18)
 }
 
 pub fn pill(ui: &mut Ui<'_>, text: impl std::fmt::Display, colors: (Color, Color)) {
@@ -375,10 +379,9 @@ pub fn meter_bar(
     });
 }
 
-pub fn tree_step(name_width: f32, depths: impl Iterator<Item = usize>) -> f32 {
+pub fn tree_step(name_width: f32, deepest: usize) -> f32 {
     // 整棵树共用步长，逐行截断缩进会让深层父子目录看起来同级。
-    let deepest = depths.max().unwrap_or(0).max(1);
-    (name_width * 0.45 / deepest as f32).min(18.)
+    (name_width * 0.45 / deepest.max(1) as f32).min(18.)
 }
 
 pub fn tree_guides(ui: &mut Ui<'_>, depth: usize, step: f32, p: &Palette) {
@@ -447,7 +450,7 @@ pub fn cursor_tooltip(ui: &mut Ui<'_>, text: &str) {
 pub fn short_pct(ratio: f64) -> String {
     if ratio > 0.0 && ratio < 0.001 {
         "<0.1%".into()
-    } else if ratio >= 1.0 {
+    } else if ratio == 1.0 {
         "100%".into()
     } else {
         format!("{:.1}%", ratio * 100.0)

@@ -163,9 +163,9 @@ impl Key {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResidueHints {
-    processes: std::collections::BTreeSet<String>,
-    services: std::collections::BTreeSet<String>,
-    incomplete: bool,
+    pub processes: std::collections::BTreeSet<String>,
+    pub services: std::collections::BTreeSet<String>,
+    pub incomplete: bool,
 }
 
 #[derive(Default, Serialize)]

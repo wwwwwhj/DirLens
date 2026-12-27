@@ -5,8 +5,10 @@ use crate::{
 };
 use cpui::{Color, ColorStop, Font, GradientShape, Painter, Rect, Sizing, StrokeStyle, Ui};
 use dir_lens::settings::Unit;
+use std::{borrow::Cow, time::Instant};
 
 pub struct TreemapItem<'a> {
+    pub color_index: usize,
     pub name: &'a str,
     pub path: &'a str,
     pub weight: f64,
@@ -19,41 +21,40 @@ pub struct TreemapEvent {
     pub double_clicked: Option<usize>,
 }
 
-fn fit_text(p: &Painter<'_>, font: Font, text: &str, max_w: f32) -> Option<String> {
+fn fit_text<'a>(p: &Painter<'_>, font: Font, text: &'a str, max_w: f32) -> Option<Cow<'a, str>> {
     if max_w <= 6.0 {
         return None;
     }
     if p.measure(font, text) <= max_w {
-        return Some(text.to_owned());
+        return Some(Cow::Borrowed(text));
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 1 {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = chars.len();
+    let mut candidate = String::with_capacity(text.len() + '…'.len_utf8());
+    let (mut lo, mut hi) = (0, text.len());
     while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let mut candidate: String = chars[..mid].iter().collect();
+        let mid = text.ceil_char_boundary((lo + hi).div_ceil(2));
+        candidate.clear();
+        candidate.push_str(&text[..mid]);
         candidate.push('…');
         if p.measure(font, &candidate) <= max_w {
             lo = mid;
         } else {
-            hi = mid - 1;
+            hi = text.floor_char_boundary(mid - 1);
         }
     }
     if lo == 0 {
         None
     } else {
-        let mut out: String = chars[..lo].iter().collect();
-        out.push('…');
-        Some(out)
+        candidate.truncate(lo);
+        candidate.push('…');
+        Some(Cow::Owned(candidate))
     }
 }
 
+pub type TrendPoint = (String, Option<String>);
+
 pub fn trend(
     ui: &mut Ui<'_>,
-    points: &[(String, Option<String>)],
+    points: &[TrendPoint],
     unit: &Unit,
     scroll: &mut crate::view::WorkspaceScroll,
 ) {
@@ -129,18 +130,15 @@ pub fn treemap_canvas(
             double_clicked: None,
         };
     }
-    let last_hover: Option<usize> = ui.local((key, "hover"), || None);
-    let hover_amt: Vec<f32> = items
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            ui.animate_with(
-                (key, "h", i),
-                if last_hover == Some(i) { 1.0 } else { 0.0 },
-                theme::motion_fast(),
-            )
-        })
-        .collect();
+    // 鼠标一次只会跨过两个区块，避免为整张图的每一项维护动画。
+    let initial = || (None::<usize>, None::<usize>, Instant::now());
+    let (current, previous, since) = ui.local((key, "hover"), initial);
+    let fade = if current == previous {
+        1.
+    } else {
+        theme::enter_progress(ui, since, 0.12)
+    };
+    let selected_fade = selected.map_or(1., |i| theme::reveal(ui, (key, "selected", i)));
     let mouse = ui.pointer();
     let mut clicked = None;
     let mut double_clicked = None;
@@ -173,8 +171,15 @@ pub fn treemap_canvas(
                     }
                 }
                 let is_sel = selected == Some(i);
-                let (top_base, bot_base) = pal.treemap_stops(i);
-                let lift = (hover_amt[i] * 0.14) + if is_sel { 0.08 } else { 0.0 };
+                let hover = if current == Some(i) {
+                    fade
+                } else if previous == Some(i) {
+                    1. - fade
+                } else {
+                    0.
+                };
+                let (top_base, bot_base) = pal.treemap_stops(items[i].color_index);
+                let lift = (hover * 0.14) + if is_sel { 0.08 * selected_fade } else { 0.0 };
                 let top = top_base.mix(white, lift);
                 let bot = bot_base.mix(white, lift * 0.7);
                 let radius = 6.0_f32.min(inset.w / 3.0).min(inset.h / 3.0);
@@ -185,7 +190,7 @@ pub fn treemap_canvas(
                     &[ColorStop::new(top, 0.0), ColorStop::new(bot, 1.0)],
                 );
                 // 选中项绘精致亮边，非选中悬停项绘微弱高光边。
-                if is_sel || hover_amt[i] > 0.05 {
+                if is_sel || hover > 0.05 {
                     let mut border = cpui::Path::new();
                     border
                         .move_to(inset.x + radius, inset.y)
@@ -216,9 +221,14 @@ pub fn treemap_canvas(
                     let col = if is_sel {
                         stroke_col
                     } else {
-                        white.alpha(0.45 * hover_amt[i])
+                        white.alpha(0.45 * hover)
                     };
-                    p.stroke_path(&border, StrokeStyle::new(if is_sel { 2.0 } else { 1.2 }), col);
+                    let width = if is_sel {
+                        1.2 + 0.8 * selected_fade
+                    } else {
+                        1.2
+                    };
+                    p.stroke_path(&border, StrokeStyle::new(width), col);
                 }
                 if inset.h < 28. || inset.w < 46. {
                     return;
@@ -259,7 +269,15 @@ pub fn treemap_canvas(
                 }
             });
         });
-    ui.local_mut((key, "hover"), || None, |h| *h = hovered);
+    if hovered != current {
+        ui.local_mut((key, "hover"), initial, |h| {
+            *h = (hovered, current, Instant::now())
+        });
+        ui.request_repaint();
+    }
+    if hovered.is_some() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
     if show_footer {
         let active = hovered.or(selected);
         ui.row()
@@ -273,7 +291,7 @@ pub fn treemap_canvas(
             .children(|ui| {
                 if let Some(i) = active.filter(|&i| i < items.len()) {
                     let item = &items[i];
-                    theme::swatch(ui, pal.treemap_swatch(i), 10.);
+                    theme::swatch(ui, pal.treemap_swatch(item.color_index), 10.);
                     ui.text(item.path)
                         .text_sm()
                         .font_medium()
@@ -285,7 +303,11 @@ pub fn treemap_canvas(
                         .font_semibold()
                         .tabular_nums(true);
                     if let Some(ratio) = item.pct {
-                        theme::pill(ui, theme::short_pct(ratio), (pal.selected_bg, pal.accent_fg));
+                        theme::pill(
+                            ui,
+                            theme::short_pct(ratio),
+                            (pal.selected_bg, pal.accent_fg),
+                        );
                     }
                 } else {
                     ui.text(hint).text_sm().muted();
@@ -302,7 +324,9 @@ pub fn treemap(ui: &mut Ui<'_>, items: &[(&str, f64, String)]) -> Option<usize> 
     let total: f64 = items.iter().filter(|v| v.1 > 0.).map(|v| v.1).sum();
     let wrapped: Vec<TreemapItem<'_>> = items
         .iter()
-        .map(|(name, weight, detail)| TreemapItem {
+        .enumerate()
+        .map(|(color_index, (name, weight, detail))| TreemapItem {
+            color_index,
             name,
             path: name,
             weight: *weight,

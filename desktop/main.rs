@@ -8,6 +8,7 @@ mod charts;
 mod client;
 mod history;
 mod http;
+mod icons;
 mod inspector;
 mod maintenance;
 mod preferences;
@@ -21,11 +22,8 @@ use theme::style;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Tree,
-    Junk,
-    Software,
-    Dev,
-    Residue,
     Space,
+    Software,
     History,
 }
 
@@ -38,18 +36,12 @@ use cpui::{App, Appearance, Locale, Theme, Tone, Ui};
 use dir_lens::{model::*, service::Job};
 use inspector::Editor;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 
-pub(crate) struct SavedList {
-    pub tree: Tree,
-    pub focus: Option<String>,
-    pub search: String,
-    pub picked: bool,
-}
 use tree::{Item, Load, Tree};
 use worker::{Event, Inspection, Task, Work};
 
@@ -69,7 +61,6 @@ struct Lens {
     job: Option<Job>,
     tree: Tree,
     tree_loaded: bool,
-    list_cache: HashMap<Tab, SavedList>,
     pending: bool,
     tree_gen: u64,
     expanding: HashSet<i64>,
@@ -128,7 +119,6 @@ impl Lens {
             job: None,
             tree: Tree::default(),
             tree_loaded: false,
-            list_cache: HashMap::new(),
             pending: false,
             tree_gen: 0,
             expanding: HashSet::new(),
@@ -235,37 +225,11 @@ impl Lens {
         self.tree.filter.age = None;
         self.tree.filter.exact = None;
         self.tree.filter.mode = Default::default();
-        self.tree.filter.purpose = None;
-        self.tree.filter.junk = None;
         self.tree.filter.software = None;
         self.tree.filter.query.clear();
         self.tree.filter.root = None;
         self.focus = None;
         self.search.clear();
-    }
-
-    pub(crate) fn save_list_tab(&mut self, tab: Tab) {
-        if tab.list() && !self.pending && self.tree_loaded {
-            let tree = std::mem::take(&mut self.tree);
-            self.tree.filter.files = self.prefs.show_files;
-            self.tree_loaded = false;
-            let focus = self.focus.take();
-            let search = std::mem::take(&mut self.search);
-            let picked = std::mem::take(&mut self.picked);
-            self.list_cache.insert(
-                tab,
-                SavedList {
-                    tree,
-                    focus,
-                    search,
-                    picked,
-                },
-            );
-        }
-    }
-
-    pub(crate) fn clear_list_cache(&mut self) {
-        self.list_cache.clear();
     }
 
     fn refresh(&mut self, preview: Option<i64>) {
@@ -295,16 +259,13 @@ impl Lens {
         self.space = Default::default();
         self.analysis = Default::default();
         self.history = Default::default();
-        self.clear_list_cache();
         self.browse.clear_trail();
         self.selected(false);
         self.snap = None;
         self.tree_gen += 1;
         self.tree_loaded = false;
         self.expanding.clear();
-        self.tree.cache.clear();
-        self.tree.rows.clear();
-        self.tree.selected = 0;
+        self.tree.clear_rows();
         self.send(Work::Refresh(
             self.tree_gen,
             self.scope.clone(),
@@ -317,13 +278,12 @@ impl Lens {
         let filter = self.tree.filter.clone();
         match load {
             Load::Root => {
+                self.notice.clear();
                 self.tree_gen += 1;
                 self.tree_loaded = false;
                 self.expanding.clear();
-                self.tree.cache.clear();
                 self.selected(false);
-                self.tree.rows.clear();
-                self.tree.selected = 0;
+                self.tree.clear_rows();
                 self.send(Work::Page(self.tree_gen, load, filter));
             }
             Load::Children(id) => {
@@ -361,7 +321,7 @@ impl Lens {
             return;
         }
         self.notice.clear();
-        if !matches!(kind, Task::DirectoryUpdate(_)) {
+        if !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
             self.tab = Tab::Tree;
         }
         self.send(Work::Start(kind, self.scope.clone()));
@@ -374,14 +334,13 @@ impl Lens {
                 self.pending = false;
                 self.admin_reply(reply);
             }
-            Event::Classified(summary) => {
+            Event::Purposes(counts) => {
                 self.pending = false;
-                self.analysis.summary = Some(summary);
+                self.analysis.purposes = Some(counts);
             }
-            Event::Summary(summary) => self.analysis.summary = Some(summary),
             Event::Projects(rows) => {
                 self.pending = false;
-                self.analysis.projects = Some(rows);
+                self.space.projects = Some(rows);
             }
             Event::Residue(r) => {
                 self.pending = false;
@@ -405,13 +364,13 @@ impl Lens {
                     }
                 }
                 if !initial && self.prefs.show_files != p.show_files {
-                    self.list_cache.remove(&Tab::Tree);
                     let changed = self.tree.filter.files != p.show_files;
                     self.tree.filter.files = p.show_files;
-                    if changed && self.tab == Tab::Tree && self.snap.is_some()
-                        && self.tree.filter.can_show_files()
-                    {
-                        self.load(Load::Root);
+                    if changed && self.snap.is_some() && self.tree.filter.can_show_files() {
+                        self.tree_loaded = false;
+                        if self.tab == Tab::Tree {
+                            self.load(Load::Root);
+                        }
                     }
                 }
                 self.prefs = p;
@@ -443,11 +402,11 @@ impl Lens {
             }
             Event::Insights(r) => {
                 self.pending = false;
-                self.space.insights = Some(r);
+                self.space.accept_insights(r);
             }
             Event::Large(f) => {
                 self.pending = false;
-                self.space.large = Some(f);
+                self.space.accept_large(f);
             }
             Event::Duplicates(report) => {
                 self.pending = false;
@@ -459,7 +418,10 @@ impl Lens {
             }
             Event::Software(g) => {
                 self.pending = false;
-                self.space.groups = Some(g);
+                self.analysis.software = Some(g);
+                if self.analysis.software_mode == catalog::Mode::Changes {
+                    self.load_changes();
+                }
             }
             Event::Connection(p, drives, path, diagnosis) => {
                 if diagnosis {
@@ -536,7 +498,11 @@ impl Lens {
                     self.selected(true);
                     self.restore_draft();
                 }
-                if more {
+                // 从项目或软件进入唯一匹配项时直接显示快照详情，尊重已收起的详情栏。
+                let single_match = root && self.panel && self.tree.rows.len() == 1
+                    && (self.tree.filter.mode == dir_lens::db::Mode::Development
+                        || self.tree.filter.software.is_some());
+                if more || single_match {
                     self.selected(true);
                 }
                 if !is_children {
@@ -561,7 +527,13 @@ impl Lens {
                     self.notify(msg, tone);
                     self.job = None;
                     // 发布可能与正在读取的子页并发。先消费旧响应，避免用旧行号更新新的根列表。
-                    if job.kind != "directory_update" || job.state == "complete" {
+                    if job.kind == "software" {
+                        if job.state == "complete" {
+                            // 刷新登记不改变快照，保留当前页面、筛选与目录树。
+                            self.analysis.report = None;
+                            self.send(Work::Software);
+                        }
+                    } else if job.kind != "directory_update" || job.state == "complete" {
                         self.refresh_after_read = Some(job.kind);
                     }
                 } else {
@@ -590,7 +562,6 @@ impl Lens {
                 self.drafts
                     .retain(|draft| draft.snap != s.id || draft.node != d.directory.id);
                 self.tree.cache.clear();
-                self.clear_list_cache();
                 // 标注更新快照代次，但名称、父子关系及本页排序不变。
                 for row in &mut self.tree.rows {
                     if let Item::More(Load::Directories(c), _) = &mut row.item {

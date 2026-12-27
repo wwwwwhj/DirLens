@@ -461,7 +461,7 @@ impl Lens {
                             .icon(cpui::IconName::Check)
                             .description("请检查上方大小覆盖情况，必要时补算后再采集。");
                     } else {
-                        let step = theme::tree_step(name_width, rows.iter().map(|r| r.depth));
+                        let step = theme::tree_step(name_width, rows.iter().map(|r| r.depth).max().unwrap_or(0));
                         let area = ui.list(rows.len())
                             .row_height(42.)
                             .fill()
@@ -496,13 +496,13 @@ impl Lens {
                                                 } else {
                                                     ui.row().w(24).children(|_| {});
                                                 }
-                                                ui.icon(if expanded {
-                                                    Icon::FolderOpen
-                                                } else if row.is_directory() {
-                                                    Icon::Folder
+                                                if row.is_directory() {
+                                                    crate::icons::folder(ui, &row.name, None, expanded, 18.);
                                                 } else {
-                                                    Icon::FileText
-                                                }).size(16).text_color(if row.is_directory() { p.accent_fg } else { t.muted_foreground });
+                                                    crate::icons::file(ui, &row.name, 18.);
+                                                }
+                                            } else {
+                                                crate::icons::software(ui, &row.name, 18.);
                                             }
                                             let text = ui.text(&row.name).w_fill().truncate();
                                             if can_toggle {

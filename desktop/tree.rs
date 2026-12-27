@@ -3,7 +3,7 @@ use dir_lens::{
     model::{Attribution, FileSort, Result, Snapshot},
     service::Service,
 };
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 pub const LIMIT: u32 = 100;
 
@@ -65,15 +65,10 @@ impl Row {
 pub enum Quick {
     #[default]
     All,
-    Safe,
+    Purpose(dir_lens::model::Purpose),
     Protected,
     System,
-    Unknown,
     Missing,
-    Junk,
-    Suspect,
-    Cache,
-    Temp,
 }
 
 #[derive(Clone)]
@@ -83,8 +78,6 @@ pub struct Filter {
     pub age: Option<(u16, i64)>,
     pub exact: Option<String>,
     pub mode: Mode,
-    pub purpose: Option<dir_lens::model::Purpose>,
-    pub junk: Option<dir_lens::model::JunkClass>,
     pub software: Option<String>,
     pub query: String,
     pub root: Option<i64>,
@@ -99,8 +92,6 @@ impl Default for Filter {
             age: None,
             exact: None,
             mode: Mode::Branch,
-            purpose: None,
-            junk: None,
             software: None,
             query: String::new(),
             root: None,
@@ -152,19 +143,13 @@ impl Filter {
                 } else {
                     self.mode.clone()
                 },
-                purpose: self.purpose,
-                junk_class: match self.quick {
-                    Quick::Unknown => Some(dir_lens::model::JunkClass::Unknown),
-                    Quick::Junk => Some(dir_lens::model::JunkClass::Junk),
-                    Quick::Suspect => Some(dir_lens::model::JunkClass::SuspectedJunk),
-                    Quick::Cache => Some(dir_lens::model::JunkClass::RebuildableCache),
-                    Quick::Temp => Some(dir_lens::model::JunkClass::LogTemp),
-                    _ => self.junk,
+                purpose: match self.quick {
+                    Quick::Purpose(purpose) => Some(purpose),
+                    _ => None,
                 },
                 system_only: self.quick == Quick::System,
                 missing_size: self.quick == Quick::Missing,
                 deletability: match self.quick {
-                    Quick::Safe => Some(dir_lens::model::Deletability::Deletable),
                     Quick::Protected => Some(dir_lens::model::Deletability::DoNotDelete),
                     _ => None,
                 },
@@ -265,14 +250,47 @@ impl Item {
 }
 
 #[derive(Default)]
+pub struct RowStats {
+    pub dirs: usize,
+    pub files: usize,
+    pub deepest: usize,
+}
+
+#[derive(Default)]
 pub struct Tree {
     pub rows: Vec<Row>,
+    stats: OnceCell<RowStats>,
     pub selected: usize,
     pub filter: Filter,
     pub cache: HashMap<i64, Vec<Item>>,
 }
 
 impl Tree {
+    pub fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.cache.clear();
+        self.selected = 0;
+        self.stats.take();
+    }
+
+    pub fn stats(&self) -> &RowStats {
+        // 缩进和状态栏共享统计，滚动和动画帧只需访问可见行。
+        self.stats.get_or_init(|| {
+            let mut stats = RowStats::default();
+            for row in &self.rows {
+                stats.deepest = stats.deepest.max(row.depth);
+                if let Some(e) = row.entry() {
+                    if e.id.is_some() {
+                        stats.dirs += 1;
+                    } else {
+                        stats.files += 1;
+                    }
+                }
+            }
+            stats
+        })
+    }
+
     pub fn entry(&self) -> Option<&Entry> {
         self.rows.get(self.selected)?.entry()
     }
@@ -286,6 +304,7 @@ impl Tree {
     }
 
     pub fn apply(&mut self, load: Load, items: Vec<Item>) {
+        self.stats.take();
         match load {
             Load::Root => {
                 self.cache.clear();
@@ -362,6 +381,7 @@ impl Tree {
         match &row.item {
             Item::More(load, _) => Some(load.clone()),
             Item::Entry(e) if self.expandable(e) => {
+                self.stats.take();
                 if !self.open(i) {
                     let id = e.id?;
                     if let Some(items) = self.cache.get(&id).cloned() {

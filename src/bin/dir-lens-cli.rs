@@ -72,10 +72,10 @@ fn print_help() {
            status                          查看数据目录、本机驱动器与可用快照\n\
            analyze [--path <DIR>]          浏览快照目录占用排行（只读）\n\
            explain <PATH> [--file]         解释指定路径用途、风险、属性、活跃进程与官方维护命令\n\
-           insights                        生成按后悔成本分级的清理洞察、热点、旧 .msi 与 90d+ 下载体检\n\
+           insights                        查看缓存、开发目录、系统备份和久未修改的下载项\n\
            dev-projects [--limit <N>]      按父项目汇总开发环境依赖与构建产物占用\n\
            growth [--search <TERM>]        对比同卷最近两份完整快照的占用变化\n\
-           residue [--no-process-check]    对比软件登记列出疑似卸载残留目录\n\
+           residue [--no-process-check]    列出快照曾登记、当前未匹配登记的软件目录\n\
            rules [--search <TERM>]         查询内置与自定义规则\n\
          \n\
          GLOBAL OPTIONS:\n\
@@ -455,7 +455,12 @@ fn run_cli(args: CliArgs) -> Result<Option<String>> {
                 insights::load_snapshot_insight_inputs(conn, snap.id, &catalog)
             })?;
             service::verify_volume(&inputs.info)?;
-            let sdk = resolve_adjacent_everything_dll().map(Everything::spawn);
+            // 只有当前卷缺少下载文件清单时才需要查询实时索引。
+            let sdk = if inputs.needs_live_downloads(&catalog) {
+                resolve_adjacent_everything_dll().map(Everything::spawn)
+            } else {
+                None
+            };
             let status = sdk.as_ref().map(Everything::status);
             let ready = status.as_ref().is_some_and(|s| s.state == "ready");
             let dm = status
@@ -790,6 +795,7 @@ fn build_residue_with_catalog(
         .into_iter()
         .find(|s| {
             s.id < current.id
+                && s.source == current.source
                 && s.state == "complete"
                 && !s.volume_id.is_empty()
                 && s.volume_id == current.volume_id
@@ -798,36 +804,30 @@ fn build_residue_with_catalog(
             Error::new(
                 "insufficient_snapshots",
                 format!(
-                    "驱动器 {} 需要更早的同卷完整快照作为登记对照基准",
+                    "驱动器 {} 需要更早的同卷、同来源完整快照作为登记对照基准",
                     current.scope
                 ),
             )
         })?;
-    let mut cur_summary = db::summary(conn, current.id, true)?;
-    let base_summary = db::summary(conn, baseline.id, true)?;
+    let cur_summary = db::summary(conn, current.id, true)?;
+    let prior_registered: HashSet<_> = db::snapshot_registered_products(conn, baseline.id)?
+        .into_iter()
+        .collect();
     tx.commit()?;
-    cur_summary.catalog_incomplete = catalog.incomplete;
-    for record in &catalog.records {
-        if let Some((id, _)) = ownership::identity(&record.id, &record.name) {
-            let versions = cur_summary.registered.entry(id).or_default();
-            if let Some(version) = &record.version
-                && !version.is_empty()
-                && !versions.contains(version)
-            {
-                versions.push(version.clone());
-            }
-        }
-    }
-    let prior_registered: HashSet<String> = base_summary.snapshot_registered.into_iter().collect();
+    let registered: HashSet<_> = catalog
+        .records
+        .iter()
+        .filter_map(|r| ownership::identity(&r.id, &r.name).map(|v| v.0))
+        .collect();
     let path_only_set: HashSet<String> = cur_summary.path_only.into_iter().collect();
-    let raw_candidates: Vec<_> = if cur_summary.catalog_incomplete {
+    let raw_candidates: Vec<_> = if catalog.incomplete {
         Vec::new()
     } else {
         cur_summary
             .group_bytes
             .into_iter()
             .filter(|(id, _, _, _)| {
-                prior_registered.contains(id) && !cur_summary.registered.contains_key(id)
+                prior_registered.contains(id) && !registered.contains(id)
             })
             .collect()
     };
@@ -836,28 +836,15 @@ fn build_residue_with_catalog(
         .map(|(id, _, _, _)| id.clone())
         .collect();
     let hints = if check_processes && !candidate_ids.is_empty() {
-        let val = serde_json::to_value(software::residue_hints(&candidate_ids))?;
-        let procs: HashSet<String> = val
-            .get("processes")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let svcs: HashSet<String> = val
-            .get("services")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let incomplete = val
-            .get("incomplete")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        (procs, svcs, incomplete)
+        software::residue_hints(&candidate_ids)
     } else {
-        (HashSet::new(), HashSet::new(), false)
+        software::ResidueHints::default()
     };
     let candidates = raw_candidates
         .into_iter()
         .map(|(id, name, directory_count, bytes)| ResidueCandidate {
-            running_process: hints.0.contains(&id),
-            matching_service: hints.1.contains(&id),
+            running_process: hints.processes.contains(&id),
+            matching_service: hints.services.contains(&id),
             path_only: path_only_set.contains(&id),
             id,
             name,
@@ -868,8 +855,8 @@ fn build_residue_with_catalog(
     Ok(serde_json::to_value(ResidueOutput {
         snapshot_id: current.id,
         baseline_snapshot_id: baseline.id,
-        catalog_incomplete: cur_summary.catalog_incomplete,
-        hints_incomplete: hints.2,
+        catalog_incomplete: catalog.incomplete,
+        hints_incomplete: hints.incomplete,
         candidates,
     })?)
 }

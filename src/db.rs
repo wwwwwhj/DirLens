@@ -1440,15 +1440,8 @@ fn joined_file_path(scope: &str, dir_native: Option<&[u8]>, name: &str) -> PathB
 pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFileItem>> {
     files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
-    let query = |filter_clause: &str| -> Result<Vec<LargeFileItem>> {
-        let sql = format!(
-            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
-             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-             WHERE f.snapshot=?1 AND {filter_clause}
-             ORDER BY f.bytes DESC,f.name COLLATE NOCASE
-             LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+    let query = |sql: &str, limit: u32| -> Result<Vec<LargeFileItem>> {
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![id, limit], |row| {
             let native: Option<Vec<u8>> = row.get(0)?;
             let name: String = row.get(1)?;
@@ -1466,9 +1459,24 @@ pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFi
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
-    let mut items = query("f.bytes>=1048576")?;
+    let mut items = query(
+        "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+         FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+         WHERE f.snapshot=?1 AND f.bytes>=1048576
+         ORDER BY f.bytes DESC,f.name COLLATE NOCASE LIMIT ?2",
+        limit,
+    )?;
     if items.len() < limit as usize {
-        items = query("f.bytes>0")?;
+        // file_large 只覆盖至少 1 MiB 的文件。补足余下名额后再关联路径，避免为所有小文件查父目录。
+        items.extend(query(
+            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM (SELECT snapshot,parent_id,name,bytes,modified,attrs FROM file
+                   WHERE snapshot=?1 AND bytes BETWEEN 1 AND 1048575
+                   ORDER BY bytes DESC,name COLLATE NOCASE LIMIT ?2) f
+             LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE",
+            limit - items.len() as u32,
+        )?);
     }
     Ok(items)
 }
@@ -2024,6 +2032,15 @@ pub struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletability: Option<Deletability>,
 }
+
+impl View {
+    fn development_artifacts(&self) -> bool {
+        // 这两种用途本身就满足开发环境筛选，无需再查询软件分类。
+        self.mode == Mode::Development
+            && matches!(self.purpose, Some(Purpose::BuildOutput | Purpose::DependencyStore))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {
@@ -2214,7 +2231,7 @@ fn directory_filter(
         sql.push_str(" AND d.id IN (SELECT node FROM software_owner WHERE product=:software)");
         args.push((":software", software.clone().into()));
     }
-    if view.mode == Mode::Development {
+    if view.mode == Mode::Development && !view.development_artifacts() {
         // 先筛选快照内去重的解释，避免逐目录解析 JSON。
         sql.push_str(
             " AND (d.purpose IN ('build_output','dependency_store') OR d.attribution IN
@@ -2238,11 +2255,11 @@ fn directory_filter(
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUsage {
-    path: String,
+    pub path: String,
     node: i64,
-    count: usize,
-    incomplete: bool,
-    bytes: Option<String>,
+    pub count: usize,
+    pub incomplete: bool,
+    pub bytes: Option<String>,
 }
 
 fn compute_project_usage(conn: &Connection, id: i64, schema: &str) -> Result<Vec<ProjectUsage>> {
@@ -2411,7 +2428,17 @@ fn page_from(
             && view.deletability.is_none()
             && !view.system_only
             && !view.missing_size;
-        if simple_sort
+        if (view.mode == Mode::All || view.development_artifacts())
+            && view.purpose.is_some()
+            && view.sort == Sort::Largest
+            && view.search.trim().is_empty()
+            && view.software.is_none()
+            && has_schema_index(conn, &schema, "directory_purpose_size")?
+        {
+            // 按单个用途浏览时，索引已按占用、名称和 ID 排好序。
+            force_no_ids_first = true;
+            " INDEXED BY directory_purpose_size"
+        } else if simple_sort
             && view.mode == Mode::Junk
             && view.junk_class.is_none()
             && has_schema_index(conn, &schema, "directory_junk_size")?
@@ -3421,9 +3448,14 @@ mod size_tests {
         assert_eq!(results.rows.len(), 2);
         assert_eq!(results.rows[0].name, "node_modules");
         view.purpose = Some(Purpose::BuildOutput);
-        let filtered = page(&conn, id, info.revision, view, None, 10).unwrap();
+        let filtered = page(&conn, id, info.revision, view.clone(), None, 10).unwrap();
         assert_eq!(filtered.rows.len(), 1);
         assert_eq!(filtered.rows[0].name, "target");
+        view.search.clear();
+        view.purpose = Some(Purpose::DependencyStore);
+        let deps = page(&conn, id, info.revision, view, None, 10).unwrap();
+        assert_eq!(deps.rows.len(), 2);
+        assert_eq!(deps.rows[1].name, ".venv");
         let groups = project_usage(&conn, id, info.revision).unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].bytes.as_deref(), Some("100"));
@@ -4678,6 +4710,13 @@ fn save_summaries(conn: &Connection, id: i64) -> Result<()> {
         params![INSIGHT_CACHE_VER, wire(&payload)?],
     )?;
     Ok(())
+}
+
+pub fn purpose_counts(conn: &Connection, id: i64) -> Result<Vec<(Purpose, u32)>> {
+    let schema = files::bind(conn, id)?;
+    let mut counts = classification_counts(conn, id, "purpose", &schema)?;
+    counts.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    Ok(counts)
 }
 
 pub fn classification_summary(conn: &Connection, id: i64) -> Result<ClassificationSummary> {
@@ -6281,6 +6320,9 @@ mod tests {
         let large = large_files(&conn, id, 10).unwrap();
         assert_eq!(large.len(), 3);
         assert_eq!(large[0].path, r"C:\Downloads\Setup.MSI");
+        assert_eq!(large[1].path, r"C:\root.bin");
+        assert_eq!(large[2].path, r"C:\Downloads\Sub\tiny.txt");
+        assert_eq!(large_files(&conn, id, 1).unwrap()[0].path, large[0].path);
         let (path, total, page) = direct_files(&conn, id, Some(dl), FileSort::SizeDesc, 0, 10).unwrap();
         assert_eq!(path, r"C:\Downloads");
         assert_eq!((total, page.len()), (1, 1));
@@ -6340,12 +6382,12 @@ mod tests {
         let mut cap = Capture::open(&home.0, id, preview).unwrap();
         let batch2 = prepare(
             "C:\\",
-            vec![NativeRow {
-                path: PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp\cache1"),
+            ["cache2", "cache1"].map(|name| NativeRow {
+                path: PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp").join(name),
                 bytes: Some(8192),
                 attributes: None,
-                modified: None,
-            }],
+                modified: Some(8),
+            }).to_vec(),
             &rules,
             &[],
         )
@@ -6367,11 +6409,26 @@ mod tests {
         });
         cap.append_files(&files).unwrap();
         cap.mark_files_complete(true);
-        cap.publish("complete", 3, |_| Ok(())).unwrap();
+        let published = cap.publish("complete", 3, |_| Ok(())).unwrap();
         files::release(&conn).unwrap();
 
         let schema = files::bind(&conn, id).unwrap();
         assert_ne!(schema, "main");
+        let counts = purpose_counts(&conn, id).unwrap();
+        assert_eq!(counts.iter().map(|(_, n)| n).sum::<u32>(), 3);
+        let by_purpose = View {
+            mode: Mode::All,
+            purpose: Some(counts[0].0),
+            sort: Sort::Largest,
+            modified_through: Some(8),
+            ..Default::default()
+        };
+        let first = page(&conn, id, published.revision, by_purpose.clone(), None, 1).unwrap();
+        assert_eq!(first.rows[0].name, "cache1");
+        assert!(first.next.is_some());
+        let last = page(&conn, id, published.revision, by_purpose, first.next, 1).unwrap();
+        assert_eq!(last.rows[0].name, "cache2");
+        assert!(last.next.is_none());
         let view = View {
             modified_through: Some(8),
             sort: Sort::Largest,
@@ -6397,21 +6454,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
-        let plan: String = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN SELECT id FROM {schema}.directory d INDEXED BY directory_junk_size
-                 WHERE d.snapshot={id}
-                 AND d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-                 ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id LIMIT 100"
-            ))
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .map(std::result::Result::unwrap)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        assert!(plan.contains("directory_junk_size"), "{plan}");
-        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        for (index, filter) in [
+            ("directory_junk_size", "d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')"),
+            ("directory_purpose_size", "d.purpose='cache' AND d.modified BETWEEN 1 AND 8"),
+        ] {
+            let plan = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM {schema}.directory d INDEXED BY {index}
+                     WHERE d.snapshot={id} AND {filter}
+                     ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id LIMIT 100"
+                ))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(plan.contains(index), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
 
         let expected = class_totals(&conn, id, &schema).unwrap();
         let summary = classification_summary(&conn, id).unwrap();

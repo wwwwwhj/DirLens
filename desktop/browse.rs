@@ -29,9 +29,6 @@ impl Browse {
 }
 impl Lens {
     pub fn remember(&mut self) {
-        if self.tree.filter.mode != dir_lens::db::Mode::Branch {
-            return;
-        }
         if self.browse.back.len() >= 64 {
             self.browse.back.remove(0);
         }
@@ -50,20 +47,24 @@ impl Lens {
         if let Some((mut f, label)) = from.pop() {
             to.push((self.tree.filter.clone(), self.focus.clone()));
             f.files = self.tree.filter.files;
+            self.browse.address = false;
             self.tree.filter = f;
             self.focus = label;
             self.search = self.tree.filter.query.clone();
             self.load(Load::Root);
         }
     }
-    pub fn locate(&mut self, path: String) {
-        if self.tab.list() && self.tab != Tab::Tree {
-            self.save_list_tab(self.tab);
+    fn start_tree_navigation(&mut self) {
+        if self.tab != Tab::Tree {
+            self.tab_at = std::time::Instant::now();
+            self.tab = Tab::Tree;
         }
-        self.list_cache.remove(&Tab::Tree);
         self.remember();
-        self.tab = Tab::Tree;
         self.reset();
+    }
+
+    pub fn locate(&mut self, path: String) {
+        self.start_tree_navigation();
         if !path
             .trim_end_matches(['\\', '/'])
             .eq_ignore_ascii_case(self.scope.trim_end_matches('\\'))
@@ -73,27 +74,22 @@ impl Lens {
         }
         self.load(Load::Root);
     }
+    pub fn open_development(&mut self, query: String) {
+        self.start_tree_navigation();
+        self.tree.filter.mode = dir_lens::db::Mode::Development;
+        self.tree.filter.query = query.clone();
+        self.search = query;
+        self.load(Load::Root);
+    }
     pub fn open_group(&mut self, key: String, name: String, purpose: Option<Purpose>) {
-        if self.tab.list() && self.tab != Tab::Tree {
-            self.save_list_tab(self.tab);
-        }
-        self.list_cache.remove(&Tab::Tree);
-        self.remember();
-        self.tab = Tab::Tree;
-        self.reset();
+        self.start_tree_navigation();
         self.focus = Some(name);
         self.tree.filter.software = Some(key);
-        self.tree.filter.purpose = purpose;
+        self.tree.filter.quick = purpose.map_or(Quick::All, Quick::Purpose);
         self.load(Load::Root);
     }
     pub fn enter(&mut self, id: i64, path: String) {
-        if self.tab.list() && self.tab != Tab::Tree {
-            self.save_list_tab(self.tab);
-        }
-        self.list_cache.remove(&Tab::Tree);
-        self.remember();
-        self.tab = Tab::Tree;
-        self.reset();
+        self.start_tree_navigation();
         self.focus = Some(path);
         self.tree.filter.root = Some(id);
         self.load(Load::Root);
@@ -213,22 +209,14 @@ impl Lens {
                                 drive = Some(d.scope.clone());
                             }
                         }
-                        if let Some(s) = &self.analysis.summary {
+                        if let Some(counts) = &self.analysis.purposes {
                             ui.separator();
-                            ui.text("全卷分类").text_sm().font_semibold().muted();
-                            use dir_lens::model::JunkClass;
-                            for (class, quick) in [
-                                (JunkClass::Junk, Quick::Junk),
-                                (JunkClass::SuspectedJunk, Quick::Suspect),
-                                (JunkClass::RebuildableCache, Quick::Cache),
-                                (JunkClass::LogTemp, Quick::Temp),
-                            ] {
-                                let n = s
-                                    .junk_class
-                                    .iter()
-                                    .find(|v| v.0 == class)
-                                    .map_or(0, |v| v.1);
-                                let dot = p.junk_class(class).1;
+                            ui.text("全卷目录用途").text_sm().font_semibold().muted();
+                            for &(purpose, n) in counts {
+                                let quick = Quick::Purpose(purpose);
+                                let selected = self.tab == Tab::Tree && self.tree.filter.quick == quick
+                                    && self.tree.filter.mode == dir_lens::db::Mode::Branch
+                                    && self.tree.filter.software.is_none();
                                 let (_, r) = ui
                                     .row()
                                     .w_fill()
@@ -236,12 +224,12 @@ impl Lens {
                                     .py(8)
                                     .gap(8)
                                     .rounded(8)
-                                    .bg(p.card)
-                                    .border(1, t.border)
+                                    .bg(if selected { p.selected_bg } else { p.card })
+                                    .border(1, if selected { p.selected_border } else { t.border })
                                     .hover(|s| s.bg(p.hover_bg))
                                     .children_with_response(|ui| {
-                                        theme::swatch(ui, dot, 8.);
-                                        ui.text(label(JUNK_CLASS, class)).w_fill();
+                                        crate::icons::folder(ui, "", Some(purpose), false, 18.);
+                                        ui.text(label(PURPOSE, purpose)).w_fill();
                                         ui.text(format!("{} 项", count(n)))
                                             .text_sm()
                                             .tabular_nums(true)
@@ -251,18 +239,7 @@ impl Lens {
                                     filter = Some(quick);
                                 }
                             }
-                            ui.text(format!(
-                                "去重候选 {} 项 · 逻辑大小 {}{}",
-                                count(s.top_candidate_count),
-                                if s.top_candidates_missing_size > 0 {
-                                    "≥ "
-                                } else {
-                                    ""
-                                },
-                                amount(s.top_candidate_bytes.as_deref(), &self.prefs.unit)
-                            ))
-                            .text_sm()
-                            .muted();
+                            ui.text("按快照记录的用途统计，点击查看目录。").text_sm().muted();
                         }
                         ui.separator();
                         ui.switch(&mut self.browse.compact, "紧凑行高");
@@ -279,14 +256,7 @@ impl Lens {
             self.scope = scope;
             self.refresh(None);
         } else if let Some(q) = filter {
-            if self.tab.list() && self.tab != Tab::Tree {
-                self.save_list_tab(self.tab);
-            }
-            self.list_cache.remove(&Tab::Tree);
-            self.remember();
-            self.tab = Tab::Tree;
-            self.tab_at = std::time::Instant::now();
-            self.reset();
+            self.start_tree_navigation();
             self.tree.filter.quick = q;
             self.load(Load::Root);
         } else if settings {
@@ -296,6 +266,21 @@ impl Lens {
 
     fn path_trail(&mut self, ui: &mut Ui<'_>, blocked: bool) {
         let p = Palette::of(&ui.theme());
+        if self.tree.filter.mode == dir_lens::db::Mode::Development {
+            if ui.button("开发目录")
+                .icon(Icon::Code)
+                .icon_end(Icon::Close)
+                .small()
+                .disabled(blocked)
+                .tooltip("取消开发目录限制，保留其他筛选")
+                .clicked()
+            {
+                self.remember();
+                self.tree.filter.mode = dir_lens::db::Mode::Branch;
+                self.load(Load::Root);
+            }
+            return;
+        }
         let mut jump = None;
         if let Some(focus) = self.focus.clone() {
             if self.tree.filter.software.is_some() {
@@ -492,20 +477,6 @@ impl Lens {
 
     fn toolbar_filters(&mut self, ui: &mut Ui<'_>, w: f32, blocked: bool, search_w: f32) {
         ui.row().w(search_w).gap(6).children(|ui| self.search_bar(ui));
-        if self.tree.filter.software.is_some() {
-            let mut options = vec![(None, "全部用途")];
-            options.extend(PURPOSE.iter().map(|&(v, n)| (Some(v), n)));
-            if ui
-                .select(&mut self.tree.filter.purpose, &options)
-                .small()
-                .w(108)
-                .disabled(blocked)
-                .changed()
-            {
-                self.load(Load::Root);
-                return;
-            }
-        }
         if self.tree.filter.can_show_files()
             && ui
                 .checkbox(&mut self.tree.filter.files, "文件")
@@ -532,18 +503,13 @@ impl Lens {
             .w(110)
             .disabled(blocked)
             .changed();
-        let options = [
-            (Quick::All, "全部分类"),
-            (Quick::Safe, "可清理"),
-            (Quick::Protected, "不可删除"),
-            (Quick::System, "系统文件"),
-            (Quick::Unknown, "分类未知"),
+        let mut options = vec![(Quick::All, "全部分类")];
+        options.extend(PURPOSE.iter().map(|&(p, label)| (Quick::Purpose(p), label)));
+        options.extend([
+            (Quick::Protected, "请勿删除"),
+            (Quick::System, "系统目录"),
             (Quick::Missing, "缺少大小"),
-            (Quick::Junk, "垃圾"),
-            (Quick::Suspect, "疑似垃圾"),
-            (Quick::Cache, "可重建缓存"),
-            (Quick::Temp, "日志与临时文件"),
-        ];
+        ]);
         if ui
             .select(&mut quick, &options)
             .small()

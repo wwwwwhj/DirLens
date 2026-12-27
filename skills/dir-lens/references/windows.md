@@ -50,10 +50,10 @@ Works even without a snapshot DB. Returns:
 dir-lens-cli insights --drive C:\ --json
 ```
 Returns `{ snapshotId, scope, generatedAt, sizeBasis, warnings, regretTiers[4], hotspots[], oldInstallers, oldDownloads }`.
-- Live download reports require the adjacent `vendor/everything/Everything64.dll`, an available Everything index and a current snapshot covering Downloads. No directory traversal or bulk file checks are performed.
+- Download reports use the snapshot file list when available. Only a current snapshot covering Downloads without a complete file list falls back to the live index. This requires the adjacent `vendor/everything/Everything64.dll` and an available Everything instance. No directory traversal or bulk file checks are performed.
 - Check `oldInstallers.status`, `oldDownloads.status` and `warnings` before interpreting counts. `complete` includes a valid empty result, `partial` includes truncation or incomplete indexed fields, and `skipped` or `failed` gives no reliable total.
 - Both reports exclude `.exe`. Indexed `.msi` candidates use a 14-day modification cutoff without reading file headers. Historical downloads use 90 days. `knownBytes` is logical size. `localBytes` estimates local usage excluding cloud placeholders and can be `null`.
-- Snapshot-based tiers and hotspots remain available when live checks are unavailable. Tier IDs are stable. Use the supplied titles and conditions for display.
+- Snapshot-based tiers and hotspots remain available when live checks are unavailable. Tier IDs are stable. Directory items may include a `purpose` field. Use the supplied titles and conditions for display. A group label or a byte total cannot establish whether a file is safe to remove.
 
 ### `dev-projects`
 ```powershell
@@ -71,7 +71,7 @@ Compares the two most recent complete same-volume snapshots. Returns `{ before, 
 ```powershell
 dir-lens-cli residue --drive C:\ [--no-process-check] --json
 ```
-Compares current vs prior same-volume snapshot software registrations. Returns `{ snapshotId, baselineSnapshotId, catalogIncomplete, hintsIncomplete, candidates: [{ id, name, directoryCount, bytes, pathOnly, runningProcess, matchingService }] }`.
+Uses the previous complete snapshot from the same volume and source. Candidates have an earlier registration, no match in the current catalog and directories in the current snapshot. A missing match can reflect a name change or a shared component. An incomplete catalog suppresses candidates. Returns `{ snapshotId, baselineSnapshotId, catalogIncomplete, hintsIncomplete, candidates: [{ id, name, directoryCount, bytes, pathOnly, runningProcess, matchingService }] }`.
 
 ### `rules`
 ```powershell

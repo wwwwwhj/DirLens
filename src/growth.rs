@@ -255,8 +255,8 @@ impl SoftwareGrowth {
         let rank = |mut rows: Vec<(u128, &String, &String, &Amounts)>| {
             rows.sort_unstable_by(|a, b| {
                 b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(b.2))
             });
             rows.into_iter()
                 .take(LIMIT)
