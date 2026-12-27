@@ -31,7 +31,6 @@ pub(super) fn show(
         .translate(0., (1. - enter) * 4.)
         .children(|ui| {
             ui.row().w_fill().gap(12).children(|ui| {
-                icons::project(ui, 30.);
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.heading("项目占用排行");
                     ui.text(
@@ -107,7 +106,7 @@ pub(super) fn show(
                         .children(|ui| {
                             ui.text(i + 1).w(32).tabular_nums(true).muted();
                             ui.row().w_fill().gap(9).children(|ui| {
-                                icons::project(ui, 21.);
+                                icons::folder(ui);
                                 ui.column().w_fill().gap(3).children(|ui| {
                                     ui.text(name)
                                         .w_fill()

@@ -442,7 +442,7 @@ impl Lens {
                                         .w_fill();
                                     return (false, None);
                                 };
-                                let ((toggle, name_hit, kind), _) = ui
+                                let ((toggle, name_hit), _) = ui
                                     .row()
                                     .w_fill()
                                     .gap(6)
@@ -474,9 +474,9 @@ impl Lens {
                                             false
                                         };
                                         // 图标和名称共用命中区，点击任意一处都能展开目录。
-                                        let (kind, name_hit) = ui.stack().w_fill().h_fill().children(|ui| {
-                                            let kind = ui.row().fill().gap(6).children(|ui| {
-                                                let kind = crate::icons::entry(ui, e, open, 18.);
+                                        let name_hit = ui.stack().w_fill().h_fill().children(|ui| {
+                                            ui.row().fill().gap(6).children(|ui| {
+                                                crate::icons::entry(ui, e.id.is_some());
                                                 ui.text(if self.tree.filter.hierarchical() {
                                                     &e.name
                                                 } else {
@@ -485,12 +485,10 @@ impl Lens {
                                                 .truncate()
                                                 .w_fill()
                                                 .when(selected, |s| s.font_medium());
-                                                kind
                                             });
-                                            let hit = ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                            ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
                                                 .track_pointer()
-                                                .paint(|_| {});
-                                            (kind, hit)
+                                                .paint(|_| {})
                                         });
                                         if name_hit.hovered() {
                                             if can_toggle {
@@ -498,7 +496,7 @@ impl Lens {
                                             }
                                             hover_path = Some(e.path.clone());
                                         }
-                                        (clicked, Some(name_hit), kind)
+                                        (clicked, Some(name_hit))
                                     });
                                 ui.row().w(98).justify_end().children(|ui| {
                                     ui.text(format_args!(
@@ -549,22 +547,22 @@ impl Lens {
                                 }
                                 let c = &e.info.classification;
                                 if owner {
-                                    ui.row().w(156).gap(6).children(|ui| {
-                                        // 多个候选没有确定归属，单独展示首个软件的标志容易误导。
-                                        match e.info.candidates.as_slice() {
-                                            [app] if e.info.owner_level != Level::Conflicting => {
-                                                crate::icons::software(ui, &app.name, 16.);
-                                                ui.text(&app.name).text_sm().muted().w_fill().truncate()
-                                                    .tooltip(format!("{} · {}\n{}", app.name, label(LEVEL, app.level), c.summary));
-                                            }
-                                            [] => {
-                                                ui.text(kind).text_sm().muted().tooltip(&c.summary);
-                                            }
-                                            _ => {
-                                                ui.text("归属待核对").text_sm().muted().tooltip(&c.summary);
-                                            }
-                                        }
-                                    });
+                                    // 多个候选没有确定归属，单独展示首个软件容易误导。
+                                    if let [app] = e.info.candidates.as_slice()
+                                        && e.info.owner_level != Level::Conflicting
+                                    {
+                                        ui.text(&app.name).text_sm().muted().w(156).truncate()
+                                            .tooltip(format!("{} · {}\n{}", app.name, label(LEVEL, app.level), c.summary));
+                                    } else {
+                                        let kind = if !e.info.candidates.is_empty() {
+                                            "归属待核对"
+                                        } else if e.id.is_some() {
+                                            label(PURPOSE, e.info.purpose)
+                                        } else {
+                                            FILE_KINDS[file_kind(&e.name)].0
+                                        };
+                                        ui.text(kind).text_sm().muted().w(156).tooltip(&c.summary);
+                                    }
                                 }
                                 if modified {
                                     if let Some(badge) = stale_badge(e.modified, now)

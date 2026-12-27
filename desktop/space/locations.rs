@@ -193,7 +193,7 @@ pub(super) fn show(
                                     let card = &report.hotspots[index - 1];
                                     ui.separator();
                                     ui.row().w_fill().gap(10).children(|ui| {
-                                        crate::icons::folder(ui, &card.path, None, false, 18.);
+                                        crate::icons::folder(ui);
                                         ui.text(&card.title).w_fill().font_semibold();
                                         ui.text(amount(card.bytes.as_deref(), unit))
                                             .tabular_nums(true);
@@ -307,11 +307,7 @@ fn entry(
     let mut target = None;
     ui.separator();
     ui.row().w_fill().gap(10).children(|ui| {
-        if item.node_id.is_some() {
-            crate::icons::folder(ui, &item.name, item.purpose, false, 18.);
-        } else {
-            crate::icons::file(ui, &item.name, 18.);
-        }
+        crate::icons::entry(ui, item.node_id.is_some());
         ui.text(&item.name)
             .w_fill()
             .truncate()

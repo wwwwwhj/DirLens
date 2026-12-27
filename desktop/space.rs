@@ -1,7 +1,7 @@
 use crate::{
     Lens, Work,
     charts::TreemapItem,
-    icons::{self, KINDS, kind},
+    icons,
     theme::{self, Palette},
     zh::*,
 };
@@ -623,7 +623,7 @@ fn duplicate_groups(
                     .hover(|s| s.bg(p.hover_bg))
                     .children_with_response(|ui| {
                         ui.row().w_fill().gap(6).children(|ui| {
-                            icons::file(ui, name, 17.);
+                            icons::file(ui);
                             ui.text(name).w_fill().truncate().font_medium();
                         });
                         ui.row().w_fill().children(|ui| {
@@ -657,7 +657,7 @@ fn duplicate_groups(
                     ui.row().fill().px(6).gap(8).rounded(6)
                         .when(i % 2 == 1, |s| s.bg(p.grid_alt)).children(|ui| {
                             let name = file.file_name().and_then(|n| n.to_str()).unwrap_or(path);
-                            icons::file(ui, name, 23.);
+                            icons::file(ui);
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.text(name)
                                     .w_fill().truncate().font_medium().tooltip(path);
@@ -686,6 +686,8 @@ struct FileFilters {
 
 #[test]
 fn same_size_groups_precede_text_and_type_filters() {
+    assert_eq!(FILE_KINDS[file_kind(r"C:\folder.zip\演示.PDF")].0, "PDF");
+    assert_eq!(FILE_KINDS[file_kind(r"C:\folder.zip\README")].0, "其他");
     let files = [
         (r"C:\a.iso", "300"),
         (r"C:\示例\B.ZIP", "200"),
@@ -702,7 +704,7 @@ fn same_size_groups_precede_text_and_type_filters() {
     assert_eq!(filters.matching(&files), &[1, 2, 3, 4]);
     filters.rows = None;
     filters.term = " 示例\\b ".into();
-    filters.kind = kind("archive.zip");
+    filters.kind = file_kind("archive.zip");
     assert_eq!(filters.matching(&files), &[1]);
     filters.rows = None;
     filters.group = Some("100".into());
@@ -720,7 +722,7 @@ impl FileFilters {
                     || (i > 0 && files[i - 1].bytes == f.bytes)
                         || files.get(i + 1).is_some_and(|next| next.bytes == f.bytes),
                     |b| b == &f.bytes,
-                )) && (self.kind == 0 || kind(&f.path) == self.kind)
+                )) && (self.kind == 0 || file_kind(&f.path) == self.kind)
                     && (term.is_empty() || f.path.to_lowercase().contains(&term))
             }).collect()
         })
@@ -744,7 +746,7 @@ impl FileFilters {
                 .placeholder("搜索文件路径")
                 .max_length(256)
                 .w_fill().changed();
-            let kinds: Vec<_> = KINDS.iter().enumerate().map(|(i, pr)| (i, pr.0)).collect();
+            let kinds: Vec<_> = FILE_KINDS.iter().enumerate().map(|(i, pr)| (i, pr.0)).collect();
             changed |= ui.select(&mut self.kind, &kinds).w(136).changed();
             if ui.checkbox(&mut self.same, "仅同大小").changed() {
                 self.group = None;
@@ -816,7 +818,7 @@ impl FileFilters {
                             .hover(|st| st.bg(bg.mix(t.accent, 0.06)))
                             .gap(12)
                             .children(|ui| {
-                                let label = icons::file(ui, name, 24.);
+                                icons::file(ui);
                                 let info_hit = ui
                                     .stack()
                                     .w_fill()
@@ -826,7 +828,7 @@ impl FileFilters {
                                             |ui| {
                                                 ui.row().w_fill().gap(6).children(|ui| {
                                                     ui.text(name).w_fill().font_semibold().truncate();
-                                                    theme::pill(ui, label, p.neutral);
+                                                    theme::pill(ui, FILE_KINDS[file_kind(name)].0, p.neutral);
                                                     if let Some(badge) = &stale {
                                                         theme::pill(ui, badge, p.suspect);
                                                     }

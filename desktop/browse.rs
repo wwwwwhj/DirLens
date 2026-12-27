@@ -228,7 +228,6 @@ impl Lens {
                                     .border(1, if selected { p.selected_border } else { t.border })
                                     .hover(|s| s.bg(p.hover_bg))
                                     .children_with_response(|ui| {
-                                        crate::icons::folder(ui, "", Some(purpose), false, 18.);
                                         ui.text(label(PURPOSE, purpose)).w_fill();
                                         ui.text(format!("{} 项", count(n)))
                                             .text_sm()

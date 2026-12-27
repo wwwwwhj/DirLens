@@ -22,7 +22,7 @@ DirLens 读取 [Everything](https://www.voidtools.com/) 已有的文件索引，
 
 | 目录详情 | 历史对比 |
 | :--- | :--- |
-| [![展开设计素材和源文件，图标区分图片、压缩包及视频，右侧显示目录详情](assets/readme/directory-details.png)](assets/readme/directory-details.png) | [![两份快照的目录增长排行，设计素材由 56 GB 增至 68 GB](assets/readme/history.png)](assets/readme/history.png) |
+| [![展开设计素材和源文件，蓝色文件夹与折角文件图标区分目录和文件，右侧显示目录详情](assets/readme/directory-details.png)](assets/readme/directory-details.png) | [![两份快照的目录增长排行，设计素材由 56 GB 增至 68 GB](assets/readme/history.png)](assets/readme/history.png) |
 | 点击文件夹图标或名称展开目录，右侧可核对用途和维护建议。 | 对比同一驱动器的两份快照，找出占用增加最多的目录。图中的「设计素材」增加了 12 GB。 |
 
 <p align="center"><sub>截图使用示例数据，点击缩略图可查看原图。</sub></p>
@@ -50,7 +50,7 @@ DirLens 读取 [Everything](https://www.voidtools.com/) 已有的文件索引，
 
 从软件或项目进入目录树时，如果只有一个匹配目录，已打开的详情栏会直接显示它的信息。目录树按快照记录的用途筛选，旧快照和规则仍可使用。本地标注单独显示在目录详情中，不会改写统计。缓存可能仍在使用，日志也可能是唯一的诊断记录。未匹配到安装登记不能证明软件已卸载。
 
-文件夹图标根据目录名称或用途显示，文件图标按扩展名显示。软件图标按关联软件名从内置资源中匹配，未收录的软件显示首字。显示图标不访问安装目录。图标只帮助辨认，具体归属和维护条件请查看详情。
+目录树用统一的浅蓝色文件夹和折角纸张区分目录与文件，箭头表示展开状态。「关联软件 / 类型」列显示软件名称、目录用途或按扩展名识别的文件类型。「软件占用」中的图标来自内置资源，未收录的软件显示首字，无需访问安装目录。
 
 ## 查找久未修改的项目和重复文件
 

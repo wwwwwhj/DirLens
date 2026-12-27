@@ -114,6 +114,52 @@ pub fn label<T: PartialEq>(list: &[(T, &'static str)], key: T) -> &'static str {
         .map_or("未知", |(_, v)| *v)
 }
 
+// 类型列与大文件筛选共用扩展名表，图标只区分文件和目录。
+pub const FILE_KINDS: &[(&str, &[&str])] = &[
+    ("全部类型", &[]),
+    ("模型", &["gguf", "safetensors", "onnx", "pt", "ckpt"]),
+    ("虚拟磁盘", &["vhd", "vhdx", "vmdk", "vdi"]),
+    ("安装包与镜像", &["exe", "msi", "msix", "iso"]),
+    (
+        "压缩包",
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"],
+    ),
+    ("视频", &["mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v"]),
+    ("音频", &["wav", "flac", "mp3", "m4a", "ogg", "aac"]),
+    (
+        "图片",
+        &[
+            "jpg", "jpeg", "png", "webp", "heic", "gif", "svg", "bmp", "tif", "psd",
+        ],
+    ),
+    ("文档", &["doc", "docx", "txt", "md", "rtf", "ppt", "pptx"]),
+    ("PDF", &["pdf"]),
+    ("表格", &["csv", "xlsx", "xls", "ods"]),
+    (
+        "代码",
+        &[
+            "rs", "js", "ts", "tsx", "py", "cpp", "cs", "java", "go", "html", "css",
+        ],
+    ),
+    (
+        "配置",
+        &["json", "xml", "yml", "yaml", "toml", "ini", "cfg"],
+    ),
+    ("日志与转储", &["log", "dmp"]),
+    ("其他", &[]),
+];
+
+pub fn file_kind(path: &str) -> usize {
+    let other = FILE_KINDS.len() - 1;
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return other;
+    };
+    FILE_KINDS
+        .iter()
+        .position(|(_, extensions)| extensions.iter().any(|s| s.eq_ignore_ascii_case(ext)))
+        .unwrap_or(other)
+}
+
 pub const STALE_HALF_YEAR_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 
 pub fn now_ms() -> i64 {

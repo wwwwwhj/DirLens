@@ -496,11 +496,7 @@ impl Lens {
                                                 } else {
                                                     ui.row().w(24).children(|_| {});
                                                 }
-                                                if row.is_directory() {
-                                                    crate::icons::folder(ui, &row.name, None, expanded, 18.);
-                                                } else {
-                                                    crate::icons::file(ui, &row.name, 18.);
-                                                }
+                                                crate::icons::entry(ui, row.is_directory());
                                             } else {
                                                 crate::icons::software(ui, &row.name, 18.);
                                             }

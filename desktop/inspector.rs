@@ -200,7 +200,7 @@ pub fn show(
     let stale_age = stale_half_year(e.modified, now_ms());
 
     ui.row().w_fill().gap(8).children(|ui| {
-        crate::icons::entry(ui, e, false, 24.);
+        crate::icons::entry(ui, e.id.is_some());
         ui.heading(&e.name).w_fill();
     });
     ui.text(&e.path).selectable().muted().text_sm();
@@ -505,7 +505,6 @@ pub fn show(
                     label(LEVEL, candidate.level)
                 };
                 ui.row().w_fill().gap(6).children(|ui| {
-                    crate::icons::software(ui, &candidate.name, 17.);
                     ui.text(&candidate.name).font_medium().w_fill().truncate().tooltip(&candidate.name);
                     theme::pill(ui, level_text, p.neutral);
                 });
