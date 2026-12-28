@@ -1,6 +1,7 @@
 #![deny(clippy::disallowed_methods)]
 
 pub mod db;
+pub mod diagnostics;
 pub mod everything;
 pub mod growth;
 pub mod insights;

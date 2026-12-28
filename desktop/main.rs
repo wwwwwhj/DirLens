@@ -6,6 +6,7 @@ mod browse;
 mod catalog;
 mod charts;
 mod client;
+mod diagnostics;
 mod history;
 mod http;
 mod icons;
@@ -25,6 +26,7 @@ enum Tab {
     Space,
     Software,
     History,
+    Diagnostics,
 }
 
 mod tree;
@@ -79,6 +81,7 @@ struct Lens {
     analysis: analysis::Analysis,
     space: space::Space,
     history: history::History,
+    memory: Option<windows::core::Result<dir_lens::diagnostics::VirtualMemory>>,
     prefs: AppSettings,
     preferences_loaded: bool,
     appearance: Option<Appearance>,
@@ -137,6 +140,7 @@ impl Lens {
             analysis: Default::default(),
             space: Default::default(),
             history: Default::default(),
+            memory: None,
             prefs: Default::default(),
             preferences_loaded: false,
             appearance: None,
@@ -329,6 +333,10 @@ impl Lens {
 
     fn receive(&mut self, event: Event) {
         match event {
+            Event::VirtualMemory(result) => {
+                self.pending = false;
+                self.memory = Some(result);
+            }
             Event::Migration(message) => self.notice = message,
             Event::Admin(reply) => {
                 self.pending = false;

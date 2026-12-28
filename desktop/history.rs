@@ -1,5 +1,5 @@
 use crate::{
-    Lens, Work,
+    Lens, Tab, Work,
     maintenance::SnapshotList,
     theme::{self, Palette},
     zh::*,
@@ -67,15 +67,19 @@ pub(super) fn delta(value: Option<i128>, u: &Unit) -> String {
         },
     )
 }
+fn signed(bytes: &Option<String>) -> Option<i128> {
+    bytes.as_deref()?.parse().ok()
+}
 fn change_label(row: &Change, u: &Unit) -> (Option<i128>, String) {
-    let n = row.delta_bytes.as_ref().and_then(|v| v.parse().ok());
+    let n = signed(&row.delta_bytes);
     let label = match row.state {
+        _ if n.is_some() => delta(n, u),
         "only_after" => "仅后次可见".into(),
         "only_before" => "仅前次可见".into(),
         "different_basis" => "口径不同".into(),
         "missing_size" => "大小缺失".into(),
         "ambiguous" => "名称不唯一".into(),
-        _ => delta(n, u),
+        _ => "--".into(),
     };
     (n, label)
 }
@@ -130,6 +134,12 @@ impl History {
         self.reset_result();
     }
     pub fn accept(&mut self, r: Comparison) {
+        if self.group < 2
+            && self.term.trim().is_empty()
+            && let Some(volume) = signed(&r.volume_delta_bytes)
+        {
+            self.group = u8::from(volume < 0);
+        }
         // 复用原版的序列化字段，覆盖计数在共享后端中是私有的。
         let data = serde_json::to_value(&r.coverage).unwrap_or_default();
         self.coverage = [
@@ -151,21 +161,52 @@ impl History {
         .join("     ·     ");
         self.result = Some(r);
         self.show_group();
+        if self.rows.is_empty() && !self.term.trim().is_empty() {
+            let current = self.group;
+            for group in 0..=4 {
+                if group == current {
+                    continue;
+                }
+                self.group = group;
+                self.show_group();
+                if !self.rows.is_empty() {
+                    return;
+                }
+            }
+            self.group = current;
+        }
     }
-    fn roots(&self) -> &[Change] {
-        let Some(r) = &self.result else { return &[] };
-        match self.group {
+    fn show_group(&mut self) {
+        let Some(r) = &self.result else { return };
+        let group = match self.group {
             0 => &r.directory_growth,
             1 => &r.directory_decline,
             2 => &r.visible_once,
             3 => &r.software_growth,
             _ => &r.software_decline,
+        };
+        let mut roots: Vec<_> = group.iter().collect();
+        if self.group < 3
+            && let Some(files) = &r.root_files
+        {
+            // 先合并再排行，避免根目录直属文件另占一个视图或被目录的前 50 项遮住。
+            roots.extend(files.iter().filter(|file| {
+                let delta = signed(&file.delta_bytes).unwrap_or_default();
+                match self.group {
+                    0 => delta > 0,
+                    1 => delta < 0,
+                    _ => delta == 0 || file.state != "compared",
+                }
+            }));
+            if self.group < 2 {
+                roots.sort_by_cached_key(|row| {
+                    std::cmp::Reverse(signed(&row.delta_bytes).unwrap_or_default().unsigned_abs())
+                });
+                roots.truncate(50);
+            }
         }
-    }
-    fn show_group(&mut self) {
-        self.rows = self
-            .roots()
-            .iter()
+        self.rows = roots
+            .into_iter()
             .cloned()
             .map(|change| HistoryRow {
                 change,
@@ -256,6 +297,7 @@ impl Lens {
         let u = &self.prefs.unit;
         let mut run = false;
         let mut toggle = None;
+        let mut diagnostics = false;
         ui.column().fill().bg(p.canvas).p(20).gap(12).children(|ui| {
             ui.row().w_fill().gap(12).children(|ui| {
                 ui.heading("历史快照对比");
@@ -268,7 +310,7 @@ impl Lens {
                     let input = ui
                         .text_input(&mut h.term)
                         .icon(cpui::IconName::Search)
-                        .placeholder("搜索目录路径或软件名称")
+                        .placeholder("搜索路径或软件名称")
                         .max_length(120)
                         .w((w * 0.24).max(180.))
                         .disabled(self.pending)
@@ -332,7 +374,7 @@ impl Lens {
                     .children(|ui| {
                         ui.row().gap(8).children(|ui| {
                             ui.spinner();
-                            ui.text("正在核对目录和软件归属…").muted();
+                            ui.text("正在核对占用变化…").muted();
                         });
                         ui.skeleton().h(18);
                         ui.skeleton().h(18).w(360);
@@ -346,10 +388,11 @@ impl Lens {
                 return;
             };
             let a = h.snapshots.iter().find(|s| s.id == h.before).unwrap();
-            let used = |s: &Snapshot| s.volume_used_bytes.as_ref()?.parse::<i128>().ok();
-            let volume = used(b).zip(used(a)).map(|(b, a)| b - a);
-            let net_num = r.directory_net_bytes.as_ref().and_then(|n| n.parse::<i128>().ok());
             let cnt_diff = i64::from(b.count) - i64::from(a.count);
+            let mut group = h.group;
+            let directory_net = signed(&r.directory_net_bytes);
+            let file_net = signed(&r.root_file_net_bytes);
+            let listed = directory_net.zip(file_net).map(|(d, f)| d + f);
             let kpi_color = |sign: i128| {
                 if sign > 0 {
                     p.danger.1
@@ -360,42 +403,48 @@ impl Lens {
                 }
             };
             ui.row().w_fill().gap(12).children(|ui| {
-                for (label, value, color) in [
-                    ("磁盘已用变化", delta(volume, u), kpi_color(volume.unwrap_or(0))),
-                    ("可比目录净变化", delta(net_num, u), kpi_color(net_num.unwrap_or(0))),
-                    ("目录数量变化", format!("{cnt_diff:+}"), kpi_color(i128::from(cnt_diff))),
+                for (label, value, hint) in [
+                    ("磁盘已用变化", signed(&r.volume_delta_bytes), "两次整盘采集时的磁盘已用空间之差"),
+                    if file_net.is_some() {
+                        ("清单净变化", listed, "按可比目录和驱动器直属文件汇总，子项不重复计算")
+                    } else {
+                        ("可比目录净变化", directory_net, "文件清单或大小信息不完整，仅显示可比目录的变化")
+                    },
+                    ("差额", signed(&r.unexplained_bytes), "磁盘已用变化减去清单净变化。索引更新延迟、索引范围和实际分配空间都可能影响结果"),
                 ] {
                     ui.column()
                         .w_fill()
-                        .p(16)
+                        .p(if w < 960. { 10 } else { 16 })
                         .rounded(10)
                         .bordered()
                         .shadow_sm()
                         .bg(p.card)
                         .gap(6)
                         .children(|ui| {
-                            ui.text(label).text_sm().muted();
-                            ui.text(value)
-                                .text_size(22)
+                            ui.text(label).text_sm().muted().tooltip(hint);
+                            let text = delta(value, u);
+                            ui.text(&text)
+                                .w_fill().truncate().tooltip(hint)
+                                .text_size(if w < 960. || text.len() > 13 { 16 } else { 22 })
                                 .font_semibold()
                                 .tabular_nums(true)
-                                .text_color(color);
+                                .text_color(kpi_color(value.unwrap_or(0)));
                         });
                 }
             });
-            ui.text(&h.coverage).text_sm().muted();
-            let mut group = h.group;
+            let coverage = format!("目录数量变化 {cnt_diff:+}     ·     {}", h.coverage);
+            ui.text(&coverage).w_fill().truncate().tooltip(&coverage).text_sm().muted();
             ui.row().w_fill().gap(8).children(|ui| {
                 ui.segmented(&mut group).children(|g| {
-                    g.item(0, "目录增长");
-                    g.item(1, "目录减少");
-                    g.item(2, "仅一次可见");
+                    g.item(0, "占用增长");
+                    g.item(1, "占用减少");
+                    g.item(2, "待核对");
                     g.item(3, "软件增长");
                     g.item(4, "软件减少");
                 });
                 ui.spacer();
                 ui.checkbox(&mut h.trend, "卷趋势");
-                if h.group != 2 {
+                if group != 2 {
                     ui.checkbox(&mut h.map, "矩形图");
                 }
             });
@@ -414,18 +463,19 @@ impl Lens {
                 h.show_group();
             }
             if h.map && h.group != 2 {
-                let roots = h.roots();
-                let items: Vec<_> = roots.iter().map(|v| {
+                let roots: Vec<_> = h.rows.iter().enumerate().filter(|(_, row)| row.depth == 0).collect();
+                let items: Vec<_> = roots.iter().map(|(_, row)| {
+                    let v = &row.change;
                     let (n, label) = change_label(v, u);
                     (v.name.as_str(), n.unwrap_or(0).unsigned_abs() as f64, label)
                 }).collect();
                 if let Some(i) = crate::charts::treemap(ui, &items)
-                    && !self.pending && roots[i].is_directory()
-                    && let Some(index) = h.rows.iter().position(|r| r.depth == 0 && r.change.key == roots[i].key)
+                    && !self.pending && h.group < 2
                 {
+                    let (index, row) = roots[i];
                     h.map = false;
                     h.reveal = Some(index);
-                    if !h.open(index) {
+                    if row.change.is_directory() && !h.open(index) {
                         toggle = Some(index);
                     }
                 }
@@ -445,7 +495,7 @@ impl Lens {
                 .children(|ui| {
                     let name_width = ui.row().w_fill().px(6).gap(10).children(|ui| {
                         let name_width = ui.row().w_fill().children(|ui| {
-                            ui.text(if h.group < 3 { "目录路径" } else { "软件名称" }).text_sm().muted();
+                            ui.text(if h.group < 3 { "路径" } else { "软件名称" }).text_sm().muted();
                             ui.available_width()
                         });
                         for label in ["基准占用", "对比占用", "变化"] {
@@ -473,6 +523,7 @@ impl Lens {
                                 let expanded = h.open(i);
                                 let loading = h.loading == Some(i);
                                 let can_toggle = row.is_directory() && !item.empty && !self.pending;
+                                let pagefile = row.system_file == Some("虚拟内存");
                                 let bg = if i % 2 == 1 { p.grid_alt } else { p.card };
                                 ui.row()
                                     .fill()
@@ -500,11 +551,16 @@ impl Lens {
                                             } else {
                                                 crate::icons::software(ui, &row.name, 18.);
                                             }
-                                            let text = ui.text(&row.name).w_fill().truncate();
-                                            if can_toggle {
-                                                text.when(expanded, |s| s.font_medium());
-                                            } else {
-                                                text.selectable();
+                                            ui.text(&row.name).w_fill().truncate()
+                                                .when(can_toggle && expanded, |s| s.font_medium())
+                                                .when(!can_toggle && !pagefile, |s| s.selectable());
+                                            if let Some(label) = row.system_file {
+                                                if pagefile {
+                                                    diagnostics |= ui.button("虚拟内存检测").small().ghost()
+                                                        .disabled(self.pending).tooltip("查看本机当前分页文件和调整建议").clicked();
+                                                } else {
+                                                    theme::pill(ui, label, p.system);
+                                                }
                                             }
                                             if item.empty {
                                                 ui.text("无可显示的子项变化").text_sm().muted();
@@ -512,36 +568,35 @@ impl Lens {
                                             clicked
                                         });
                                         ui.tooltip(&name, &row.name);
-                                        if can_toggle && name.hovered() {
+                                        if (can_toggle || pagefile) && name.hovered() {
                                             ui.set_cursor(cpui::CursorIcon::Pointer);
                                         }
+                                        if pagefile && name.clicked() { diagnostics = true; }
                                         if can_toggle && (clicked || name.clicked()) {
                                             toggle = Some(i);
                                         }
                                         ui.row().w(width).justify_end().children(|ui| {
-                                            ui.text(amount(row.before_bytes.as_deref(), u))
+                                            ui.text(if row.state == "only_after" {
+                                                "未收录".into()
+                                            } else { amount(row.before_bytes.as_deref(), u) })
                                                 .tabular_nums(true)
                                                 .muted();
                                         });
                                         ui.row().w(width).justify_end().children(|ui| {
-                                            ui.text(amount(row.after_bytes.as_deref(), u))
+                                            ui.text(if row.state == "only_before" {
+                                                "未收录".into()
+                                            } else { amount(row.after_bytes.as_deref(), u) })
                                                 .tabular_nums(true);
                                         });
                                         let (n, label) = change_label(row, u);
                                         ui.row().w(width).justify_end().children(|ui| {
-                                            if row.state != "compared" {
-                                                theme::pill(ui, label, p.neutral);
-                                            } else {
+                                            if let Some(n) = n {
                                                 ui.text(label)
                                                     .font_semibold()
                                                     .tabular_nums(true)
-                                                    .text_color(if n.is_some_and(|v| v > 0) {
-                                                        p.danger.1
-                                                    } else if n.is_some_and(|v| v < 0) {
-                                                        p.safe.1
-                                                    } else {
-                                                        t.muted_foreground
-                                                    });
+                                                    .text_color(kpi_color(n));
+                                            } else {
+                                                theme::pill(ui, label, p.neutral);
                                             }
                                         });
                                     });
@@ -553,14 +608,18 @@ impl Lens {
                     }
                 });
             ui.text(if h.group >= 3 {
-                "每组最多显示 50 项。搜索只筛选排行，净变化按可比目录去重计算。"
+                "每组最多显示 50 项。搜索只筛选排行，不影响合计。"
+            } else if h.group == 2 {
+                "仅一次收录可能源于索引范围变化。大小缺失或名称不唯一时，无法确定变化量。"
             } else if h.missing_files {
                 "快照缺少完整文件清单，只能对比子目录。父目录已包含子目录占用。"
             } else {
-                "点击目录展开变化明细。每组最多显示 50 个顶层目录，父目录已包含子项占用。仅一次可见可能源于索引变化。"
+                "点击目录展开明细。每组显示变化最大的 50 项，父目录已包含子项。未收录也可能源于索引范围变化。"
             }).text_sm().muted();
         });
-        if run && !self.pending {
+        if diagnostics && !self.pending {
+            self.navigate(Tab::Diagnostics);
+        } else if run && !self.pending {
             self.compare();
         } else if let Some(i) = toggle {
             self.toggle_history(i);

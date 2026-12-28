@@ -416,7 +416,7 @@ pub(super) fn attach(conn: &Connection, id: i64) -> Result<String> {
 }
 
 // Only read queries use these connection-local views. Writes name the target schema explicitly.
-pub(super) fn bind(conn: &Connection, id: i64) -> Result<String> {
+pub(crate) fn bind(conn: &Connection, id: i64) -> Result<String> {
     let schema = attach(conn, id)?;
     if schema == "main" {
         if conn

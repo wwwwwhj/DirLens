@@ -1794,11 +1794,14 @@ fn check_rollup_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 pub fn logical_drives() -> Vec<DriveInfo> {
+    drive_roots().map(|scope| drive_info(&scope)).collect()
+}
+
+pub(crate) fn drive_roots() -> impl Iterator<Item = String> {
     let mask = unsafe { GetLogicalDrives() };
     (b'A'..=b'Z')
-        .filter(|letter| mask & (1 << (letter - b'A')) != 0)
-        .map(|letter| drive_info(&format!("{}:\\", char::from(letter))))
-        .collect()
+        .filter(move |letter| mask & (1 << (letter - b'A')) != 0)
+        .map(|letter| format!("{}:\\", char::from(letter)))
 }
 
 fn volume_id_from(scope: &str, root: &[u16], drive_type: u32, serial: u32) -> String {

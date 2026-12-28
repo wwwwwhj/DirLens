@@ -33,7 +33,11 @@ pub struct Coverage {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
+    pub volume_delta_bytes: Option<String>,
     pub directory_net_bytes: Option<String>,
+    pub root_file_net_bytes: Option<String>,
+    pub unexplained_bytes: Option<String>,
+    pub root_files: Option<Vec<Change>>,
     pub directory_growth: Vec<Change>,
     pub directory_decline: Vec<Change>,
     pub visible_once: Vec<Change>,
@@ -51,6 +55,8 @@ pub struct Change {
     pub after_bytes: Option<String>,
     pub delta_bytes: Option<String>,
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_file: Option<&'static str>,
     #[serde(skip)]
     directory: Option<DirectoryPair>,
 }
@@ -83,6 +89,7 @@ impl Change {
             key,
             name,
             directory: None,
+            system_file: None,
             before_bytes: before.map(|n| n.to_string()),
             after_bytes: after.map(|n| n.to_string()),
             delta_bytes: before
@@ -481,6 +488,7 @@ fn search_with_cache(
                 name_search,
                 hit.coverage.clone(),
                 hit.net,
+                (&old, &new),
             );
         }
         *last = None;
@@ -652,6 +660,7 @@ fn search_with_cache(
         name_search,
         coverage.clone(),
         net,
+        (&old, &new),
     )?;
     if let Some(last) = cache {
         *last = Some(Changes {
@@ -672,13 +681,40 @@ fn ranked(
     name_search: &str,
     coverage: Coverage,
     net: Option<i128>,
+    (old, new): (&Snapshot, &Snapshot),
 ) -> Result<Comparison> {
     let (software_growth, software_decline) = software.finish(name_search);
+    let directory_growth = rank_directories(conn, growth)?;
+    let directory_decline = rank_directories(conn, decline)?;
+    let visible_once = rank_directories(conn, once)?;
+    let used = |s: &Snapshot| s.volume_used_bytes.as_ref()?.parse::<u64>().ok();
+    let volume = used(new)
+        .zip(used(old))
+        .map(|(b, a)| i128::from(b) - i128::from(a));
+    let (mut files, complete) = child_changes(conn, old, new, None)?;
+    // 先汇总完整清单，再筛选显示。无法确定大小或名称冲突时不推算差额。
+    let root_net = complete.then_some(&files).and_then(|rows| {
+        rows.iter().try_fold(0i128, |sum, row| {
+            Some(sum + row.delta_bytes.as_ref()?.parse::<i128>().ok()?)
+        })
+    });
+    let unexplained = volume.zip(net).zip(root_net).map(|((v, d), f)| v - d - f);
+    if !name_search.is_empty() {
+        let term = name_search.replace('/', "\\");
+        files.retain(|row| {
+            row.name.to_lowercase().contains(&term)
+                || row.system_file.is_some_and(|label| label.contains(&term))
+        });
+    }
     Ok(Comparison {
+        volume_delta_bytes: volume.map(|bytes| bytes.to_string()),
         directory_net_bytes: net.map(|bytes| bytes.to_string()),
-        directory_growth: rank_directories(conn, growth)?,
-        directory_decline: rank_directories(conn, decline)?,
-        visible_once: rank_directories(conn, once)?,
+        root_file_net_bytes: root_net.map(|bytes| bytes.to_string()),
+        unexplained_bytes: unexplained.map(|bytes| bytes.to_string()),
+        root_files: complete.then_some(files),
+        directory_growth,
+        directory_decline,
+        visible_once,
         software_growth,
         software_decline,
         coverage,
@@ -691,6 +727,24 @@ pub fn breakdown(
     after: SnapshotRef,
     mut parent: Change,
 ) -> Result<Breakdown> {
+    let (old, new) = checked_pair(conn, before, after)?;
+    if !parent.is_directory() {
+        return Err(Error::new("node_missing", "请选择可对比的目录"));
+    }
+    let (rows, files_complete) = child_changes(conn, &old, &new, Some(&mut parent))?;
+    Ok(Breakdown {
+        parent,
+        rows,
+        files_complete,
+    })
+}
+
+fn child_changes(
+    conn: &Connection,
+    old: &Snapshot,
+    new: &Snapshot,
+    mut parent: Option<&mut Change>,
+) -> Result<(Vec<Change>, bool)> {
     struct Child {
         node: Option<i64>,
         bytes: Option<u64>,
@@ -703,33 +757,43 @@ pub fn breakdown(
         ambiguous: bool,
     }
 
-    let (old, new) = checked_pair(conn, before, after)?;
-    let nodes = parent
-        .directory
-        .ok_or_else(|| Error::new("node_missing", "请选择可对比的目录"))?;
     let files_complete = db::has_files(conn, old.id)? && db::has_files(conn, new.id)?;
-    let parent_id = nodes.after.or(nodes.before).expect("directory has a node");
-    let mut sql =
-        "SELECT id,name,CASE WHEN size_state<>'partial' THEN bytes END,size_state='indexed'
-                   FROM directory WHERE snapshot=?1 AND parent_id=?2"
-            .to_owned();
-    if files_complete {
+    if parent.is_none() && !files_complete {
+        return Ok((Vec::new(), false));
+    }
+    let nodes = parent.as_ref().and_then(|p| p.directory);
+    let parent_id = nodes.and_then(|v| v.after.or(v.before)).unwrap_or_default();
+    let mut sql = String::new();
+    if nodes.is_some() {
         sql.push_str(
-            " UNION ALL SELECT NULL,name,bytes,1 FROM file WHERE snapshot=?1 AND parent_id=?2",
+            "SELECT id,name,CASE WHEN size_state<>'partial' THEN bytes END,size_state='indexed'
+                   FROM directory WHERE snapshot=?1 AND parent_id=?2",
         );
     }
+    if files_complete {
+        if nodes.is_some() {
+            sql.push_str(" UNION ALL ");
+        }
+        sql.push_str("SELECT NULL,name,bytes,1 FROM file WHERE snapshot=?1 AND parent_id IS ?2");
+    }
     let mut children = BTreeMap::<(bool, String), Pair>::new();
-    for (side, (snapshot, node)) in [(old.id, nodes.before), (new.id, nodes.after)]
-        .into_iter()
-        .enumerate()
-    {
-        let Some(node) = node else { continue };
-        // native 校验节点归属并绑定对应快照，避免拿当前磁盘的文件解释历史变化。
-        parent.name = decode(&db::native(conn, snapshot, node)?)
-            .to_string_lossy()
-            .into_owned();
+    for (side, snapshot) in [old.id, new.id].into_iter().enumerate() {
+        let node = if let (Some(nodes), Some(parent)) = (nodes, parent.as_mut()) {
+            let Some(node) = [nodes.before, nodes.after][side] else {
+                continue;
+            };
+            // native 校验节点归属并绑定对应快照，避免拿当前磁盘的文件解释历史变化。
+            parent.name = decode(&db::native(conn, snapshot, node)?)
+                .to_string_lossy()
+                .into_owned();
+            Some(node)
+        } else {
+            // 独立快照的 file 视图必须逐份绑定，pair 只合并 directory。
+            db::files::bind(conn, snapshot)?;
+            None
+        };
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([snapshot, node])?;
+        let mut rows = stmt.query((snapshot, node))?;
         while let Some(row) = rows.next()? {
             let child = Child {
                 node: row.get(0)?,
@@ -770,7 +834,21 @@ pub fn breakdown(
             after.filter(|_| !pair.ambiguous).map(u128::from),
             state,
         );
-        if directory && !pair.ambiguous {
+        if parent.is_none() {
+            change.name.insert_str(0, &old.scope);
+            change.system_file = match key.as_str() {
+                "pagefile.sys" => Some("虚拟内存"),
+                "swapfile.sys" => Some("系统交换文件"),
+                "hiberfil.sys" => Some("系统休眠文件"),
+                _ => None,
+            };
+            // 单次可见只说明清单差异，不代表磁盘上真的创建或删除了文件。
+            match state {
+                "only_before" => change.delta_bytes = before.map(|n| (-i128::from(n)).to_string()),
+                "only_after" => change.delta_bytes = change.after_bytes.clone(),
+                _ => {}
+            }
+        } else if directory && !pair.ambiguous {
             change.directory = Some(DirectoryPair {
                 before: a.as_ref().and_then(|v| v.node),
                 after: b.as_ref().and_then(|v| v.node),
@@ -779,11 +857,10 @@ pub fn breakdown(
         changes.push((magnitude, change));
     }
     changes.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-    Ok(Breakdown {
-        parent,
-        rows: changes.into_iter().map(|(_, row)| row).collect(),
+    Ok((
+        changes.into_iter().map(|(_, row)| row).collect(),
         files_complete,
-    })
+    ))
 }
 
 #[cfg(test)]

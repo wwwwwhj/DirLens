@@ -272,7 +272,7 @@ fn volume_is_ntfs_or_refs(path: &Path) -> Result<bool> {
     Ok(name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"))
 }
 
-fn drive_free_bytes(path: &Path) -> Result<u64> {
+pub(crate) fn drive_free_bytes(path: &Path) -> Result<u64> {
     let Some(root) = drive_root(path) else {
         return Err(Error::new("storage_path", "请选择带本机盘符的目录"));
     };

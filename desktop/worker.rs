@@ -36,6 +36,7 @@ pub enum Work {
     PathTrend(String),
     Map(Option<i64>),
     Diagnose,
+    VirtualMemory,
     Probe,
     Client(crate::client::Request),
     Insights,
@@ -63,6 +64,7 @@ pub struct Inspection {
 pub enum Event {
     Purposes(Vec<(Purpose, u32)>),
     Migration(String),
+    VirtualMemory(windows::core::Result<dir_lens::diagnostics::VirtualMemory>),
     Admin(crate::admin::Reply),
     Projects(Vec<db::ProjectUsage>),
     Residue(crate::analysis::Report),
@@ -250,6 +252,9 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     )?)
                 }
                 Work::Diagnose => connection(true),
+                Work::VirtualMemory => {
+                    Event::VirtualMemory(dir_lens::diagnostics::virtual_memory())
+                }
                 Work::Probe => Event::Probe(svc.provider()),
                 Work::Client(request) => Event::Client(crate::client::handle(&svc, request, |n| {
                     notify(Event::ClientProgress(n));

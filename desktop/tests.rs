@@ -137,6 +137,58 @@ fn window_preferences_survive_restart_and_preserve_manual_size() {
 }
 
 #[test]
+fn virtual_memory_guidance_refreshes_without_snapshot() {
+    use dir_lens::diagnostics::{PageFile, Policy, Pressure, SystemDrive};
+
+    let temp = TestDir::new("memory");
+    let mut app = Lens::new(temp.0.clone(), true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    app.provider = None;
+    assert!(app.snap.is_none());
+    let generation = app.tree_gen;
+    app.navigate(Tab::Diagnostics);
+    step(&mut app, None, "");
+    let report = app.memory.as_ref().unwrap().as_ref().unwrap();
+    assert!(report.physical > 0 && report.commit_limit > 0);
+    for file in &report.files {
+        assert!(!file.path.is_empty() && file.used <= file.allocated && file.used <= file.peak);
+    }
+    dpi(&mut app, 1400, 880, 1., "memory");
+    // 用合成读数验证告急时的处理步骤，不改本机分页配置。
+    let report = app.memory.as_mut().unwrap().as_mut().unwrap();
+    let free = Some(35 << 20);
+    let allocated = 13 << 30;
+    report.files = vec![PageFile {
+        path: r"C:\pagefile.sys".into(),
+        allocated,
+        used: 3 << 30,
+        peak: 11 << 30,
+        drive_free: free,
+    }];
+    report.system = Some(SystemDrive {
+        root: r"C:\".into(),
+        free,
+        allocated,
+        policy: Policy::Automatic,
+        alternative: Some((r"E:\".into(), 170 << 30)),
+    });
+    report.physical = 32 << 30;
+    report.committed = 35 << 30;
+    report.commit_peak = 39 << 30;
+    report.commit_limit = 45 << 30;
+    assert_eq!(report.system.as_ref().unwrap().pressure(), Pressure::Critical);
+    dpi(&mut app, 1200, 880, 1., "memory-critical");
+    app.prefs.unit = dir_lens::settings::Unit::B;
+    dpi_dark(&mut app, 760, 580, 1., "memory-small");
+    app.navigate(Tab::Diagnostics);
+    assert!(app.pending && app.memory.is_none());
+    step(&mut app, None, "");
+    assert!(matches!(app.memory, Some(Ok(_))));
+    assert!(app.tab == Tab::Diagnostics && app.tree_gen == generation);
+}
+
+#[test]
 fn mixed_pages_annotation_and_cancel() {
     let temp = TestDir::new("desktop-fixture");
     let home = temp.0.clone();
@@ -811,6 +863,15 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
                         });
                     }
                 }
+                if n == 0 {
+                    files.push(db::StoredFile {
+                        parent_id: None,
+                        name: "pagefile.sys".into(),
+                        bytes: Some(12 * gib),
+                        modified: None,
+                        attrs: None,
+                    });
+                }
                 db::insert_files(conn, id, &files, true)?;
                 db::finish(conn, id, "complete")
             })
@@ -925,6 +986,18 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     assert_eq!(app.history.rows.len(), roots + 1);
     assert!(!app.history.open(0) && app.history.open(1));
     assert_eq!(app.history.rows[2].change.delta_bytes, Some((6 * gib).to_string()));
+
+    // 汇总时分别核算，展示时文件和目录按变化量一起排序。
+    let result = app.history.result.as_ref().unwrap();
+    assert_eq!(result.volume_delta_bytes, Some((18 * gib).to_string()));
+    assert_eq!(result.root_file_net_bytes, Some((-12 * gib).to_string()));
+    assert_eq!(result.unexplained_bytes, Some((14 * gib).to_string()));
+    click_at(&mut ctx, &mut surface, &mut app, (135., 301.));
+    assert_eq!(app.history.rows.len(), 3);
+    assert_eq!(app.history.rows[1].change.name, r"C:\pagefile.sys");
+    click_at(&mut ctx, &mut surface, &mut app, (120., 438.));
+    assert!(app.tab == Tab::Diagnostics);
+    step(&mut app, None, "");
 }
 
 fn sample_rule() -> dir_lens::settings::CustomRule {

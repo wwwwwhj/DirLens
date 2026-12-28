@@ -65,7 +65,9 @@ Returns `{ snapshotId, scope, projects: [{ path, node, count, incomplete, bytes 
 ```powershell
 dir-lens-cli growth --drive C:\ [--search <term>] --json
 ```
-Compares the two most recent complete same-volume snapshots. Returns `{ before, after, comparison: { directoryNetBytes, directoryGrowth, directoryDecline, visibleOnce, softwareGrowth, softwareDecline, coverage } }`.
+Compares the two most recent complete same-volume snapshots. Returns `{ before, after, comparison: { volumeDeltaBytes, directoryNetBytes, rootFileNetBytes, unexplainedBytes, rootFiles, directoryGrowth, directoryDecline, visibleOnce, softwareGrowth, softwareDecline, coverage } }`.
+
+Check `rootFiles` for changes such as `pagefile.sys`. Entries include the full path in `name` and an optional `systemFile` label. A file visible only once contributes its signed listed size. A change in index coverage can also explain one-sided visibility. If either manifest is incomplete, `rootFiles` and its net are null. The residual subtracts the directory and root-file nets from the volume delta and is null if any input is unknown. Search filters rows only.
 
 ### `residue`
 ```powershell

@@ -107,9 +107,10 @@ impl Lens {
                     (Tab::Space, "空间分析"),
                     (Tab::Software, "软件占用"),
                     (Tab::History, "历史对比"),
+                    (Tab::Diagnostics, "系统检测"),
                 ];
                 ui.row().disabled(locked).ml(4).children(|ui| {
-                    if w < 940. {
+                    if w < 1020. {
                         ui.select(&mut tab, &items).w(128);
                     } else {
                         ui.with_theme(theme::navigation(t), |ui| {
@@ -127,7 +128,9 @@ impl Lens {
                     .iter()
                     .map(|d| (d.scope.clone(), format!("{}:  {}", d.letter, d.label)))
                     .collect();
-                if !options.is_empty()
+                let diagnostics = self.tab == Tab::Diagnostics;
+                if !diagnostics
+                    && !options.is_empty()
                     && ui
                         .select(&mut self.scope, &options)
                         .w(if w > 1180. { 150 } else { 96 })
@@ -137,19 +140,30 @@ impl Lens {
                     self.notice.clear();
                     self.refresh(None);
                 }
-                if ui
-                    .button("重新检测")
-                    .icon(Icon::Refresh)
-                    .icon_only()
-                    .ghost()
-                    .tooltip("检测 Everything 与驱动器")
-                    .disabled(locked)
-                    .clicked()
+                if !diagnostics
+                    && ui
+                        .button("重新检测")
+                        .icon(Icon::Refresh)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("检测 Everything 与驱动器")
+                        .disabled(locked)
+                        .clicked()
                 {
                     self.notice.clear();
                     self.refresh(None);
                 }
-                if let Some(j) = &self.job {
+                if diagnostics {
+                    if ui
+                        .button("重新检测")
+                        .icon(Icon::Refresh)
+                        .primary()
+                        .disabled(locked)
+                        .clicked()
+                    {
+                        self.navigate(Tab::Diagnostics);
+                    }
+                } else if let Some(j) = &self.job {
                     if ui
                         .button("取消任务")
                         .danger()
@@ -918,6 +932,7 @@ impl Lens {
                         Tab::Space => self.space_view(ui, w),
                         Tab::History => self.history_view(ui, w),
                         Tab::Software => self.catalog_view(ui, w),
+                        Tab::Diagnostics => self.diagnostics_view(ui),
                         Tab::Tree => unreachable!(),
                     });
                 }
@@ -952,7 +967,9 @@ impl Lens {
                 .text_size(12)
                 .text_color(t.muted_foreground)
                 .children(|ui| {
-                    if let Some(pr) = &self.provider {
+                    if self.admin.section.is_none() && self.tab == Tab::Diagnostics {
+                        ui.text("Windows 本机数据 · 只读检测");
+                    } else if let Some(pr) = &self.provider {
                         let ready = self.ready();
                         ui.row().gap(6).children(|ui| {
                             theme::swatch(ui, if ready { t.success } else { t.danger }, 7.);

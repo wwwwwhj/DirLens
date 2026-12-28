@@ -5959,6 +5959,18 @@ mod tests {
                 modified: None,
                 attrs: None,
             }])?;
+            let root_file = |name: &str, bytes| StoredFile {
+                parent_id: None,
+                name: name.into(),
+                bytes: Some(bytes),
+                modified: None,
+                attrs: None,
+            };
+            if expected == old {
+                stage.append_files(&[root_file("Pagefile.sys", 120), root_file("old.bin", 8)])?;
+            } else {
+                stage.append_files(&[root_file("pagefile.sys", 10), root_file("new.bin", 3)])?;
+            }
             stage.mark_files_complete(true);
             assert_eq!(stage.append(batch(&[r"C:\keep", r"C:\late"])?)?, 0);
             assert_eq!(snapshot(conn, id)?.count, 1);
@@ -6035,11 +6047,12 @@ mod tests {
             id: s.id,
             revision: s.revision,
         };
-        crate::growth::compare(
+        let legacy = crate::growth::compare(
             &reader,
             reference(&snapshot(&reader, old)?),
             reference(&current),
         )?;
+        assert!(legacy.root_files.is_none() && legacy.root_file_net_bytes.is_none());
         drop(reader);
 
         // 文件间比较必须保留两个快照的节点，重新识别和标注仍从管理库校验代次。
@@ -6065,9 +6078,22 @@ mod tests {
         let latest = snapshot(&conn, second)?;
         assert!(node(&conn, id, keep.id)?.saved.unwrap().needs_confirmation);
         let comparison = crate::growth::compare(&conn, reference(&earlier), reference(&latest))?;
+        let root = comparison.root_files.as_ref().unwrap();
+        assert_eq!(root.len(), 3);
+        assert_eq!(root[0].name, r"C:\pagefile.sys");
+        assert_eq!(root[0].system_file, Some("虚拟内存"));
+        assert_eq!(root[0].delta_bytes.as_deref(), Some("-110"));
+        assert_eq!(root[1].state, "only_before");
+        assert_eq!(root[2].state, "only_after");
+        assert_eq!(comparison.root_file_net_bytes.as_deref(), Some("-115"));
+        assert!(comparison.unexplained_bytes.is_none());
         let mut history = crate::growth::HistorySearch::new(&home.0);
-        for term in ["no match", "", "KEEP", "c:/keep"] {
+        for term in ["no match", "", "KEEP", "c:/keep", "C:/PAGEFILE", "虚拟内存"] {
             let cached = history.search(reference(&earlier), reference(&latest), term)?;
+            assert_eq!(cached.root_file_net_bytes, comparison.root_file_net_bytes);
+            if matches!(term, "C:/PAGEFILE" | "虚拟内存") {
+                assert_eq!(cached.root_files.as_ref().unwrap().len(), 1);
+            }
             let fresh = crate::growth::search_changes(
                 &conn,
                 reference(&earlier),

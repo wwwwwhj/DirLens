@@ -133,6 +133,10 @@ impl Lens {
                 self.send(Work::Software)
             }
             Tab::Space if self.current() => self.space_request(false),
+            Tab::Diagnostics => {
+                self.memory = None;
+                self.send(Work::VirtualMemory);
+            }
             Tab::History if !self.history.manage && self.history.result.is_none() => self.compare(),
             _ => {}
         }
