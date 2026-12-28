@@ -126,6 +126,10 @@ DirLens 读取 [Everything](https://www.voidtools.com/) 已有的文件索引，
 | [SQLite](https://www.sqlite.org/) · [rusqlite](https://github.com/rusqlite/rusqlite) | 本地快照存储与查询 |
 | [Serde](https://serde.rs/) · [serde_json](https://github.com/serde-rs/json) | CLI 分析结果的 JSON 序列化 |
 
+## 致谢
+
+感谢 **[LINUX DO 社区](https://linux.do/)** 为开发者提供交流与分享的平台。
+
 ## 许可证
 
 DirLens 采用 [MIT 许可证](LICENSE)。第三方组件及其许可见[第三方开源声明](THIRD_PARTY_NOTICES.txt)。
