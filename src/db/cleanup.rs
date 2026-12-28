@@ -1,0 +1,249 @@
+use super::{directories_by_ids, files};
+use crate::{inspect, model::*, rules::Rules};
+use rusqlite::{Connection, params};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+pub struct CleanupScan {
+    pub candidates: Vec<Directory>,
+    pub protected: Vec<Directory>,
+}
+
+// 部分精确缓存规则只匹配目录本身，子目录会重新继承更上层的应用保护。
+// 只接受已核对的上层规则，独立保护、自定义规则和名称推断均不可穿透。
+fn inherited_context(at: &Attribution, parent: &str) -> bool {
+    at.purpose == Purpose::Unknown
+        && at.classification.system_scope == SystemScope::ThirdParty
+        && at.classification.deletability == Deletability::DoNotDelete
+        && at.conflicts.is_empty()
+        && at
+            .evidence
+            .first()
+            .is_some_and(|e| e.kind == "rule" && e.scope == parent)
+        && at
+            .evidence
+            .iter()
+            .skip(1)
+            .all(|e| e.kind == "path_software")
+}
+
+fn app_context(at: &Attribution) -> Option<&'static str> {
+    let rule = at.evidence.first()?;
+    if rule.kind != "rule"
+        || !at.conflicts.is_empty()
+        || at.evidence.iter().any(|e| e.kind == "custom_rule")
+    {
+        return None;
+    }
+    match rule.scope.as_str() {
+        "LocalAppData/JetBrains/*/index" | "LocalAppData/JetBrains/*/log" => {
+            Some("LocalAppData/JetBrains")
+        }
+        "LocalAppData/Microsoft/Edge/User Data/*/Code Cache" => {
+            Some("LocalAppData/Microsoft/Edge/User Data")
+        }
+        "LocalAppData/Google/Chrome/User Data/*/Code Cache" => {
+            Some("LocalAppData/Google/Chrome/User Data")
+        }
+        "RoamingAppData/Code/Cache" => Some("RoamingAppData/Code"),
+        "RoamingAppData/Antigravity/Cache" => Some("RoamingAppData/Antigravity"),
+        _ => None,
+    }
+}
+
+// 这两个路径的用途由文件布局推断，索引不完整或混入其他文件时不统计整棵目录。
+fn matches_files(
+    conn: &Connection,
+    id: i64,
+    node: i64,
+    hint: &Attribution,
+    special: u32,
+) -> Result<bool> {
+    let dumps = match hint.evidence.first().map(|e| e.scope.as_str()) {
+        Some("ProgramData/NVIDIA/Streamline/Client-Win64-Shipping") => true,
+        Some("ProgramData/Lenovo/LeAppStore/cicada") => false,
+        _ => return Ok(true),
+    };
+    if !super::has_files(conn, id)? {
+        return Ok(false);
+    }
+    let root = super::decode(&super::native(conn, id, node)?);
+    let (total, files) = super::subtree_files(conn, id, &root, 4096)?;
+    if total == 0 || total as usize != files.len() {
+        return Ok(false);
+    }
+    Ok(files.iter().all(|f| {
+        if f.bytes.is_none() || f.attributes.is_some_and(|a| a & special != 0) {
+            return false;
+        }
+        let Some(name) = f.path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        if dumps {
+            let Some(parent) = f
+                .path
+                .parent()
+                .and_then(|p| p.strip_prefix(&root).ok())
+                .and_then(Path::to_str)
+            else {
+                return false;
+            };
+            parent.len() == 10
+                && parent.bytes().all(|c| c.is_ascii_digit())
+                && name
+                    .strip_prefix("sl-sha-")
+                    .and_then(|s| s.strip_suffix(".dmp"))
+                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        } else {
+            f.path.parent() == Some(root.as_path())
+                && name
+                    .strip_suffix(".exe")
+                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        }
+    }))
+}
+
+/// 读取全量候选，不受洞察摘要每组只保留前 25 项的限制。
+pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<CleanupScan> {
+    let schema = files::bind(conn, id)?;
+    let names = serde_json::to_string(&Rules::scan_names()?)
+        .map_err(|e| Error::new("rules", e.to_string()))?;
+    let special = inspect::ATTR_REPARSE_POINT
+        | inspect::ATTR_OFFLINE
+        | inspect::ATTR_RECALL_ON_OPEN
+        | inspect::ATTR_RECALL_ON_DATA_ACCESS;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id,search,deletability,attrs FROM {schema}.directory
+         WHERE snapshot=?1 AND (deletability='do_not_delete' OR attrs & ?2 <> 0
+           OR (system_scope<>'system_core' AND (bytes IS NULL OR bytes>0 OR size_state='partial')
+             AND ((deletability IN ('deletable','conditional_delete','official_tool_only')
+               AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                    OR purpose IN ('dependency_store','build_output')))
+               OR (deletability='unknown' AND lower(name) IN (SELECT value FROM json_each(?3))))))"
+    ))?;
+    let mut rows = stmt.query(params![id, special, names])?;
+    let mut protected = Vec::new();
+    let mut links = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut hints = HashMap::new();
+    let references = rules.protected_scan_paths();
+    let mut reference_ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut path: String = row.get(1)?;
+        let policy: String = row.get(2)?;
+        let attrs: Option<u32> = row.get(3)?;
+        let special_path = attrs.is_some_and(|bits| bits & special != 0);
+        let node: i64 = row.get(0)?;
+        if special_path {
+            links.insert(path.clone());
+        } else if policy == "do_not_delete" && references.contains_key(&path) {
+            reference_ids.push(node);
+        }
+        // 路径末尾补分隔符，避免 Cache-old 排在 Cache 与它的子目录之间。
+        path.push('\\');
+        if special_path || policy == "do_not_delete" {
+            protected.push((path, node));
+            continue;
+        }
+        if policy == "unknown" {
+            let Some(hint) = rules.scan_hint(Path::new(&path), attrs) else {
+                continue;
+            };
+            hints.insert(node, hint);
+        }
+        candidates.push((path, node));
+    }
+    protected.sort_unstable();
+    candidates.sort_unstable();
+    let mut ids = Vec::new();
+    let mut covered = None::<String>;
+    for (path, node) in candidates {
+        if covered
+            .as_ref()
+            .is_some_and(|parent| path.starts_with(parent))
+        {
+            continue;
+        }
+        // 保护项会排除包含它的父候选。链接和云占位还必须排除入口下的所有路径。
+        if under_link(&path, &links) {
+            continue;
+        }
+        let next = protected.partition_point(|(p, _)| p < &path);
+        let descendants = &protected[next..];
+        if descendants
+            .first()
+            .is_some_and(|(p, _)| p.starts_with(&path))
+        {
+            let current = rules.explain(Path::new(&path), None);
+            let Some(context) = app_context(&current) else {
+                continue;
+            };
+            let stored = directories_by_ids(conn, id, &[node])?;
+            if stored.first().and_then(|d| app_context(&d.attribution)) != Some(context) {
+                continue;
+            }
+            let children: Vec<_> = descendants
+                .iter()
+                .take_while(|(p, _)| p.starts_with(&path))
+                .map(|(_, id)| *id)
+                .collect();
+            let items = directories_by_ids(conn, id, &children)?;
+            if items.len() != children.len()
+                || items.iter().any(|d| {
+                    d.attributes.is_some_and(|a| a & special != 0)
+                        || !inherited_context(&d.attribution, context)
+                        || !inherited_context(
+                            &rules.explain(Path::new(&d.path), d.attributes),
+                            context,
+                        )
+                })
+            {
+                continue;
+            }
+        }
+        if let Some(hint) = hints.get(&node)
+            && !matches_files(conn, id, node, hint, special)?
+        {
+            continue;
+        }
+        covered = Some(path);
+        ids.push(node);
+    }
+    // 旧快照可能还没有新增路径的用途说明，只在本次报告中补充。
+    let mut rows = directories_by_ids(conn, id, &ids)?;
+    for row in &mut rows {
+        if let Some(at) = hints.remove(&row.id) {
+            row.attribution = at;
+        }
+    }
+    let mut protected = directories_by_ids(conn, id, &reference_ids)?;
+    protected.retain_mut(|d| {
+        let path = d.path.to_lowercase();
+        let Some(label) = references.get(&path) else {
+            return false;
+        };
+        if under_link(&path, &links)
+            || d.bytes.as_deref() == Some("0")
+            || d.attribution.classification.deletability != Deletability::DoNotDelete
+        {
+            return false;
+        }
+        let c = &mut d.attribution.classification;
+        c.summary = format!("{label}。{}", c.summary);
+        c.precondition = Some("受保护，仅用于核对占用，不计入清理候选。".into());
+        true
+    });
+    Ok(CleanupScan {
+        candidates: rows,
+        protected,
+    })
+}
+
+fn under_link(path: &str, links: &HashSet<String>) -> bool {
+    Path::new(path)
+        .ancestors()
+        .any(|p| links.contains(p.to_string_lossy().as_ref()))
+}

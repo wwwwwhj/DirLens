@@ -868,6 +868,16 @@ impl Service {
         })
     }
 
+    pub fn cleanup_candidates(&self, snapshot_id: i64) -> Result<db::CleanupScan> {
+        let info = self.db.call(move |conn| db::snapshot(conn, snapshot_id))?;
+        info.require_current()?;
+        if !self.fixture {
+            verify_volume(&info)?;
+        }
+        let rules = self.rules(&self.catalog()?)?;
+        self.db.read(move |conn| db::cleanup_candidates(conn, snapshot_id, &rules))
+    }
+
     pub fn storage_insights(&self, snapshot_id: i64) -> Result<crate::insights::StorageInsights> {
         self.storage_report(snapshot_id, false)
     }

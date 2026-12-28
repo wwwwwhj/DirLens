@@ -16,6 +16,8 @@ use std::{
 };
 
 mod capture;
+mod cleanup;
+pub use cleanup::{CleanupScan, cleanup_candidates};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -3376,6 +3378,98 @@ mod size_tests {
         .unwrap();
         insert(&mut conn, id, prepared).unwrap();
         (home, conn, id)
+    }
+
+    #[test]
+    fn cleanup_scan_keeps_exact_hints_and_excludes_overlaps_and_links() {
+        let (_home, mut conn, id) = populate("cleanup", &[]);
+        let mut catalog = crate::software::Catalog::default();
+        catalog.roots.insert("Windows".into(), r"C:\Windows".into());
+        catalog.roots.insert("LocalAppData".into(), r"C:\Local".into());
+        catalog.roots.insert("RoamingAppData".into(), r"C:\Roaming".into());
+        catalog.roots.insert("ProgramData".into(), r"C:\Shared".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let mut paths = vec![
+            r"C:\Roaming\Tencent\xwechat\log".to_owned(),
+            r"C:\Roaming\Tencent\xwechat\log\log".to_owned(),
+            r"C:\Roaming\Tencent\xwechat\radium\web\profiles\a\IndexedDB".to_owned(),
+            r"C:\Local\Unknown\Cache".to_owned(),
+            r"C:\Local\Blocked\EBWebView\Default\Cache".to_owned(),
+            r"C:\Local\Blocked\EBWebView\Default\Cache\.git".to_owned(),
+            r"C:\Local\Linked".to_owned(),
+            r"C:\Local\Linked\EBWebView\Default\Cache".to_owned(),
+            r"C:\Local\NVIDIA\DXCache".to_owned(),
+            r"C:\Local\NVIDIA\DXCache\Nested".to_owned(),
+            r"C:\Shared\Lenovo\devicecenter\logs".to_owned(),
+            r"C:\Shared\Lenovo\Other\logs".to_owned(),
+            r"C:\Local\JetBrains\IDE\index".to_owned(),
+            r"C:\Local\JetBrains\IDE\index\segments".to_owned(),
+            r"C:\Local\JetBrains\IDE\log".to_owned(),
+            r"C:\Local\JetBrains\IDE\log\.git".to_owned(),
+            r"C:\Local\JetBrains\Other\index".to_owned(),
+            r"C:\Local\JetBrains\Other\index\cloud".to_owned(),
+            r"C:\Recovery\Customizations".to_owned(),
+            r"C:\Windows\assembly\NativeImages_v4.0.30319_64".to_owned(),
+            r"C:\Shared\Lenovo\LeAppStore\cicada".to_owned(),
+            r"C:\Roaming\QQ\tmp\full".to_owned(),
+            r"C:\Roaming\webcast_mate\WatchDog".to_owned(),
+            r"C:\Local\WeGame\WeGameMiniLoader(55555)\log".to_owned(),
+            r"C:\Local\WeGame\WeGameMiniLoader(55555)\tiny_dl\log".to_owned(),
+            r"C:\Local\WeGame\WeGameMiniLoader(55555)\tiny_dl\downloads".to_owned(),
+            r"C:\Shared\Lenovo\devicecenter\extends\cefcache\Cache".to_owned(),
+            r"C:\Shared\Lenovo\devicecenter\extends\cefcache\Network".to_owned(),
+            r"C:\Roaming\Tencent\WeMail\Cache".to_owned(),
+        ];
+        paths.extend((0..30).map(|i| format!(r"C:\Local\App{i}\EBWebView\Default\Cache")));
+        let rows = paths.into_iter().map(|path| NativeRow {
+            attributes: match path.as_str() {
+                r"C:\Local\Linked" => Some(crate::inspect::ATTR_REPARSE_POINT),
+                r"C:\Local\JetBrains\Other\index\cloud" => Some(crate::inspect::ATTR_OFFLINE),
+                _ => None,
+            },
+            path: path.into(),
+            bytes: Some(100),
+            modified: None,
+        }).collect();
+        insert(&mut conn, id, prepare(r"C:\", rows, &rules, &[]).unwrap()).unwrap();
+        // 模拟旧快照里有独立分类的嵌套缓存，以及尚未识别用途的日志。
+        conn.execute(
+            "UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete'
+             WHERE name='Nested'", [],
+        ).unwrap();
+        conn.execute(
+            "UPDATE directory SET attribution=(SELECT attribution FROM directory WHERE name='Linked')
+             WHERE name='logs'", [],
+        ).unwrap();
+        let scan = cleanup_candidates(&conn, id, &rules).unwrap();
+        assert_eq!(scan.protected.len(), 2);
+        assert!(scan.protected.iter().all(|d| d.attribution.classification.deletability == Deletability::DoNotDelete));
+        let scan = scan.candidates;
+        assert_eq!(scan.len(), 39);
+        assert_eq!(scan.iter().filter(|d| d.path.contains(r"\WeGame\")).count(), 2);
+        assert!(scan.iter().any(|d| d.name == "WatchDog" && d.attribution.purpose == Purpose::Log));
+        assert!(scan.iter().any(|d| d.path.ends_with(r"\extends\cefcache\Cache")));
+        assert!(!scan.iter().any(|d| d.path.contains(r"\WeMail\") || matches!(d.name.as_str(), "Network" | "downloads")));
+        assert!(scan.iter().any(|d| d.path == r"C:\Local\JetBrains\IDE\index"));
+        assert!(scan.iter().any(|d| d.name == "full" && d.attribution.purpose == Purpose::Temporary));
+        assert!(!scan.iter().any(|d| d.name == "cicada"));
+        let old = scan.iter().find(|d| d.name == "logs").unwrap();
+        assert_eq!(old.path, r"C:\Shared\Lenovo\devicecenter\logs");
+        assert_eq!(old.attribution.purpose, Purpose::Log);
+        assert_eq!(scan.iter().filter(|d| d.path.starts_with(r"C:\Local\App")).count(), 30);
+        let log = scan.iter().find(|d| d.path == r"C:\Roaming\Tencent\xwechat\log").unwrap();
+        assert_eq!(log.attribution.classification.deletability, Deletability::Unknown);
+        assert!(scan.iter().any(|d| d.name == "DXCache"));
+        let installer = find_directory(&conn, id, r"C:\Shared\Lenovo\LeAppStore\cicada").unwrap();
+        let file = |name: &str| StoredFile {
+            parent_id: Some(installer.id), name: name.into(), bytes: Some(100), modified: None, attrs: Some(32),
+        };
+        insert_files(&mut conn, id, &[file("0123456789abcdef0123456789abcdef.exe")], true).unwrap();
+        let includes_package = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap()
+            .candidates.iter().any(|d| d.id == installer.id);
+        assert!(includes_package(&conn));
+        insert_files(&mut conn, id, &[file("user.txt")], true).unwrap();
+        assert!(!includes_package(&conn));
     }
 
     #[test]

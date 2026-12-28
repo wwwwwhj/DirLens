@@ -105,12 +105,13 @@ impl Lens {
                 let items = [
                     (Tab::Tree, "目录树"),
                     (Tab::Space, "空间分析"),
+                    (Tab::Cleanup, "垃圾清理"),
                     (Tab::Software, "软件占用"),
                     (Tab::History, "历史对比"),
                     (Tab::Diagnostics, "系统检测"),
                 ];
                 ui.row().disabled(locked).ml(4).children(|ui| {
-                    if w < 1020. {
+                    if w < 1100. {
                         ui.select(&mut tab, &items).w(128);
                     } else {
                         ui.with_theme(theme::navigation(t), |ui| {
@@ -930,6 +931,7 @@ impl Lens {
                 } else {
                     ui.key(self.tab as u8, |ui| match self.tab {
                         Tab::Space => self.space_view(ui, w),
+                        Tab::Cleanup => self.cleanup_view(ui, w),
                         Tab::History => self.history_view(ui, w),
                         Tab::Software => self.catalog_view(ui, w),
                         Tab::Diagnostics => self.diagnostics_view(ui),

@@ -30,6 +30,8 @@ pub struct BuiltinRuleView {
     file: bool,
     #[serde(default)]
     windows_cleanup: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scan_only: bool,
     owner: Option<String>,
     purpose: Purpose,
     strategy: Strategy,
@@ -154,6 +156,14 @@ fn validate_builtin() -> Result<RuleFile> {
                         || p.contains(['\\', '/', ':', '*', '?', '\0']))
             })
             || (rule.mode == Mode::Wildcard && !rule.parts.iter().any(|p| p == "*"))
+            || (rule.scan_only
+                && (rule.mode != Mode::ExplainSubtree
+                    || rule.strategy != Strategy::ExplainOnly
+                    || !matches!(
+                        rule.purpose,
+                        Purpose::Cache | Purpose::Log | Purpose::Temporary | Purpose::InstallerRecovery
+                    )
+                    || rule.parts.last().is_none_or(|p| p == "*")))
             || (rule.mode == Mode::ReparsePoint
                 && (rule.file
                     || rule.parts.is_empty()
@@ -486,12 +496,45 @@ impl Rules {
     }
 
     pub fn explain(&self, path: &Path, attributes: Option<u32>) -> Attribution {
-        self.classify(path, attributes, false)
+        self.classify(path, attributes, false).0
     }
     pub fn explain_file(&self, path: &Path, attributes: Option<u32>) -> Attribution {
-        self.classify(path, attributes, true)
+        self.classify(path, attributes, true).0
     }
-    fn classify(&self, path: &Path, attributes: Option<u32>, file: bool) -> Attribution {
+    pub(crate) fn protected_scan_paths(&self) -> HashMap<String, &'static str> {
+        // 这些位置也会出现在磁盘工具的结果页，仅展示实际占用，不能作为清理候选。
+        let roots = &self.catalog.roots;
+        let mut paths = HashMap::new();
+        for (root, relative, label) in [
+            ("Windows", r"assembly\NativeImages_v4.0.30319_32", ".NET Framework 32 位原生映像"),
+            ("Windows", r"assembly\NativeImages_v4.0.30319_64", ".NET Framework 64 位原生映像"),
+            ("ProgramFilesX86", r"Common Files\VMware\InstallerCache", "VMware 安装修复包"),
+            ("Downloads", "", "个人下载目录"),
+        ] {
+            if let Some(base) = roots.get(root) {
+                let path = base.join(relative);
+                paths.insert(path.to_string_lossy().trim_end_matches('\\').to_lowercase(), label);
+            }
+        }
+        if let Some(root) = roots.get("Windows").and_then(|w| w.parent()) {
+            let path = root.join(r"Recovery\Customizations");
+            paths.insert(path.to_string_lossy().to_lowercase(), "Windows 一键还原定制包");
+        }
+        paths
+    }
+    pub(crate) fn scan_names() -> Result<HashSet<String>> {
+        Ok(parse_rules()?
+            .rules
+            .iter()
+            .filter(|r| r.scan_only)
+            .filter_map(|r| r.parts.last().map(|p| p.to_lowercase()))
+            .collect())
+    }
+    pub(crate) fn scan_hint(&self, path: &Path, attributes: Option<u32>) -> Option<Attribution> {
+        let (at, matched) = self.classify(path, attributes, false);
+        matched.then_some(at)
+    }
+    fn classify(&self, path: &Path, attributes: Option<u32>, file: bool) -> (Attribution, bool) {
         let parts: Vec<_> = path
             .components()
             .map(|component| {
@@ -918,7 +961,12 @@ impl Rules {
             out.classification.summary =
                 format!("{relation} {name}。{}", out.classification.summary);
         }
-        out
+        // 子目录可以继承用途说明，扫描边界只取规则本身，且不能覆盖用户规则。
+        let scan_only = explicit
+            && subject.is_some_and(|r| r.scan_only)
+            && matches.custom.is_none()
+            && out.strategy == Strategy::ExplainOnly;
+        (out, scan_only)
     }
 
     fn infer_owner(

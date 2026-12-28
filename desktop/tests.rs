@@ -1335,6 +1335,38 @@ fn categories_rules_and_dpi() {
     assert_eq!(report.regret_tiers[1].id, "tier4_silent_hogs");
     click(&mut app, (139., 244.));
     dpi_dark(&mut app, 760, 580, 1., "locations-other");
+    click(&mut app, (322., 27.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Cleanup);
+    let scan = app.analysis.cleanup.as_ref().unwrap();
+    assert_eq!(scan.count, apps.len() + entries.len());
+    assert_eq!(scan.bytes, 163_190_000_000);
+    assert_eq!(scan.missing, 0);
+    let recovery = dir_lens::model::Directory {
+        id: 1,
+        name: "Customizations".into(),
+        path: r"C:\Recovery\Customizations".into(),
+        bytes: Some("3385111270".into()),
+        size_state: "indexed",
+        attribution: rules.explain(std::path::Path::new(r"C:\Recovery\Customizations"), None),
+        path_evidence: false,
+        parent_id: None,
+        parent_bytes: None,
+        attributes: None,
+        modified: None,
+        has_children: false,
+    };
+    let protected_only = crate::cleanup::Report::from(dir_lens::db::CleanupScan {
+        candidates: Vec::new(),
+        protected: vec![recovery],
+    });
+    assert_eq!((protected_only.count, protected_only.bytes, protected_only.missing), (0, 0, 0));
+    dpi(&mut app, 1400, 880, 1., "cleanup");
+    dpi_dark(&mut app, 760, 580, 1., "cleanup-small");
+    click(&mut app, (1318., 360.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Tree);
+    assert_eq!(app.tree.entry().unwrap().path, r"C:\示例应用\Visual Studio Code");
     app.navigate(Tab::Software);
     click(&mut app, (199., 91.));
     assert!(app.analysis.software_mode == catalog::Mode::Changes);

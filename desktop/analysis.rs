@@ -15,6 +15,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub struct Analysis {
+    pub cleanup: Option<crate::cleanup::Report>,
     pub purposes: Option<Vec<(Purpose, u32)>>,
     pub software: Option<Box<catalog::CatalogView>>,
     pub software_mode: catalog::Mode,
@@ -133,6 +134,9 @@ impl Lens {
                 self.send(Work::Software)
             }
             Tab::Space if self.current() => self.space_request(false),
+            Tab::Cleanup if self.current() && self.analysis.cleanup.is_none() => {
+                self.send(Work::Cleanup)
+            }
             Tab::Diagnostics => {
                 self.memory = None;
                 self.send(Work::VirtualMemory);

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "ruleVersion": "2026.12.24.8",
+  "ruleVersion": "2026.12.28.3",
   "platform": "windows",
   "rules": [
     {
@@ -6955,6 +6955,7 @@
     },
     {
       "id": "detail-it-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "iTransfar",
@@ -7227,6 +7228,7 @@
     },
     {
       "id": "detail-it-holmeslogs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "iTransfar",
@@ -7499,6 +7501,7 @@
     },
     {
       "id": "detail-dt-holmeslogs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "DingTalk",
@@ -8516,6 +8519,7 @@
     },
     {
       "id": "detail-wv-web-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8539,6 +8543,7 @@
     },
     {
       "id": "detail-wv-web-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8562,6 +8567,7 @@
     },
     {
       "id": "detail-wv-web-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8699,6 +8705,7 @@
     },
     {
       "id": "detail-wv-subweb-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8723,6 +8730,7 @@
     },
     {
       "id": "detail-wv-subweb-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8747,6 +8755,7 @@
     },
     {
       "id": "detail-wv-subweb-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8889,6 +8898,7 @@
     },
     {
       "id": "detail-wv-subweb-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -8912,6 +8922,7 @@
     },
     {
       "id": "detail-rw-web-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "*",
@@ -8935,6 +8946,7 @@
     },
     {
       "id": "detail-rw-web-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "*",
@@ -8958,6 +8970,7 @@
     },
     {
       "id": "detail-rw-web-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "*",
@@ -9094,6 +9107,7 @@
     },
     {
       "id": "detail-rw-web-component-crx-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "*",
@@ -9139,6 +9153,7 @@
     },
     {
       "id": "detail-pkg-web-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -9164,6 +9179,7 @@
     },
     {
       "id": "detail-pkg-web-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -9189,6 +9205,7 @@
     },
     {
       "id": "detail-pkg-web-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -9412,6 +9429,7 @@
     },
     {
       "id": "detail-pkg-web-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -9485,6 +9503,7 @@
     },
     {
       "id": "detail-bweb-web-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "BambuStudio",
@@ -9510,6 +9529,7 @@
     },
     {
       "id": "detail-bweb-web-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "BambuStudio",
@@ -9535,6 +9555,7 @@
     },
     {
       "id": "detail-bweb-web-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "BambuStudio",
@@ -9683,6 +9704,7 @@
     },
     {
       "id": "detail-bweb-web-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "BambuStudio",
@@ -9730,6 +9752,7 @@
     },
     {
       "id": "detail-op-web-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "OfficePLUS",
@@ -9755,6 +9778,7 @@
     },
     {
       "id": "detail-op-web-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "OfficePLUS",
@@ -9780,6 +9804,7 @@
     },
     {
       "id": "detail-op-web-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "OfficePLUS",
@@ -9953,6 +9978,7 @@
     },
     {
       "id": "detail-op-web-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "OfficePLUS",
@@ -9977,6 +10003,7 @@
     },
     {
       "id": "detail-il-profile-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "iTransfar_133",
@@ -9999,6 +10026,7 @@
     },
     {
       "id": "detail-il-profile-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "iTransfar_133",
@@ -10130,6 +10158,7 @@
     },
     {
       "id": "detail-il-profile-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "iTransfar_133",
@@ -10174,6 +10203,7 @@
     },
     {
       "id": "detail-dl-profile-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "DingTalk_133",
@@ -10196,6 +10226,7 @@
     },
     {
       "id": "detail-dl-profile-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "DingTalk_133",
@@ -10327,6 +10358,7 @@
     },
     {
       "id": "detail-dl-profile-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "DingTalk_133",
@@ -10371,6 +10403,7 @@
     },
     {
       "id": "detail-post-partition-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Postman",
@@ -10394,6 +10427,7 @@
     },
     {
       "id": "detail-post-partition-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Postman",
@@ -10417,6 +10451,7 @@
     },
     {
       "id": "detail-post-partition-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Postman",
@@ -10555,6 +10590,7 @@
     },
     {
       "id": "detail-ag-partition-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Antigravity",
@@ -10578,6 +10614,7 @@
     },
     {
       "id": "detail-ag-partition-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Antigravity",
@@ -10601,6 +10638,7 @@
     },
     {
       "id": "detail-ag-partition-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Antigravity",
@@ -10853,6 +10891,7 @@
     },
     {
       "id": "detail-quark-profile-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Quark",
@@ -10875,6 +10914,7 @@
     },
     {
       "id": "detail-lenovo-device-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Lenovo",
@@ -10967,6 +11007,7 @@
     },
     {
       "id": "detail-lenovo-store-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Lenovo",
@@ -10990,6 +11031,7 @@
     },
     {
       "id": "detail-lenovo-store-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Lenovo",
@@ -11059,6 +11101,7 @@
     },
     {
       "id": "detail-yuque-web-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "yuque-desktop",
@@ -11080,6 +11123,7 @@
     },
     {
       "id": "detail-yuque-web-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "yuque-desktop",
@@ -11101,6 +11145,7 @@
     },
     {
       "id": "detail-yuque-web-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "yuque-desktop",
@@ -11185,6 +11230,7 @@
     },
     {
       "id": "detail-bd-web-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "baidunetdisk",
@@ -11206,6 +11252,7 @@
     },
     {
       "id": "detail-bd-web-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "baidunetdisk",
@@ -12082,6 +12129,7 @@
     },
     {
       "id": "detail-ps-adobe-photoshop-2021-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Adobe",
@@ -12125,6 +12173,7 @@
     },
     {
       "id": "detail-atrust-ssl-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Sangfor",
@@ -12486,6 +12535,7 @@
     },
     {
       "id": "detail-code-crashpad-reports",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Code",
@@ -13210,6 +13260,7 @@
     },
     {
       "id": "apps-g-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Google",
@@ -13548,6 +13599,7 @@
     },
     {
       "id": "apps-l-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Microsoft",
@@ -13640,6 +13692,7 @@
     },
     {
       "id": "apps-g-extensions-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Google",
@@ -14456,6 +14509,7 @@
     },
     {
       "id": "apps-d-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -14477,6 +14531,7 @@
     },
     {
       "id": "apps-d-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -14582,6 +14637,7 @@
     },
     {
       "id": "apps-d-partitions-vscode-browser-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -14605,6 +14661,7 @@
     },
     {
       "id": "apps-d-partitions-vscode-browser-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -14628,6 +14685,7 @@
     },
     {
       "id": "apps-d-partitions-vscode-browser-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -14720,6 +14778,7 @@
     },
     {
       "id": "apps-w-default-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -14744,6 +14803,7 @@
     },
     {
       "id": "apps-w-default-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -14768,6 +14828,7 @@
     },
     {
       "id": "apps-w-default-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -14864,6 +14925,7 @@
     },
     {
       "id": "apps-w-default-storage-ext-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -14892,6 +14954,7 @@
     },
     {
       "id": "apps-w-default-storage-ext-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -14920,6 +14983,7 @@
     },
     {
       "id": "apps-w-default-storage-ext-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -15060,6 +15124,7 @@
     },
     {
       "id": "apps-i-16-0-wef-webview2-ebwebview-default-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Microsoft",
@@ -15089,6 +15154,7 @@
     },
     {
       "id": "apps-i-16-0-wef-webview2-ebwebview-default-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Microsoft",
@@ -15118,6 +15184,7 @@
     },
     {
       "id": "apps-i-16-0-wef-webview2-ebwebview-default-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Microsoft",
@@ -15263,6 +15330,7 @@
     },
     {
       "id": "apps-t-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15284,6 +15352,7 @@
     },
     {
       "id": "apps-t-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15305,6 +15374,7 @@
     },
     {
       "id": "apps-t-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15389,6 +15459,7 @@
     },
     {
       "id": "apps-t-partitions-cans-session-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15412,6 +15483,7 @@
     },
     {
       "id": "apps-t-partitions-cans-session-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15435,6 +15507,7 @@
     },
     {
       "id": "apps-t-partitions-cans-session-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -15831,6 +15904,7 @@
     },
     {
       "id": "apps-p-v11-metadata-full-filtered",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -16842,6 +16916,7 @@
     },
     {
       "id": "apps-w-weapplog",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "微信开发者工具",
@@ -17867,6 +17942,7 @@
     },
     {
       "id": "deep-j-compile-server",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -17889,6 +17965,7 @@
     },
     {
       "id": "deep-j-database-log",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -17911,6 +17988,7 @@
     },
     {
       "id": "deep-j-python-stubs",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -17933,6 +18011,7 @@
     },
     {
       "id": "deep-j-python-packages",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -17955,6 +18034,7 @@
     },
     {
       "id": "deep-j-plugins-imagecache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -18069,6 +18149,7 @@
     },
     {
       "id": "deep-d-logs",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -19139,6 +19220,7 @@
     },
     {
       "id": "deep-c-local-codex-logs",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19432,6 +19514,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19513,6 +19596,7 @@
     },
     {
       "id": "deep-c-local-ebwebview-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19641,6 +19725,7 @@
     },
     {
       "id": "deep-c-roaming-codex-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19666,6 +19751,7 @@
     },
     {
       "id": "deep-c-roaming-codex-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19766,6 +19852,7 @@
     },
     {
       "id": "deep-c-roaming-codex-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19791,6 +19878,7 @@
     },
     {
       "id": "deep-c-roaming-codex-partitions-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19818,6 +19906,7 @@
     },
     {
       "id": "deep-c-roaming-codex-partitions-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19926,6 +20015,7 @@
     },
     {
       "id": "deep-c-roaming-codex-partitions-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19953,6 +20043,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -19981,6 +20072,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -20093,6 +20185,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -20177,6 +20270,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-partitions-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -20207,6 +20301,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-partitions-code-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -20327,6 +20422,7 @@
     },
     {
       "id": "deep-c-roaming-codex-web-codex-default-partitions-gpucache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Packages",
@@ -20447,6 +20543,7 @@
     },
     {
       "id": "deep-w-radium-web-profiles-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -20473,6 +20570,7 @@
     },
     {
       "id": "deep-w-radium-web-profiles-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -20577,6 +20675,7 @@
     },
     {
       "id": "deep-w-radium-web-profiles-gpucache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -20681,6 +20780,7 @@
     },
     {
       "id": "deep-p-data-win-i386-cef-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Kingsoft",
@@ -20709,6 +20809,7 @@
     },
     {
       "id": "deep-p-data-win-i386-cef-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Kingsoft",
@@ -20849,6 +20950,7 @@
     },
     {
       "id": "deep-p-data-win-i386-cef-promebrowser-cookie-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Kingsoft",
@@ -20878,6 +20980,7 @@
     },
     {
       "id": "deep-p-data-win-i386-cef-promebrowser-cookie-code-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Kingsoft",
@@ -21126,6 +21229,7 @@
     },
     {
       "id": "appdata-l-jetbrains-toolbox-logs",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "JetBrains",
@@ -21450,6 +21554,7 @@
     },
     {
       "id": "appdata-r-tencent-xwechat-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -21516,6 +21621,7 @@
     },
     {
       "id": "appdata-r-tencent-xwechat-crashinfo",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -21735,6 +21841,7 @@
     },
     {
       "id": "appdata-r-tencent-wxwork-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Tencent",
@@ -21882,6 +21989,7 @@
     },
     {
       "id": "appdata-r-webcast-mate-watchdog",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -21903,6 +22011,7 @@
     },
     {
       "id": "appdata-r-webcast-mate-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "webcast_mate",
@@ -22050,6 +22159,7 @@
     },
     {
       "id": "appdata-l-forzahorizon4-scratch-graphicscache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "ForzaHorizon4",
@@ -22394,6 +22504,7 @@
     },
     {
       "id": "appdata-r-devin-cli-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -22416,6 +22527,7 @@
     },
     {
       "id": "appdata-r-devin-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -22656,6 +22768,7 @@
     },
     {
       "id": "appdata-r-devin-cacheddata",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -22718,6 +22831,7 @@
     },
     {
       "id": "appdata-l-pnpm-cache-v11-metadata",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -22740,6 +22854,7 @@
     },
     {
       "id": "appdata-l-pnpm-cache-v11-metadata-full",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -22762,6 +22877,7 @@
     },
     {
       "id": "appdata-l-pnpm-cache-metadata-v1-3",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -22783,6 +22899,7 @@
     },
     {
       "id": "appdata-l-pnpm-cache-metadata-full-v1-3",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -22804,6 +22921,7 @@
     },
     {
       "id": "appdata-l-pnpm-cache-metadata",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "pnpm-cache",
@@ -23126,6 +23244,7 @@
     },
     {
       "id": "appdata-l-ccache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "ccache"
@@ -23381,6 +23500,7 @@
     },
     {
       "id": "appdata-l-google-androidstudio2024-2-index",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Google",
@@ -23403,6 +23523,7 @@
     },
     {
       "id": "appdata-l-google-androidstudio2024-2-caches",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Google",
@@ -23425,6 +23546,7 @@
     },
     {
       "id": "appdata-l-google-androidstudio2024-2-log",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Google",
@@ -23657,6 +23779,7 @@
     },
     {
       "id": "appdata-l-capcut-user-data-log",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "CapCut",
@@ -23970,6 +24093,7 @@
     },
     {
       "id": "appdata-l-ebwebview-component-crx-cache",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "*",
@@ -24074,6 +24198,7 @@
     },
     {
       "id": "appdata-r-bambustudio-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "BambuStudio",
@@ -24264,6 +24389,7 @@
     },
     {
       "id": "appdata-r-devin-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Devin",
@@ -24285,6 +24411,7 @@
     },
     {
       "id": "appdata-r-baidunetdisk-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "baidunetdisk",
@@ -24306,6 +24433,7 @@
     },
     {
       "id": "appdata-r-pencil-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Pencil",
@@ -24327,6 +24455,7 @@
     },
     {
       "id": "appdata-r-openfilm-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "OpenFilm",
@@ -24348,6 +24477,7 @@
     },
     {
       "id": "appdata-r-qclaw-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "QClaw",
@@ -24391,6 +24521,7 @@
     },
     {
       "id": "appdata-r-ynote-desktop-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "ynote-desktop",
@@ -24412,6 +24543,7 @@
     },
     {
       "id": "appdata-r-w3cschool-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "W3Cschool",
@@ -24644,6 +24776,7 @@
     },
     {
       "id": "appdata-r-io-github-clash-verge-rev-clash-verge-rev-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "io.github.clash-verge-rev.clash-verge-rev",
@@ -24665,6 +24798,7 @@
     },
     {
       "id": "appdata-r-io-github-clash-verge-rev-clash-verge-rev-update-cache",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "io.github.clash-verge-rev.clash-verge-rev",
@@ -24727,6 +24861,7 @@
     },
     {
       "id": "appdata-l-openfilm-desktop-updater-pending",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "openfilm-desktop-updater",
@@ -24768,6 +24903,7 @@
     },
     {
       "id": "appdata-l-deepseek-aidsh-desktop-updater-pending",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "@deepseek-aidsh-desktop-updater",
@@ -24809,6 +24945,7 @@
     },
     {
       "id": "appdata-l-zcodedesktop-updater-pending",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "@zcodedesktop-updater",
@@ -24850,6 +24987,7 @@
     },
     {
       "id": "appdata-l-antigravity-updater-pending",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "antigravity-updater",
@@ -24931,6 +25069,7 @@
     },
     {
       "id": "appdata-b-nvidia-glcache",
+      "scanOnly": true,
       "root": "LocalLowAppData",
       "parts": [
         "NVIDIA",
@@ -25166,6 +25305,7 @@
     },
     {
       "id": "appdata-l-docker-log-vm",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Docker",
@@ -25188,6 +25328,7 @@
     },
     {
       "id": "appdata-l-docker-log-host",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Docker",
@@ -25417,6 +25558,7 @@
     },
     {
       "id": "appdata-r-wxdrive-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "WXDrive",
@@ -25438,6 +25580,7 @@
     },
     {
       "id": "appdata-r-sangfor-atrust-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Sangfor",
@@ -25460,6 +25603,7 @@
     },
     {
       "id": "appdata-l-todesk-logs",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "ToDesk",
@@ -25481,6 +25625,7 @@
     },
     {
       "id": "appdata-r-dingtalk-log",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "DingTalk",
@@ -25502,6 +25647,7 @@
     },
     {
       "id": "appdata-l-netease-cloudmusic-update",
+      "scanOnly": true,
       "root": "LocalAppData",
       "parts": [
         "Netease",
@@ -25710,6 +25856,7 @@
     },
     {
       "id": "appdata-r-yuque-desktop-logs",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "yuque-desktop",
@@ -26026,6 +26173,7 @@
     },
     {
       "id": "appdata-r-kingsoft-wps-download",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "Kingsoft",
@@ -26047,6 +26195,7 @@
     },
     {
       "id": "appdata-r-qq-tmp-full",
+      "scanOnly": true,
       "root": "RoamingAppData",
       "parts": [
         "QQ",
@@ -27623,6 +27772,7 @@
     },
     {
       "id": "home-zcode-cli-log",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".zcode",
@@ -27666,6 +27816,7 @@
     },
     {
       "id": "home-zcode-v2-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".zcode",
@@ -28306,6 +28457,7 @@
     },
     {
       "id": "home-cline-data-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".cline",
@@ -28514,6 +28666,7 @@
     },
     {
       "id": "home-theia-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".theia",
@@ -28971,6 +29124,7 @@
     },
     {
       "id": "home-cc-switch-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".cc-switch",
@@ -29054,6 +29208,7 @@
     },
     {
       "id": "home-zvec-grep-daemon-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".zvec-grep",
@@ -29573,6 +29728,7 @@
     },
     {
       "id": "home-redisinsight-v2-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".redisinsight-v2",
@@ -29696,6 +29852,7 @@
     },
     {
       "id": "home-soapuios-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".soapuios",
@@ -29837,6 +29994,7 @@
     },
     {
       "id": "home-copilot-logs",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".copilot",
@@ -30251,6 +30409,7 @@
     },
     {
       "id": "home-prettyzoo-log",
+      "scanOnly": true,
       "root": "UserProfile",
       "parts": [
         ".prettyZoo",
@@ -38067,6 +38226,196 @@
       "summary": "战网客户端日志目录。",
       "impact": "仅丢失历史战网诊断日志。",
       "precondition": "退出 Battle.net 进程后清理超过 7 天的日志。"
+    },
+    {
+      "id": "lenovo-devicecenter-logs",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "Lenovo",
+        "devicecenter",
+        "logs"
+      ],
+      "mode": "explain_subtree",
+      "owner": "联想电脑管家",
+      "purpose": "log",
+      "strategy": "explain_only",
+      "source": "https://iknow.lenovo.com.cn/detail/185078",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "utility",
+      "summary": "联想电脑管家和部分关联组件在这里记录运行情况，客服可能需要这些日志来定位问题。",
+      "impact": "丢失历史日志后，可能需要重新复现故障才能收集诊断信息。",
+      "precondition": "正在反馈故障时保留对应时段的日志。后台服务可能仍在写入。"
+    },
+    {
+      "id": "lenovo-leappstore-logs",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "Lenovo",
+        "LeAppStore",
+        "logs"
+      ],
+      "mode": "explain_subtree",
+      "owner": "联想应用商店",
+      "purpose": "log",
+      "strategy": "explain_only",
+      "source": "https://iknow.lenovo.com.cn/detail/195276",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "utility",
+      "summary": "按目录布局判断，这里可能保存联想应用商店的运行日志和轮换备份。",
+      "impact": "历史记录可能有助于排查下载、安装或更新失败的原因。",
+      "precondition": "先核对应用版本和文件用途，保留尚未解决的故障记录。"
+    },
+    {
+      "id": "nvidia-streamline-client-dumps",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "NVIDIA",
+        "Streamline",
+        "Client-Win64-Shipping"
+      ],
+      "mode": "explain_subtree",
+      "owner": "NVIDIA Streamline",
+      "purpose": "log",
+      "strategy": "explain_only",
+      "source": "https://github.com/NVIDIA-RTX/Streamline",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "driver",
+      "summary": "按本机目录和文件名判断，这里可能保存游戏运行时的 Streamline 故障转储。",
+      "impact": "转储可能包含故障现场及进程数据，排查游戏崩溃时需要保留。",
+      "precondition": "仅当文件索引完整且全部符合转储命名时列出。"
+    },
+    {
+      "id": "lenovo-leappstore-cicada",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "Lenovo",
+        "LeAppStore",
+        "cicada"
+      ],
+      "mode": "explain_subtree",
+      "owner": "联想应用商店",
+      "purpose": "installer_recovery",
+      "strategy": "explain_only",
+      "source": "https://iknow.lenovo.com.cn/detail/195276",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "utility",
+      "summary": "按本机文件名和所在位置推断，这里可能暂存联想应用商店的安装程序。",
+      "impact": "安装包可能仍在使用，缺失时可能中断安装、更新或需要重新下载。",
+      "precondition": "仅核对符合命名特征的安装包目录，不能据此判断任务已结束。"
+    },
+    {
+      "id": "lenovo-lzagent-web-cache",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "Lenovo",
+        "LZAgent",
+        "commons",
+        "cookies",
+        "Cache",
+        "Cache_Data"
+      ],
+      "mode": "explain_subtree",
+      "owner": "LegionZone",
+      "purpose": "cache",
+      "strategy": "explain_only",
+      "source": "https://iknow.lenovo.com.cn/detail/185078",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "utility",
+      "summary": "按目录结构推断，这里存放联想组件内嵌网页的网络资源缓存。",
+      "impact": "资源可能需要重新下载，影响离线访问。",
+      "precondition": "仅核对 Cache_Data，不包括相邻的登录和网站数据。"
+    },
+    {
+      "id": "wegame-miniloader-log",
+      "scanOnly": true,
+      "root": "LocalAppData",
+      "parts": [
+        "WeGame",
+        "WeGameMiniLoader(55555)",
+        "log"
+      ],
+      "mode": "explain_subtree",
+      "owner": "WeGame",
+      "purpose": "log",
+      "strategy": "explain_only",
+      "source": "https://www.wegame.com.cn/",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "game",
+      "summary": "按快照中的路径和日志扩展名判断，这里可能记录 WeGame 加载组件的运行情况。",
+      "impact": "缺失历史日志会增加排查启动故障的难度。",
+      "precondition": "启动异常或正在向客服反馈时保留日志。"
+    },
+    {
+      "id": "wegame-miniloader-download-log",
+      "scanOnly": true,
+      "root": "LocalAppData",
+      "parts": [
+        "WeGame",
+        "WeGameMiniLoader(55555)",
+        "tiny_dl",
+        "log"
+      ],
+      "mode": "explain_subtree",
+      "owner": "WeGame",
+      "purpose": "log",
+      "strategy": "explain_only",
+      "source": "https://www.wegame.com.cn/",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "game",
+      "summary": "按目录结构推断，这里保留下载组件的日志和轮换备份。",
+      "impact": "旧日志可能有助于定位下载中断、校验或更新失败的原因。",
+      "precondition": "只核对 log 子目录，保留正在排查的下载任务记录。"
+    },
+    {
+      "id": "lenovo-devicecenter-extends-cef-cache",
+      "scanOnly": true,
+      "root": "ProgramData",
+      "parts": [
+        "Lenovo",
+        "devicecenter",
+        "extends",
+        "cefcache",
+        "Cache"
+      ],
+      "mode": "explain_subtree",
+      "owner": "联想电脑管家",
+      "purpose": "cache",
+      "strategy": "explain_only",
+      "source": "https://iknow.lenovo.com.cn/detail/185078",
+      "systemScope": "third_party",
+      "junkClass": "unknown",
+      "deletability": "unknown",
+      "riskLevel": "medium",
+      "softwareCategory": "utility",
+      "summary": "按目录结构推断，这里缓存联想电脑管家扩展组件内嵌网页的资源。",
+      "impact": "缺失资源可能导致页面重新加载，离线时部分功能可能不可用。",
+      "precondition": "仅核对 Cache 目录，保留相邻的账户和网站数据。"
     }
   ]
 }

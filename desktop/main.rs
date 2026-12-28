@@ -5,6 +5,7 @@ mod analysis;
 mod browse;
 mod catalog;
 mod charts;
+mod cleanup;
 mod client;
 mod diagnostics;
 mod history;
@@ -24,6 +25,7 @@ use theme::style;
 enum Tab {
     Tree,
     Space,
+    Cleanup,
     Software,
     History,
     Diagnostics,
@@ -411,6 +413,10 @@ impl Lens {
             Event::Insights(r) => {
                 self.pending = false;
                 self.space.accept_insights(r);
+            }
+            Event::Cleanup(rows) => {
+                self.pending = false;
+                self.analysis.cleanup = Some(rows.into());
             }
             Event::Large(f) => {
                 self.pending = false;
