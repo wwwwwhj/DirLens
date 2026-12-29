@@ -143,7 +143,7 @@ impl Lens {
             }
             Tab::Space if self.current() => self.space_request(false),
             Tab::Cleanup if self.analysis.cleanup.is_none() => {
-                self.send(Work::Cleanup(None))
+                self.send(Work::Cleanup)
             }
             Tab::Diagnostics => {
                 self.memory = None;

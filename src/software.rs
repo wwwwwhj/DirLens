@@ -1,4 +1,5 @@
 use crate::model::*;
+pub(crate) mod cleanup;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -623,6 +624,13 @@ fn process_alias(stem: &str) -> Option<&'static str> {
 
 // 只返回已有软件分组的匹配标识，不保存进程列表、命令行或服务配置。
 pub fn residue_hints(ids: &std::collections::HashSet<String>) -> ResidueHints {
+    residue_hints_with_names(ids, &BTreeMap::new())
+}
+
+pub(crate) fn residue_hints_with_names(
+    ids: &std::collections::HashSet<String>,
+    executables: &BTreeMap<&str, Vec<String>>,
+) -> ResidueHints {
     use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
     let mut hints = ResidueHints::default();
     let matching = |name: &str| {
@@ -648,6 +656,9 @@ pub fn residue_hints(ids: &std::collections::HashSet<String>) -> ResidueHints {
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+            if let Some(products) = executables.get(name.as_str()) {
+                hints.processes.extend(products.iter().cloned());
+            }
             if let Some(id) = name.strip_suffix(".exe").and_then(matching) {
                 hints.processes.insert(id);
             }

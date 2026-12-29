@@ -94,6 +94,7 @@ accesskit_consumer 0.39.3                   MIT OR Apache-2.0
 accesskit_windows 0.35.3                    MIT OR Apache-2.0
 accesskit_winit 0.34.3                      Apache-2.0
 adler2 2.0.1                                0BSD OR MIT OR Apache-2.0
+aho-corasick 1.1.5                          Unlicense OR MIT
 autocfg 1.5.1                               Apache-2.0 OR MIT
 bitflags 2.13.2                             MIT OR Apache-2.0
 bytemuck 1.25.0                             Zlib OR Apache-2.0 OR MIT
@@ -143,6 +144,9 @@ quick-xml 0.42.0                            MIT
 quote 1.0.47                                MIT OR Apache-2.0
 raw-window-handle 0.6.2                     MIT OR Apache-2.0 OR Zlib
 read-fonts 0.47.0                           MIT OR Apache-2.0
+regex 1.13.2                                MIT OR Apache-2.0
+regex-automata 0.4.19                       MIT OR Apache-2.0
+regex-syntax 0.8.12                         MIT OR Apache-2.0
 rfd 0.16.0                                  MIT
 rusqlite 0.40.1                             MIT
 rustc_version 0.4.1                         MIT OR Apache-2.0
@@ -555,6 +559,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ========================================================================
+aho-corasick 1.1.5 / COPYING
 memchr 2.8.3 / COPYING
 
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -562,6 +567,7 @@ This project is dual-licensed under the Unlicense and MIT licenses.
 You may use this code under the terms of either license.
 
 ========================================================================
+aho-corasick 1.1.5 / LICENSE-MIT
 memchr 2.8.3 / LICENSE-MIT
 
 The MIT License (MIT)

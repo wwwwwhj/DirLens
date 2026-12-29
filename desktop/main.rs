@@ -249,7 +249,7 @@ impl Lens {
     fn change_drive(&mut self, scope: String, tab: Tab, path: Option<String>) {
         self.notice.clear();
         self.scope = scope;
-        // 浏览盘变化不影响已扫描的清理结果，包括本次 XML 核对项。
+        // 浏览盘变化不影响已扫描的清理结果。
         let cleanup = self.analysis.cleanup.take();
         self.refresh_root(None, path);
         self.tab = tab;
@@ -340,7 +340,7 @@ impl Lens {
             return;
         }
         let cleanup = self.tab == Tab::Cleanup && matches!(kind, Task::Inventory);
-        let scope = if cleanup { cleanup::SCOPE.to_owned() } else { self.scope.clone() };
+        let scope = if cleanup { self.cleanup_scope().to_owned() } else { self.scope.clone() };
         if matches!(kind, Task::Inventory | Task::DirectoryUpdate(_))
             && self.drafts.iter().any(|d| d.scope == scope)
         {
@@ -352,7 +352,7 @@ impl Lens {
         if !cleanup && !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
             self.tab = Tab::Tree;
         }
-        self.send(Work::Start(kind, scope));
+        self.send(Work::Start(if cleanup { Task::CleanupInventory } else { kind }, scope));
     }
 
     fn receive(&mut self, event: Event) {
@@ -435,6 +435,11 @@ impl Lens {
             Event::Insights(r) => {
                 self.pending = false;
                 self.space.accept_insights(r);
+            }
+            Event::CleanupFiles(query, result) => {
+                if let Some(report) = &mut self.analysis.cleanup {
+                    report.accept_files(query, result);
+                }
             }
             Event::Cleanup(Ok(report)) => {
                 self.pending = false;
@@ -592,7 +597,11 @@ impl Lens {
                     } else if self.tab == Tab::Cleanup && job.kind == "inventory" {
                         if job.state == "complete" {
                             self.analysis.cleanup = None;
-                            self.refresh_after_read = Some(job.kind);
+                            self.refresh_after_read = Some(if job.scope.as_ref() == Some(&self.scope) {
+                                job.kind
+                            } else {
+                                "cleanup_only"
+                            });
                         }
                     } else if job.kind != "directory_update" || job.state == "complete" {
                         self.refresh_after_read = Some(job.kind);
@@ -678,7 +687,7 @@ impl Lens {
             && self.expanding.is_empty()
             && !self.failed
         {
-            if self.tab == Tab::Cleanup && self.scope != cleanup::SCOPE {
+            if self.tab == Tab::Cleanup && self.refresh_after_read == Some("cleanup_only") {
                 self.refresh_after_read = None;
                 self.navigate(Tab::Cleanup);
             } else {

@@ -286,6 +286,12 @@ impl Service {
         save()
     }
     pub fn start(&self, scope: &str) -> Result<u32> {
+        self.start_inventory(scope, false)
+    }
+    pub fn start_cleanup_snapshot(&self, scope: &str) -> Result<u32> {
+        self.start_inventory(scope, true)
+    }
+    fn start_inventory(&self, scope: &str, cleanup: bool) -> Result<u32> {
         let scope = checked_scope(scope)?;
         let (id, cancel) = self.reserve("inventory", Some(scope.clone()))?;
         let svc = self.clone();
@@ -335,7 +341,24 @@ impl Service {
                     Ok(_) if publish_state == "cancelled" && result.is_ok() => {
                         Err(Error::new("cancelled_between_batches", "发布前已停止采集"))
                     }
-                    Ok(_) if publish_state == "complete" => {
+                    Ok(info) if publish_state == "complete" => {
+                        // 只有垃圾清理页主动采集时才核对应用设置。附加证据缺失不能使已发布的快照失效。
+                        if !svc.fixture {
+                            let peers = if cleanup {
+                                svc.cleanup_volumes().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let catalog = lock_or_recover(&svc.catalog).clone();
+                            let rules = cleanup.then(|| svc.rules(&catalog)).transpose();
+                            let _ = svc.db.write_task(move |conn| {
+                                db::write_main_cache(conn, &info, "cleanup_roots", 1, &catalog.roots);
+                                if let Some(rules) = rules? {
+                                    db::capture_cleanup_evidence(conn, &info, &rules, &peers)?;
+                                }
+                                Ok(())
+                            });
+                        }
                         svc.db.refresh_search();
                         result
                     }
@@ -868,18 +891,72 @@ impl Service {
         })
     }
 
-    pub fn cleanup_candidates(&self, snapshot_id: i64) -> Result<db::CleanupScan> {
-        self.cleanup_with_xml(snapshot_id, None)
+    fn cleanup_volumes(&self) -> Result<Vec<Snapshot>> {
+        // 只核验已有快照的盘符。未挂载、已换盘和未绑定卷的历史记录都不能参与跨盘关联。
+        let mut snapshots = Vec::new();
+        let mut scopes = HashSet::new();
+        let mut volumes = HashSet::new();
+        for info in self.db.read(db::all_snapshots)? {
+            if info.require_current().is_err()
+                || checked_scope(&info.scope).is_err()
+                || scopes.contains(&info.scope)
+                || (!self.fixture && (volumes.contains(&info.volume_id) || verify_volume(&info).is_err()))
+            {
+                continue;
+            }
+            // 来源卷也要能打开对应的快照文件，否则不能使用管理库里残留的位置证据。
+            let id = info.id;
+            match self.db.read(move |conn| db::files::bind(conn, id)) {
+                Err(e) if e.code == "snapshot_file" => continue,
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            scopes.insert(info.scope.clone());
+            volumes.insert(info.volume_id.clone());
+            snapshots.push(info);
+        }
+        snapshots.sort_by(|a, b| a.scope.cmp(&b.scope));
+        Ok(snapshots)
     }
 
-    pub fn cleanup_with_xml(&self, snapshot_id: i64, xml: Option<PathBuf>) -> Result<db::CleanupScan> {
-        let info = self.db.call(move |conn| db::snapshot(conn, snapshot_id))?;
-        info.require_current()?;
-        if !self.fixture {
-            verify_volume(&info)?;
+    pub fn cleanup_snapshots(&self) -> Result<Vec<(Snapshot, db::CleanupScan)>> {
+        let snapshots = self.cleanup_volumes()?;
+        // 每个卷使用独立读事务和附件，避免多盘超过 SQLite 附加库数量上限。
+        let mut scans = Vec::new();
+        for info in &snapshots {
+            let scan = self.scan_cleanup_volume(info, &snapshots)?;
+            scans.push((info.clone(), scan));
         }
-        let rules = self.rules(&self.catalog()?)?;
-        self.db.read(move |conn| db::cleanup_with_xml(conn, snapshot_id, &rules, xml.as_deref()))
+        Ok(scans)
+    }
+
+    pub fn cleanup_candidates(&self, snapshot_id: i64) -> Result<db::CleanupScan> {
+        let snapshots = self.cleanup_volumes()?;
+        let info = snapshots.iter().find(|s| s.id == snapshot_id)
+            .ok_or_else(|| Error::new("snapshot_stale", "当前卷快照已失效，请重新扫描。"))?;
+        self.scan_cleanup_volume(info, &snapshots)
+    }
+
+    fn scan_cleanup_volume(&self, info: &Snapshot, snapshots: &[Snapshot]) -> Result<db::CleanupScan> {
+        let snapshot_id = info.id;
+        let revision = info.revision;
+        let peers = snapshots.to_vec();
+        // 重新扫描不能触发软件清单采集。旧快照沿用启动时已经加载的位置。
+        let mut catalog = lock_or_recover(&self.catalog).clone();
+        if let Some(roots) = self.db.read(move |conn| db::read_main_cache(conn, snapshot_id, "cleanup_roots", 1))?
+            && catalog.roots != roots
+        {
+            catalog = Arc::new(Catalog { roots, ..Default::default() });
+        }
+        let rules = self.rules(&catalog)?;
+        self.db.read(move |conn| {
+            let current = db::snapshot(conn, snapshot_id)?;
+            current.require_current()?;
+            if current.revision != revision {
+                return Err(Error::new("snapshot_stale", "快照已更新，请重新扫描。"));
+            }
+            db::cleanup_with_peers(conn, snapshot_id, &rules, &peers)
+        })
     }
 
     pub fn storage_insights(&self, snapshot_id: i64) -> Result<crate::insights::StorageInsights> {

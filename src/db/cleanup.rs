@@ -1,6 +1,12 @@
 use super::{directories_by_ids, files};
+mod extended;
+pub(crate) use extended::capture_cleanup_evidence;
+const SPECIAL: u32 = inspect::ATTR_REPARSE_POINT
+    | inspect::ATTR_OFFLINE
+    | inspect::ATTR_RECALL_ON_OPEN
+    | inspect::ATTR_RECALL_ON_DATA_ACCESS;
 mod review;
-mod xml;
+mod templates;
 use crate::{inspect, model::*, rules::Rules};
 use rusqlite::{Connection, params};
 use std::{
@@ -10,13 +16,12 @@ use std::{
 
 pub struct CleanupScan {
     pub candidates: Vec<Directory>,
+    pub candidate_files: HashMap<i64, super::RollupSize>,
+    pub references: Vec<Directory>,
+    pub retained: Vec<Directory>,
+    pub retained_files: HashMap<String, Vec<(String, u64)>>,
+    pub explorer_history: bool,
     pub protected: Vec<Directory>,
-    pub files: Vec<FileEntry>,
-    pub xml: Option<XmlReview>,
-}
-
-pub struct XmlReview {
-    pub paths: usize,
     pub files: Vec<FileEntry>,
 }
 
@@ -210,22 +215,19 @@ fn matches_files(
 
 /// 读取全量候选，不受洞察摘要每组只保留前 25 项的限制。
 pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<CleanupScan> {
-    cleanup_with_xml(conn, id, rules, None)
+    cleanup_with_peers(conn, id, rules, &[])
 }
 
-pub fn cleanup_with_xml(
+pub(crate) fn cleanup_with_peers(
     conn: &Connection,
     id: i64,
     rules: &Rules,
-    xml: Option<&Path>,
+    peers: &[Snapshot],
 ) -> Result<CleanupScan> {
+    let special = SPECIAL;
     let schema = files::bind(conn, id)?;
     let names = serde_json::to_string(&Rules::scan_names()?)
         .map_err(|e| Error::new("rules", e.to_string()))?;
-    let special = inspect::ATTR_REPARSE_POINT
-        | inspect::ATTR_OFFLINE
-        | inspect::ATTR_RECALL_ON_OPEN
-        | inspect::ATTR_RECALL_ON_DATA_ACCESS;
     let mut stmt = conn.prepare(&format!(
         "SELECT id,search,deletability,attrs FROM {schema}.directory
          WHERE snapshot=?1 AND (deletability='do_not_delete' OR attrs & ?2 <> 0
@@ -330,8 +332,8 @@ pub fn cleanup_with_xml(
             row.attribution = at;
         }
     }
-    let mut protected = directories_by_ids(conn, id, &reference_ids)?;
-    protected.retain_mut(|d| {
+    let mut displayed = directories_by_ids(conn, id, &reference_ids)?;
+    displayed.retain_mut(|d| {
         let path = d.path.to_lowercase();
         let Some(label) = references.get(&path) else {
             return false;
@@ -347,13 +349,56 @@ pub fn cleanup_with_xml(
         c.precondition = Some("受保护，仅用于核对占用，不计入清理候选。".into());
         true
     });
-    let (files, xml) = review::scan(conn, id, rules, &rows, &links, special, xml)?;
-    Ok(CleanupScan {
+    let mut report = CleanupScan {
         candidates: rows,
-        protected,
-        files,
-        xml,
-    })
+        candidate_files: HashMap::new(),
+        protected: displayed,
+        references: Vec::new(),
+        retained: Vec::new(),
+        retained_files: HashMap::new(),
+        explorer_history: false,
+        files: Vec::new(),
+    };
+    review::scan(conn, id, rules, &mut report, &links, special, peers)?;
+    if report.references.is_empty() {
+        return Ok(report);
+    }
+    // 对照目录不能包含已保护的子项或其他组已经展示的内容。
+    let mut occupied = HashSet::new();
+    for path in report
+        .candidates
+        .iter()
+        .map(|d| &d.path)
+        .chain(report.retained.iter().map(|d| &d.path))
+        .chain(report.files.iter().map(|f| &f.path))
+    {
+        occupied.extend(
+            Path::new(path)
+                .ancestors()
+                .map(|p| p.to_string_lossy().to_lowercase()),
+        );
+    }
+    report
+        .references
+        .sort_by_cached_key(|d| format!("{}\\", d.path.to_lowercase()));
+    let mut parent = String::new();
+    report.references.retain(|d| {
+        let mut path = d.path.to_lowercase();
+        if occupied.contains(&path) || (!parent.is_empty() && path.starts_with(&parent)) {
+            return false;
+        }
+        path.push('\\');
+        let next = protected.partition_point(|(p, _)| p < &path);
+        if protected
+            .get(next)
+            .is_some_and(|(p, _)| p.starts_with(&path))
+        {
+            return false;
+        }
+        parent = path;
+        true
+    });
+    Ok(report)
 }
 
 fn under_link(path: &str, links: &HashSet<String>) -> bool {

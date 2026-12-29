@@ -31,6 +31,15 @@ pub enum Unit {
     B,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupIconSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PercentBasis {
@@ -44,6 +53,7 @@ pub enum PercentBasis {
 pub struct AppSettings {
     pub theme: Theme,
     pub unit: Unit,
+    pub cleanup_icon_size: CleanupIconSize,
     pub percent_basis: PercentBasis,
     pub default_sort: Sort,
     #[serde(rename = "defaultShowFiles")]
@@ -60,6 +70,7 @@ impl Default for AppSettings {
         Self {
             theme: Theme::System,
             unit: Unit::Auto,
+            cleanup_icon_size: CleanupIconSize::default(),
             percent_basis: PercentBasis::Parent,
             default_sort: Sort::Largest,
             show_files: true,

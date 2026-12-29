@@ -5,7 +5,7 @@ use crate::{
     zh::*,
 };
 use cpui::{IconName as Icon, Options, Tone, Ui};
-use dir_lens::settings::{PercentBasis, Theme, Unit, WindowSettings};
+use dir_lens::settings::{CleanupIconSize, PercentBasis, Theme, Unit, WindowSettings};
 use windows::{
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     core::{HSTRING, w},
@@ -205,6 +205,14 @@ impl Lens {
                                 g.item(Unit::MB, "MB");
                                 g.item(Unit::KB, "KB");
                                 g.item(Unit::B, "B");
+                            });
+                        });
+                        ui.row().w_fill().children(|ui| {
+                            ui.text("垃圾清理图标大小").w_fill();
+                            ui.segmented(&mut prefs.cleanup_icon_size).children(|g| {
+                                g.item(CleanupIconSize::Small, "小");
+                                g.item(CleanupIconSize::Medium, "中");
+                                g.item(CleanupIconSize::Large, "大");
                             });
                         });
                         ui.row().w_fill().children(|ui| {

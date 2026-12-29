@@ -194,21 +194,23 @@ impl Lens {
                 }
             } else if self.tab == Tab::Cleanup {
                 ui.heading("垃圾清理");
-                ui.text("当前覆盖 C 盘").muted();
-                if w >= 870. && let Some(scan) = &self.analysis.cleanup {
-                    ui.text(format!("快照 {}", date(Some(scan.started)))).text_sm().muted();
+                if let Some(scan) = &mut self.analysis.cleanup {
+                    scan.volume_picker(ui, w >= 960.);
+                } else {
+                    ui.text("全部已有快照").muted();
                 }
                 ui.spacer();
                 if self.job.is_none() && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
-                    ui.row().gap(8).disabled(locked).children(|ui| {
-                        if let Some(work) = crate::cleanup::scan_buttons(ui) {
-                            self.notice.clear();
-                            self.send(work);
-                        }
-                    });
-                    if ui.button("更新快照")
+                    if ui.button("重新扫描").icon(Icon::Refresh).primary().disabled(locked)
+                        .tooltip("复核所有已挂载盘的当前完整快照，跳过没有快照的盘").clicked()
+                    {
+                        self.notice.clear();
+                        self.send(Work::Cleanup);
+                    }
+                    let drive = &self.cleanup_scope()[..1];
+                    if ui.button(format!("更新 {drive} 盘快照"))
                         .disabled(!self.ready() || locked)
-                        .tooltip("从 Everything 采集 C 盘，完成后自动扫描").clicked()
+                        .tooltip("只更新按钮所示的盘，只读核对应用设置、下载路径和系统状态，完成后复核所有快照").clicked()
                     {
                         self.task(Task::Inventory);
                     }
@@ -332,18 +334,18 @@ impl Lens {
             return;
         }
         let subtitle = match self.provider.as_ref().map(|p| p.state) {
-            Some("ready" | "fixture") if cleanup => "采集后自动扫描缓存、日志和临时文件，不会删除文件",
+            Some("ready" | "fixture") if cleanup => "采集时只读核对应用设置、下载路径和系统状态，扫描不会删除文件",
             Some("ready" | "fixture") => "使用 Everything 的现有索引，无需遍历磁盘",
             Some("unsupported") => "请退出当前实例，启动新版 Everything 完整版",
             Some("loading") => "Everything 正在准备文件索引",
-            Some("disconnected") if cleanup => "连接后即可采集 C 盘快照，扫描缓存、日志和临时文件",
+            Some("disconnected") if cleanup => "连接后可手动采集所选盘的快照",
             Some("disconnected") => "启动 Everything 完整版的默认实例，即可采集目录和文件快照",
             _ => "请在「全局设置 → 连接与诊断」中检查 Everything 和 SDK",
         };
         ui.empty(if !self.ready() {
             "连接 Everything"
         } else if cleanup {
-            "还没有 C 盘的完整快照"
+            "已挂载的驱动器还没有完整快照"
         } else {
             "采集首份快照"
         })
@@ -359,7 +361,7 @@ impl Lens {
                         amount(d.total_bytes.as_deref(), &self.prefs.unit)
                     )).text_sm().tabular_nums(true).muted();
                 }
-                let label = if cleanup { "采集 C 盘快照" } else { "采集快照" };
+                let label = if cleanup { format!("采集 {} 盘快照", &self.scope[..1]) } else { "采集快照".into() };
                 if ui.button(label).icon(Icon::Play).primary().disabled(self.busy()).clicked() {
                     self.task(Task::Inventory);
                 }

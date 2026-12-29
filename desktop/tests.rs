@@ -6,7 +6,7 @@ use tree::Quick;
 
 #[path = "../src/test_dir.rs"]
 mod test_dir;
-use test_dir::TestDir;
+pub(super) use test_dir::TestDir;
 
 fn workspace_point(x: f32, y: f32) -> (f32, f32) {
     (view::NAV_WIDTH + x, browse::DRIVE_HEADER + y)
@@ -40,6 +40,7 @@ fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
             ctx.frame(&mut surface, app);
             assert!(!app.failed, "{}", app.notice);
             if !app.pending
+                && !app.analysis.cleanup.as_ref().is_some_and(crate::cleanup::Report::loading_files)
                 && app.expanding.is_empty()
                 && app.job.is_none()
                 && (!app.picked || app.tree.entry().is_none() || app.inspection.is_some())
@@ -50,16 +51,8 @@ fn driver() -> impl FnMut(&mut Lens, Option<Key>, &str) {
             std::thread::sleep(Duration::from_millis(12));
         }
         ctx.frame(&mut surface, app);
-        if !capture.is_empty()
-            && let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR")
-        {
-            let pixels: Vec<_> = surface
-                .snapshot()
-                .pixels
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            std::fs::write(PathBuf::from(out).join(format!("{capture}.bgrx")), pixels).unwrap();
+        if !capture.is_empty() {
+            save_frame(&surface, capture);
         }
     }
 }
@@ -279,7 +272,7 @@ fn mixed_pages_annotation_and_cancel() {
     click_at(&mut ctx, &mut surface, &mut app, (784., 514.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Cleanup && app.analysis.cleanup.is_some(), "{}", app.notice);
-    app.receive(Event::Cleanup(Err(Error::new("read_error", "无法读取 XML"))));
+    app.receive(Event::Cleanup(Err(Error::new("read_error", "无法读取快照"))));
     assert!(app.analysis.cleanup.is_some() && app.analysis.cleanup_error.is_none());
     app.navigate(Tab::Tree);
     assert_eq!(
@@ -454,12 +447,14 @@ fn mixed_pages_annotation_and_cancel() {
     dpi_dark(&mut app, 1400, 880, 1., "dark_settings");
     assert!(app.admin.section.is_some());
     app.admin.form.default_sort = Sort::Name;
+    app.admin.form.cleanup_icon_size = dir_lens::settings::CleanupIconSize::Small;
     app.admin.form.snapshots_per_drive = 2;
     assert!(app.settings_dirty());
     app.save_preferences();
     step(&mut app, None, "");
     assert!(!app.settings_dirty());
     assert_eq!(app.tree_gen, generation, "保存偏好不应重新加载驱动器");
+    assert_eq!(app.prefs.cleanup_icon_size, dir_lens::settings::CleanupIconSize::Small);
     app.admin.form.show_files = false;
     app.save_preferences();
     step(&mut app, None, "");
@@ -556,8 +551,17 @@ fn mixed_pages_annotation_and_cancel() {
     app.navigate(Tab::Software);
     step(&mut app, None, "");
     assert!(app.analysis.software.is_some());
+    app.navigate(Tab::Cleanup);
+    step(&mut app, None, "");
+    let before = app.analysis.cleanup.as_ref().unwrap().volumes[0].id;
+    click_at(&mut ctx, &mut surface, &mut app, (1230., 28.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Cleanup);
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().volumes[0].id, before);
     app.task(Task::Inventory);
     step(&mut app, None, "");
+    assert_ne!(app.analysis.cleanup.as_ref().unwrap().volumes[0].id, before);
+    app.navigate(Tab::Tree);
     app.task(Task::Rollup);
     step(&mut app, None, "");
     app.navigate(Tab::History);
@@ -1219,12 +1223,27 @@ fn categories_rules_and_dpi() {
     let old = Rules::with_custom(std::sync::Arc::new(catalog), vec![], true).unwrap();
     for classifier in [&old, &rules] {
         let prepared = db::prepare(r"C:\", rows.clone(), classifier, &[]).unwrap();
+        let indexed: Vec<_> = rows.iter().filter(|r| !r.path.starts_with(r"C:\工作区数据"))
+            .map(|r| (r.path.clone(), r.bytes.unwrap())).collect();
         let drive = drive.clone();
         svc.db
             .call(move |c| {
                 let id = db::begin(c, r"C:\", "fixture", true, false, Some(&drive))?;
                 db::insert(c, id, prepared)?;
-                db::finish(c, id, "complete")
+                db::finish(c, id, "complete")?;
+                for (dir, bytes) in indexed {
+                    let parent = db::find_directory(c, id, &dir.to_string_lossy())?.id;
+                    let n = if dir.ends_with("Visual Studio Code") { 160 } else { 8 };
+                    let files: Vec<_> = (1..=n).map(|i| db::StoredFile {
+                        parent_id: Some(parent),
+                        name: format!("cache-{i:03}.bin"),
+                        bytes: Some(bytes / n),
+                        modified: None,
+                        attrs: Some(32),
+                    }).collect();
+                    db::insert_files(c, id, &files, true)?;
+                }
+                Ok(())
             })
             .unwrap();
     }
@@ -1300,15 +1319,7 @@ fn categories_rules_and_dpi() {
         std::thread::sleep(Duration::from_millis(16));
         ctx.frame(&mut surface, &mut app);
     }
-    if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
-        let pixels: Vec<_> = surface
-            .snapshot()
-            .pixels
-            .iter()
-            .flat_map(|p| p.to_le_bytes())
-            .collect();
-        std::fs::write(PathBuf::from(out).join("sidebar.bgrx"), pixels).unwrap();
-    }
+    save_frame(&surface, "sidebar");
     assert!(app.analysis.purposes.as_ref().unwrap().contains(&(Purpose::Cache, apps.len() as u32)));
     app.drives.clear();
     app.client_status(ProviderStatus::new("disconnected"));
@@ -1474,21 +1485,25 @@ fn categories_rules_and_dpi() {
         has_children: false,
     };
     let file = std::path::Path::new(r"C:\Shared\Intel\GCC\gcc_svc_log_2024-02-29.txt");
-    let review_only = crate::cleanup::Report::new(scan.started, dir_lens::db::CleanupScan {
+    let review_only = crate::cleanup::Report::new(vec![(scan.volumes[0].clone(), dir_lens::db::CleanupScan {
+        explorer_history: true,
         candidates: Vec::new(),
+        candidate_files: Default::default(),
+        retained_files: [(r"C:\Local\meitu\xiuxiu\Installer".into(), vec![("Installer.exe".into(), 3385111270)])].into(),
+        retained: vec![dir_lens::model::Directory {
+            id: 3,
+            name: "Installer".into(),
+            path: r"C:\Local\meitu\xiuxiu\Installer".into(),
+            ..recovery.clone()
+        }],
+        references: vec![dir_lens::model::Directory {
+            id: 2,
+            name: "Cache".into(),
+            path: r"C:\Roaming\Tencent\WeMail\Cache".into(),
+            attribution: rules.explain(std::path::Path::new(r"C:\Roaming\Tencent\WeMail\Cache"), None),
+            ..recovery.clone()
+        }],
         protected: vec![recovery],
-        xml: Some(db::XmlReview {
-            paths: 3993,
-            files: vec![dir_lens::model::FileEntry {
-                name: "crashdump.dmp".into(),
-                path: r"C:\示例应用\Reports\crashdump.dmp".into(),
-                bytes: Some("32768".into()),
-                size_state: "indexed",
-                attributes: Some(32),
-                modified: None,
-                attribution: rules.explain_file(std::path::Path::new(r"C:\示例应用\Reports\crashdump.dmp"), Some(32)),
-            }],
-        }),
         files: vec![dir_lens::model::FileEntry {
             name: "gcc_svc_log_2024-02-29.txt".into(),
             path: file.to_string_lossy().into_owned(),
@@ -1498,25 +1513,80 @@ fn categories_rules_and_dpi() {
             modified: None,
             attribution: rules.explain_file(file, Some(32)),
         }],
-    });
+    })]);
     assert_eq!((review_only.count, review_only.bytes, review_only.missing), (0, 0, 0));
     let original = app.analysis.cleanup.replace(review_only);
-    dpi_dark(&mut app, 760, 580, 1., "cleanup-xml-small");
+    dpi_dark(&mut app, 760, 580, 1., "cleanup-review-small");
     app.analysis.cleanup = original;
     dpi(&mut app, 1400, 880, 1., "cleanup");
+    app.prefs.cleanup_icon_size = dir_lens::settings::CleanupIconSize::Small;
     dpi_dark(&mut app, 760, 580, 1., "cleanup-small");
-    click(&mut app, (1318., 360.));
+    app.prefs.cleanup_icon_size = dir_lens::settings::CleanupIconSize::Medium;
+    {
+        let mut theme = Theme::light();
+        theme.motion = 0.;
+        let mut ctx = Context::new(style(theme));
+        for _ in 0..3 {
+            ctx.input.pointer = Some((275., 300.));
+            ctx.frame(&mut surface, &mut app);
+        }
+        save_frame(&surface, "cleanup-hover");
+        click_at(&mut ctx, &mut surface, &mut app, (275., 300.));
+        step(&mut app, None, "");
+        dpi(&mut app, 1400, 880, 1., "cleanup-details");
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        // 图标角标单独切换整组，不打开详情，也不依赖已读出的文件行。
+        click_at(&mut ctx, &mut surface, &mut app, (417., 292.));
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (160, 27_360_000_000));
+        click_at(&mut ctx, &mut surface, &mut app, (417., 292.));
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (0, 0));
+        // 从应用图标进入，收起再展开首行，确认目录定位仍指向当前应用。
+        click_at(&mut ctx, &mut surface, &mut app, (397., 280.));
+        step(&mut app, None, "");
+        dpi_dark(&mut app, 760, 580, 1., "cleanup-app-small");
+        dpi(&mut app, 1400, 880, 1., "cleanup-app");
+        click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));
+        assert!(app.analysis.cleanup.as_ref().unwrap().visible_files().is_empty());
+        click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));
+        step(&mut app, None, "");
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().visible_files().len(), 128);
+        click_at(&mut ctx, &mut surface, &mut app, (225., 200.));
+        click_at(&mut ctx, &mut surface, &mut app, (225., 366.));
+        dpi_dark(&mut app, 760, 580, 1., "cleanup-picked-small");
+        ctx.input.pointer = Some((450., 376.));
+        // 按整行滚动，避免后面的「查看」点击落在两行按钮的间隙。
+        ctx.input.scroll = 112. * 36.;
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        step(&mut app, None, "");
+        let files = app.analysis.cleanup.as_ref().unwrap().visible_files();
+        assert_eq!(files.len(), 160);
+        assert_eq!(files[128].0, r"C:\示例应用\Visual Studio Code\cache-129.bin");
+        assert_eq!(files[128].1.as_deref(), Some("171000000"));
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (159, 27_189_000_000));
+        ctx.frame(&mut surface, &mut app);
+        save_frame(&surface, "cleanup-scrolled");
+        click_at(&mut ctx, &mut surface, &mut app, (1160., 438.));
+    }
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree);
     assert_eq!(app.tree.entry().unwrap().path, r"C:\示例应用\Visual Studio Code");
     assert_eq!(app.scope, r"C:\");
+    let mut click = |app: &mut Lens, pos| click_at(&mut ctx, &mut surface, app, pos);
     click(&mut app, (view::NAV_WIDTH + 68., 27.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Cleanup && app.analysis.cleanup.is_some());
     assert_eq!(app.scope, r"D:\");
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (159, 27_189_000_000));
+    dpi(&mut app, 1400, 880, 1., "cleanup-picked");
     app.change_drive(r"C:\".into(), Tab::Tree, None);
     step(&mut app, None, "");
     app.navigate(Tab::Software);
+    // 加载登记时分段按钮禁用，等后台响应后再切换。
+    step(&mut app, None, "");
     click(&mut app, workspace_point(199., 35.));
     assert!(app.analysis.software_mode == catalog::Mode::Changes);
     step(&mut app, None, "");
@@ -1588,11 +1658,16 @@ fn capture_page(app: &mut Lens, w: u32, h: u32, scale: f32, name: &str, mut them
     let snap = surface.snapshot();
     assert_eq!(snap.width as u32, (w as f32 * scale) as u32);
     assert_eq!(snap.height as u32, (h as f32 * scale) as u32);
+    save_frame(&surface, name);
+}
+
+fn save_frame(surface: &Offscreen, name: &str) {
     if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
-        let pixels: Vec<_> = snap.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let pixels: Vec<_> = surface.snapshot().pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
         std::fs::write(PathBuf::from(out).join(format!("{name}.bgrx")), pixels).unwrap();
     }
 }
+
 fn continuous_dpi(app: &mut Lens) {
     // 同一窗口上下文与同一份选中状态，逐次更换不同物理像素密度的绘制目标。
     let mut ctx = Context::new(style(Theme::light()));

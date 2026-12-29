@@ -17,7 +17,8 @@ use std::{
 
 mod capture;
 mod cleanup;
-pub use cleanup::{CleanupScan, XmlReview, cleanup_candidates, cleanup_with_xml};
+pub use cleanup::{CleanupScan, cleanup_candidates};
+pub(crate) use cleanup::{capture_cleanup_evidence, cleanup_with_peers};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -1769,6 +1770,16 @@ pub fn subtree_files(
     dir: &Path,
     max: u32,
 ) -> Result<(u32, Vec<NativeRow>)> {
+    subtree_files_page(conn, id, dir, 0, max)
+}
+
+pub fn subtree_files_page(
+    conn: &Connection,
+    id: i64,
+    dir: &Path,
+    offset: u32,
+    max: u32,
+) -> Result<(u32, Vec<NativeRow>)> {
     files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
     if is_scope_root(dir, &info.scope) {
@@ -1780,11 +1791,11 @@ pub fn subtree_files(
             "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
              FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
              WHERE f.snapshot=?1
-             ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE
-             LIMIT ?2",
+             ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name
+             LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
-            .query_map(params![id, max], |row| {
+            .query_map(params![id, max, offset], |row| {
                 let native: Option<Vec<u8>> = row.get(0)?;
                 let name: String = row.get(1)?;
                 let bytes: Option<i64> = row.get(2)?;
@@ -1826,11 +1837,11 @@ pub fn subtree_files(
          SELECT sub.native,f.name,f.bytes,f.modified,f.attrs
          FROM file f JOIN sub ON f.parent_id=sub.id
          WHERE f.snapshot=?1
-         ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE
-         LIMIT ?3",
+         ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name
+         LIMIT ?3 OFFSET ?4",
     )?;
     let rows = stmt
-        .query_map(params![id, root_id, max], |row| {
+        .query_map(params![id, root_id, max, offset], |row| {
             let native: Vec<u8> = row.get(0)?;
             let name: String = row.get(1)?;
             let bytes: Option<i64> = row.get(2)?;
@@ -3357,7 +3368,7 @@ pub struct ClassificationSummary {
 mod size_tests {
     use super::*;
 
-    fn populate(name: &str, rows: &[(&str, Option<i64>)]) -> (TestDir, Connection, i64) {
+    pub(super) fn populate(name: &str, rows: &[(&str, Option<i64>)]) -> (TestDir, Connection, i64) {
         let home = TestDir::new(name);
         let mut conn = initialize(&home.0.join("db.sqlite3")).unwrap();
         let id = begin(&mut conn, "C:\\", "test", true, false, None).unwrap();
@@ -3520,60 +3531,86 @@ mod size_tests {
     }
 
     #[test]
-    fn cleanup_xml_only_adds_distinct_uncovered_files_in_scope() {
-        let root = r"C:\Local\Demo";
-        let cache = r"C:\Local\Demo\Profile\Cache";
-        let deep = r"C:\Local\Demo\Profile\Cache\deep";
-        let old = r"C:\Local\Lenovo\devicecenter\oldvirs";
-        let (home, mut conn, id) = populate("cleanup-xml", &[
-            (root, Some(100)), (r"C:\Local\Demo\Profile", Some(80)),
-            (cache, Some(60)), (deep, Some(30)), (old, Some(10)),
+    fn cleanup_templates_respect_exclusions_age_and_reference_only_paths() {
+        let (_home, mut conn, id) = populate("templates", &[]);
+        let mut catalog = crate::software::Catalog::default();
+        catalog.roots.insert("LocalAppData".into(), r"C:\Local".into());
+        catalog.roots.insert("RoamingAppData".into(), r"C:\Roaming".into());
+        catalog.roots.insert("ProgramData".into(), r"C:\Shared".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let dumps = r"C:\Local\CrashDumps";
+        let temp = r"C:\Shared\Kingsoft\KFC\Temp";
+        let mail = r"C:\Roaming\Tencent\WeMail\Cache";
+        let rows = [dumps, temp, mail].into_iter().map(|path| NativeRow {
+            path: path.into(), bytes: Some(100), attributes: Some(16), modified: None,
+        }).collect();
+        insert(&mut conn, id, prepare(r"C:\", rows, &rules, &[]).unwrap()).unwrap();
+        let end = 1_800_000_000_000_i64;
+        let cutoff = end - 86_400_000;
+        conn.execute("UPDATE snapshot SET finished=?1 WHERE id=?2", params![end, id]).unwrap();
+        let file = |dir, name: &str, modified| StoredFile {
+            parent_id: Some(find_directory(&conn, id, dir).unwrap().id),
+            name: name.into(), bytes: Some(10), modified, attrs: Some(32),
+        };
+        let files = [
+            file(dumps, "BocBankCore.exe.123.dmp", None), file(dumps, "other.DMP", None),
+            file(temp, "old.tmp", Some(cutoff)), file(temp, "fresh.tmp", Some(cutoff + 1)),
+            file(temp, "unknown.tmp", None), file(temp, "future.tmp", Some(end + 1)),
+            file(mail, "invoice.pdf", None),
+        ];
+        insert_files(&mut conn, id, &files, false).unwrap();
+        let scan = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap();
+        let partial = scan(&conn);
+        assert!(partial.candidates.is_empty() && partial.references.is_empty() && partial.files.is_empty());
+        insert_files(&mut conn, id, &[], true).unwrap();
+        let report = scan(&conn);
+        assert!(report.candidates.is_empty());
+        assert_eq!(report.references.len(), 1);
+        assert_eq!(report.references[0].path, mail);
+        assert_eq!(report.references[0].attribution.classification.deletability, Deletability::Unknown);
+        assert_eq!(report.files.len(), 2);
+        assert!(report.retained.is_empty());
+        assert!(report.files.iter().any(|f| f.name == "other.DMP"
+            && f.attribution.classification.summary.contains("崩溃转储")));
+        assert!(report.files.iter().any(|f| f.name == "old.tmp"));
+        conn.execute("UPDATE file SET name='regular.dmp' WHERE name LIKE 'BocBankCore%'", []).unwrap();
+        let report = scan(&conn);
+        assert!(report.candidates.iter().any(|d| d.path == dumps));
+        assert_eq!(report.files.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_extended_keeps_only_matching_files_without_promoting_directories() {
+        let installer = r"C:\Local\meitu\xiuxiu\installer";
+        let deeper = r"C:\Local\meitu\xiuxiu\installer\old";
+        let music = r"C:\Roaming\kugou8";
+        let (_home, mut conn, id) = populate("cleanup-extended", &[
+            (installer, Some(80)), (deeper, Some(10)), (music, Some(10)),
         ]);
         let mut catalog = crate::software::Catalog::default();
         catalog.roots.insert("LocalAppData".into(), r"C:\Local".into());
+        catalog.roots.insert("RoamingAppData".into(), r"C:\Roaming".into());
         let rules = Rules::load(&catalog).unwrap();
-        let xml = home.0.join("rules.xml");
-        let source = r#"<kclear><softs><item defsel="1"><os><execute>
-            <dir path="%LocalAppData%\Demo" wildcard="*.log;*.dmp" recursion="1" depth="2"/>
-            <dir path="%LocalAppData%\Demo\%enum%\Cache" wildcard="data_*;f_*;*.log" recursion="0"/>
-            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0" filtration="user.tmp"/>
-            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0" filetimelimit="1440"/>
-            <dir path="%LocalAppData%\Demo\..\Demo" wildcard="*.tmp" recursion="0"/>
-            <dir path="%LocalAppData%\Demo" wildcard="*.*" recursion="0"/>
-            </execute></os><uninstall_residual_rule><os><execute>
-            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0"/>
-            </execute></os></uninstall_residual_rule></item></softs></kclear>"#;
-        fs::write(&xml, source).unwrap();
-        let scan = |conn: &Connection| cleanup_with_xml(conn, id, &rules, Some(&xml));
-        assert!(scan(&conn).is_err());
         let file = |dir, name: &str, attrs| StoredFile {
             parent_id: Some(find_directory(&conn, id, dir).unwrap().id),
             name: name.into(), bytes: Some(10), modified: None, attrs: Some(attrs),
         };
-        let mixed = file(old, "personal.txt", 32);
         let files = [
-            file(old, "crithash.db192431", 32), file(root, "user.tmp", 32),
-            file(root, "cloud.dmp", 0x1000), file(root, "crash.DMP", 32),
-            file(cache, "app.log", 32), file(cache, "000001.log", 32),
-            file(cache, "f_000abc", 32), file(cache, "data_42", 32),
-            file(deep, "deep.log", 32),
+            file(installer, "InstallerABC.EXE", 32), file(installer, "other.exe", 32),
+            file(installer, "myInstallerABC.exe", 32),
+            file(installer, "Installer23.exe", 0x400), file(deeper, "Installer21.exe", 32),
+            file(music, "个人资料.txt", 32),
         ];
         insert_files(&mut conn, id, &files, true).unwrap();
-        let report = scan(&conn).unwrap();
-        assert!(report.candidates.iter().any(|d| d.path == old));
-        assert!(report.files.is_empty());
-        let xml_report = report.xml.unwrap();
-        assert_eq!(xml_report.paths, 2);
-        let mut names = xml_report.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
-        names.sort();
-        assert_eq!(names, ["app.log", "crash.DMP", "f_000abc"]);
-        insert_files(&mut conn, id, &[mixed], true).unwrap();
-        conn.execute("UPDATE directory SET attrs=1024 WHERE name='Profile'", []).unwrap();
-        let report = scan(&conn).unwrap();
-        assert!(!report.candidates.iter().any(|d| d.path == old));
-        assert_eq!(report.xml.unwrap().files.len(), 1);
-        fs::write(&xml, source.trim_end_matches("</kclear>")).unwrap();
-        assert!(scan(&conn).is_err());
+        let scan = cleanup_candidates(&conn, id, &rules).unwrap();
+        assert!(scan.candidates.is_empty() && scan.files.is_empty());
+        assert_eq!(scan.retained.len(), 1);
+        let hit = &scan.retained[0];
+        assert_eq!(hit.path, installer);
+        assert_eq!(scan.retained_files[installer], [("InstallerABC.EXE".to_owned(), 10)]);
+        assert_eq!(hit.bytes.as_deref(), Some("10"));
+        assert_eq!(hit.attribution.classification.deletability, Deletability::DoNotDelete);
+        assert!(hit.attribution.classification.summary.contains("目录和文件名匹配"));
     }
 
     #[test]
@@ -3599,8 +3636,12 @@ mod size_tests {
         assert_eq!(scan(&conn), [pending_id]);
         insert_files(&mut conn, id, &[file(root_id, "installer.exe")], false).unwrap();
         assert_eq!(scan(&conn), [pending_id]);
+        assert!(cleanup_candidates(&conn, id, &rules).unwrap().candidate_files.is_empty());
         insert_files(&mut conn, id, &[file(root_id, "current.blockmap")], true).unwrap();
         assert_eq!(scan(&conn), [root_id]);
+        let report = cleanup_candidates(&conn, id, &rules).unwrap();
+        let files = &report.candidate_files[&root_id];
+        assert_eq!((files.known_files, files.unknown_files, files.known_sum), (3, 0, 150));
         insert_files(&mut conn, id, &[file(root_id, "notes.txt")], true).unwrap();
         assert_eq!(scan(&conn), [pending_id]);
     }
@@ -4830,7 +4871,7 @@ fn has_main_table(conn: &Connection, name: &str) -> Result<bool> {
     has_schema_table(conn, "main", name)
 }
 
-fn read_main_cache<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_main_cache<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: i64,
     kind: &str,
@@ -4848,7 +4889,7 @@ fn read_main_cache<T: serde::de::DeserializeOwned>(
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-fn write_main_cache<T: Serialize>(
+pub(crate) fn write_main_cache<T: Serialize>(
     conn: &Connection,
     info: &Snapshot,
     kind: &str,
@@ -6584,6 +6625,9 @@ mod tests {
         assert_eq!((msi_total, msi.len()), (1, 1));
         let (sub_total, sub_rows) = subtree_files(&conn, id, Path::new(r"C:\Downloads"), 10).unwrap();
         assert_eq!((sub_total, sub_rows.len()), (2, 2));
+        let (total, second) = subtree_files_page(&conn, id, Path::new(r"C:\Downloads"), 1, 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(second[0].path, PathBuf::from(r"C:\Downloads\Sub\tiny.txt"));
         let rolled = rollup_from_stored_files(&conn, id).unwrap().unwrap();
         apply_main_inline_rollup(&mut conn, id, rolled).unwrap();
         let updated = find_directory(&conn, id, r"C:\Downloads").unwrap();

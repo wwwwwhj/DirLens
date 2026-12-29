@@ -136,6 +136,16 @@ fn open_file(path: &Path, size: u64) -> Option<(File, Stamp)> {
     ))
 }
 
+pub(super) fn read_settings(path: &Path, size: u64, modified: u64) -> Option<Vec<u8>> {
+    let (mut file, stamp) = open_file(path, size)?;
+    if stamp.modified.checked_sub(116_444_736_000_000_000)? / 10_000 != modified {
+        return None;
+    }
+    let mut data = vec![0; usize::try_from(size).ok()?];
+    file.read_exact(&mut data).ok()?;
+    (times(&file, size)? == (stamp.modified, stamp.changed)).then_some(data)
+}
+
 fn fingerprint(
     file: &mut File,
     stamp: &Stamp,

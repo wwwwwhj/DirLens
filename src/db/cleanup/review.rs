@@ -275,32 +275,136 @@ pub(super) fn excluded(at: &Attribution) -> bool {
         || at.evidence.iter().any(|e| e.kind == "custom_rule")
 }
 
+// 个人下载目录和桌面只能列出专门的只读线索。保持禁止删除，不开放普通核对或目录候选。
+pub(super) fn review_scope(dir: &Directory, rules: &Rules) -> Option<bool> {
+    let path = Path::new(&dir.path);
+    let current = rules.explain(path, dir.attributes);
+    let mut protected = false;
+    for at in [&dir.attribution, &current] {
+        if excluded(at) {
+            if !personal_clue(at, path, rules) {
+                return None;
+            }
+            protected = true;
+        }
+    }
+    Some(protected)
+}
+
+fn personal_clue(at: &Attribution, path: &Path, rules: &Rules) -> bool {
+    at.classification.system_scope == SystemScope::UserContent
+        && at.classification.deletability == Deletability::DoNotDelete
+        && at.conflicts.is_empty()
+        && !at.evidence.iter().any(|e| e.kind == "custom_rule")
+        && (rules
+            .scan_root("Downloads")
+            .is_some_and(|root| crate::software::path_matches(path, root, true))
+            || [
+                rules.scan_root("Desktop").map(Path::to_owned),
+                rules.scan_root("Public").map(|p| p.join("Desktop")),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|root| {
+                crate::software::path_matches(path, &root, false)
+                    || (path
+                        .parent()
+                        .is_some_and(|p| crate::software::path_matches(p, &root, false))
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+            }))
+}
+
 pub(super) const CHILD_NAMES: &str =
     "SELECT a.name FROM directory d JOIN directory a ON a.parent_id=d.id
      WHERE d.snapshot=?1 AND a.snapshot=?1 AND d.search=?2
      AND substr(d.search,-16)=substr(?2,-16)";
 
+pub(super) fn age(finished: Option<u64>, modified: Option<i64>) -> Option<u64> {
+    let time = modified.filter(|&t| t > 0)?;
+    finished?.checked_sub(time as u64)
+}
+
+pub(super) fn subtree_permitted(
+    conn: &Connection,
+    id: i64,
+    dir: &Directory,
+    special: u32,
+    permits: impl Fn(&Path, &str, Option<i64>) -> bool,
+) -> Result<bool> {
+    let (count, files) = db::subtree_files(conn, id, Path::new(&dir.path), 4096)?;
+    Ok(count > 0
+        && count as usize == files.len()
+        && files.iter().all(|file| {
+            let (Some(parent), Some(name)) = (
+                file.path.parent(),
+                file.path.file_name().and_then(|n| n.to_str()),
+            ) else {
+                return false;
+            };
+            valid_path_segment(name)
+                && file.attributes.is_some_and(|a| a & special == 0)
+                && permits(parent, &name.to_lowercase(), file.modified)
+        }))
+}
+
 pub(super) fn scan(
     conn: &Connection,
     id: i64,
     rules: &Rules,
-    candidates: &[Directory],
+    report: &mut super::CleanupScan,
     links: &HashSet<String>,
     special: u32,
-    xml: Option<&Path>,
-) -> Result<(Vec<FileEntry>, Option<super::XmlReview>)> {
-    let mut result = Vec::new();
-    if !db::has_files(conn, id)? {
-        if xml.is_some() {
-            return Err(Error::new(
-                "rules",
-                "使用 XML 核对文件需要完整文件索引，请重新采集快照。",
-            ));
-        }
-        return Ok((result, None));
+    peers: &[Snapshot],
+) -> Result<()> {
+    let complete = db::has_files(conn, id)?;
+    let snapshot = db::snapshot(conn, id)?;
+    let finished = snapshot.finished;
+    let roots = super::templates::roots(conn, id, rules)?;
+    super::templates::check_candidates(
+        conn,
+        id,
+        &roots,
+        &mut report.candidates,
+        complete,
+        finished,
+        special,
+    )?;
+    if !complete {
+        return Ok(());
     }
-    let finished = db::snapshot(conn, id)?.finished;
-    let covered: HashSet<_> = candidates.iter().map(|d| d.path.to_lowercase()).collect();
+    // 搜索历史没有可证明的文件路径。注册表线索不伪造目录或占用。
+    let (extended, history) =
+        super::extended::targets(conn, &snapshot, rules, links, special, peers)?;
+    report.explorer_history = history;
+    super::extended::check_candidates(conn, &snapshot, &extended, &mut report.candidates, special)?;
+    // 目录逻辑大小可能与文件索引不同。全选按与明细相同的子树统计，无须把文件路径全部载入内存。
+    let mut totals = conn.prepare(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT ?2
+             UNION ALL
+             SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
+         )
+         SELECT COUNT(f.bytes), COUNT(*)-COUNT(f.bytes), COALESCE(SUM(f.bytes),0)
+         FROM sub CROSS JOIN file f WHERE f.snapshot=?1 AND f.parent_id=sub.id",
+    )?;
+    for dir in &report.candidates {
+        let size = totals.query_row(params![id, dir.id], |r| {
+            Ok(db::RollupSize {
+                node_id: dir.id,
+                known_files: r.get(0)?,
+                unknown_files: r.get(1)?,
+                known_sum: r.get(2)?,
+            })
+        })?;
+        report.candidate_files.insert(dir.id, size);
+    }
+    let covered: HashSet<_> = report
+        .candidates
+        .iter()
+        .map(|d| d.path.to_lowercase())
+        .collect();
     let mut filters = std::collections::BTreeMap::new();
     for &(pattern, label, accepts) in RULES {
         let (root, relative) = pattern.split_once('\\').unwrap();
@@ -322,77 +426,100 @@ pub(super) fn scan(
             filters.insert(target, (label, accepts));
         }
     }
-    let (count, extra) = match xml {
-        Some(file) => super::xml::load(conn, id, rules, file)?,
-        None => Default::default(),
-    };
-    let mut external = xml.map(|_| super::XmlReview {
-        paths: count,
-        files: Vec::new(),
-    });
-    // 同一目录已有内置条件时，外部规则不能放宽文件名或年龄限制。
+    let (templates, references) =
+        super::templates::expand(conn, id, rules, roots, &covered, links)?;
+    report.references = references;
     let paths: Vec<_> = filters
         .keys()
-        .chain(extra.keys().filter(|p| !filters.contains_key(*p)))
+        .chain(templates.keys().filter(|p| !filters.contains_key(*p)))
+        .chain(
+            extended
+                .keys()
+                .filter(|p| !filters.contains_key(*p) && !templates.contains_key(*p)),
+        )
         .filter(|p| !under_link(p, links) && !under_link(p, &covered))
         .cloned()
         .collect();
-    let dirs = db::find_directories_by_searches(conn, id, &paths)?;
+    let mut dirs = db::find_directories_by_searches(conn, id, &paths)?;
+    if extended.contains_key(&snapshot.scope.to_lowercase()) {
+        dirs.push(super::extended::volume(&snapshot, rules));
+    }
     let mut stmt = conn.prepare(
         "SELECT name,bytes,modified,attrs FROM file
-         WHERE snapshot=?1 AND parent_id=?2 AND bytes>0 AND (attrs & ?3)=0",
+         WHERE snapshot=?1 AND parent_id IS ?2 AND bytes>0 AND (attrs & ?3)=0",
     )?;
     for dir in dirs {
         let key = dir.path.to_lowercase();
         let builtin = filters.get(&key);
-        let imported = extra.get(&key);
+        let bundled = templates.get(&key);
+        let supplemental = extended.get(&key);
+        let mut retained = super::extended::Matches::default();
         let parent = Path::new(&dir.path);
-        if excluded(&dir.attribution) || excluded(&rules.explain(parent, dir.attributes)) {
+        let Some(protected) = review_scope(&dir, rules) else {
+            continue;
+        };
+        let node = parent.parent().map(|_| dir.id);
+        if let Some(entries) = supplemental {
+            retained.prepare(conn, id, node, special, protected, entries)?;
+        } else if protected {
             continue;
         }
-        let mut rows = stmt.query(params![id, dir.id, special])?;
+        let mut rows = stmt.query(params![id, node, special])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
             let modified: Option<i64> = row.get(2)?;
-            let days = modified
-                .filter(|&t| t > 0)
-                .and_then(|t| finished?.checked_sub(t as u64))
-                .map(|ms| ms / 86_400_000);
-            if name.contains(['\\', '/', ':']) {
+            let age_ms = age(finished, modified);
+            if !valid_path_segment(&name) {
                 continue;
             }
-            let lower = name.to_ascii_lowercase();
-            let (label, output) = if let Some(&(label, accepts)) = builtin {
-                if !accepts(&lower, days) {
+            let lower = name.to_lowercase();
+            let attributes = row.get(3)?;
+            if bundled.is_some_and(|entries| entries.iter().any(|t| !t.permits(&lower, age_ms))) {
+                continue;
+            }
+            if protected {
+                if let Some(entries) = supplemental {
+                    retained.add(entries, &lower, &name, age_ms, row.get(1)?, || {
+                        let path = parent.join(&name);
+                        personal_clue(&rules.explain_file(&path, attributes), &path, rules)
+                    });
+                }
+                continue;
+            }
+            let label = if let Some(&(label, accepts)) = builtin {
+                if !accepts(&lower, age_ms.map(|ms| ms / 86_400_000)) {
                     continue;
                 }
-                (label, &mut result)
-            } else if let (Some(entries), Some(report)) = (imported, &mut external) {
-                let Some(label) = entries.iter().find_map(|(kind, _)| kind.matches(&lower)) else {
-                    continue;
-                };
-                if report.files.len() >= 20_000 {
-                    return Err(Error::new(
-                        "limits",
-                        "XML 匹配的文件超过 2 万个，请缩小规则范围。",
-                    ));
-                }
-                (label, &mut report.files)
+                label.to_owned()
+            } else if let Some(label) =
+                bundled.and_then(|entries| entries.iter().find_map(|t| t.label(&lower, age_ms)))
+            {
+                label
             } else {
+                if let Some(entries) = supplemental {
+                    retained.add(entries, &lower, &name, age_ms, row.get(1)?, || {
+                        !excluded(&rules.explain_file(&parent.join(&name), attributes))
+                    });
+                }
                 continue;
             };
             let path = parent.join(&name);
-            let attributes = row.get(3)?;
             let mut attribution = rules.explain_file(&path, attributes);
             if excluded(&attribution) {
                 continue;
             }
+            if report.files.len() >= 20_000 {
+                return Err(Error::new(
+                    "limits",
+                    "单组核对文件超过 2 万个，未生成完整报告。",
+                ));
+            }
             let c = &mut attribution.classification;
-            c.summary = label.into();
+            c.summary = label;
             c.deletability = Deletability::Unknown;
             c.impact = "可能影响应用运行、问题排查或个人数据。请保留原文件。".into();
             c.precondition = Some("仅按文件名和快照元数据匹配，不计入候选目录。".into());
-            output.push(FileEntry {
+            report.files.push(FileEntry {
                 name,
                 path: path.to_string_lossy().into_owned(),
                 bytes: Some(row.get::<_, i64>(1)?.to_string()),
@@ -402,6 +529,7 @@ pub(super) fn scan(
                 attribution,
             });
         }
+        retained.finish(dir, report);
     }
-    Ok((result, external))
+    Ok(())
 }

@@ -21,6 +21,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum Task {
     Inventory,
+    CleanupInventory,
     DirectoryUpdate(i64),
     Rollup,
     Reclassify,
@@ -41,7 +42,8 @@ pub enum Work {
     Probe,
     Client(crate::client::Request),
     Insights,
-    Cleanup(Option<PathBuf>),
+    Cleanup,
+    CleanupFiles(crate::cleanup::FileQuery),
     Large,
     Duplicates(u64, Arc<db::duplicates::Progress>),
     Software,
@@ -75,6 +77,7 @@ pub enum Event {
     Map(db::Page),
     Insights(Box<StorageInsights>),
     Cleanup(Result<Option<crate::cleanup::Report>>),
+    CleanupFiles(crate::cleanup::FileQuery, Result<crate::cleanup::FileRows>),
     Large(Vec<LargeFileItem>),
     Duplicates(Option<db::duplicates::Report>),
     Software(Box<crate::catalog::CatalogView>),
@@ -349,7 +352,11 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Event::PathTrend(path, points)
                 }
                 Work::Insights => Event::Insights(Box::new(svc.special_locations(current()?.id)?)),
-                Work::Cleanup(xml) => Event::Cleanup(crate::cleanup::scan(&svc, xml)),
+                Work::Cleanup => Event::Cleanup(crate::cleanup::scan(&svc)),
+                Work::CleanupFiles(query) => {
+                    let result = query.read(&svc);
+                    Event::CleanupFiles(query, result)
+                }
                 Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
                         notify(connection(Some(svc.drives())));
@@ -403,6 +410,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     match task {
                         Task::Catalog => svc.refresh_catalog()?,
                         Task::Inventory => svc.start(&scope)?,
+                        Task::CleanupInventory => svc.start_cleanup_snapshot(&scope)?,
                         Task::DirectoryUpdate(node) => {
                             let s = current()?;
                             svc.start_directory_update(s.id, s.revision, node)?
