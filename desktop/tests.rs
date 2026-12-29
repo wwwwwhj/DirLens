@@ -1486,7 +1486,8 @@ fn categories_rules_and_dpi() {
         has_children: false,
     };
     let file = std::path::Path::new(r"C:\Shared\Intel\GCC\gcc_svc_log_2024-02-29.txt");
-    let review_only = crate::cleanup::Report::new(vec![(scan.volumes[0].clone(), dir_lens::db::CleanupScan {
+    let volume = scan.volumes[0].clone();
+    let mut review = dir_lens::db::CleanupScan {
         explorer_history: true,
         candidates: Vec::new(),
         candidate_files: Default::default(),
@@ -1514,10 +1515,35 @@ fn categories_rules_and_dpi() {
             modified: None,
             attribution: rules.explain_file(file, Some(32)),
         }],
-    })]);
+    };
+    let review_only = crate::cleanup::Report::new(vec![(volume.clone(), review.clone())]);
     assert_eq!((review_only.count, review_only.bytes, review_only.missing), (0, 0, 0));
     let original = app.analysis.cleanup.replace(review_only);
     dpi_dark(&mut app, 760, 580, 1., "cleanup-review-small");
+    review.explorer_history = false;
+    for (id, name) in [(4, "微信"), (5, "Google Chrome"), (6, "微信")] {
+        let root = PathBuf::from(r"C:\示例应用").join(name);
+        let mut attribution = rules.explain(&root, None);
+        attribution.purpose = Purpose::Log;
+        review.candidates.push(dir_lens::model::Directory {
+            id,
+            path: root.join(format!("Logs-{id}")).to_string_lossy().into_owned(),
+            name: format!("Logs-{id}"),
+            attribution,
+            bytes: Some("10485760".into()),
+            ..review.protected[0].clone()
+        });
+        review.candidate_files.insert(id, db::RollupSize {
+            node_id: id, known_files: 1, known_sum: 10485760, unknown_files: 0,
+        });
+    }
+    app.analysis.cleanup = Some(crate::cleanup::Report::new(vec![(volume, review)]));
+    dpi(&mut app, 1400, 880, 1., "cleanup-logs");
+    // 同一应用的两处日志共用一张卡片，勾选不应波及另一个应用。
+    click_at(&mut ctx, &mut surface, &mut app, (288., 288.));
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (2, 20_971_520));
+    click_at(&mut ctx, &mut surface, &mut app, (1288., 106.));
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (3, 31_457_280));
     app.analysis.cleanup = original;
     dpi(&mut app, 1400, 880, 1., "cleanup");
     app.prefs.cleanup_icon_size = dir_lens::settings::CleanupIconSize::Small;
@@ -1528,26 +1554,38 @@ fn categories_rules_and_dpi() {
         theme.motion = 0.;
         let mut ctx = Context::new(style(theme));
         for _ in 0..3 {
-            ctx.input.pointer = Some((275., 300.));
+            ctx.input.pointer = Some((268., 277.));
             ctx.frame(&mut surface, &mut app);
         }
         save_frame(&surface, "cleanup-hover");
-        click_at(&mut ctx, &mut surface, &mut app, (275., 300.));
+        // 收起应用缓存后，下方的开发工具卡片仍应打开自己的目录。
+        click_at(&mut ctx, &mut surface, &mut app, (296., 224.));
+        save_frame(&surface, "cleanup-collapsed");
+        click_at(&mut ctx, &mut surface, &mut app, (268., 352.));
         step(&mut app, None, "");
+        assert!(app.analysis.cleanup.as_ref().unwrap().visible_files().is_empty());
         dpi(&mut app, 1400, 880, 1., "cleanup-details");
+        click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));
+        step(&mut app, None, "");
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().visible_files().len(), 8);
         ctx.input.push_key(Key::Escape);
         ctx.frame(&mut surface, &mut app);
         ctx.frame(&mut surface, &mut app);
+        click_at(&mut ctx, &mut surface, &mut app, (296., 224.));
         // 图标角标单独切换整组，不打开详情，也不依赖已读出的文件行。
-        click_at(&mut ctx, &mut surface, &mut app, (417., 292.));
+        click_at(&mut ctx, &mut surface, &mut app, (288., 288.));
         assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (160, 27_360_000_000));
-        click_at(&mut ctx, &mut surface, &mut app, (417., 292.));
+        click_at(&mut ctx, &mut surface, &mut app, (288., 288.));
         assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (0, 0));
         // 从应用图标进入，收起再展开首行，确认目录定位仍指向当前应用。
-        click_at(&mut ctx, &mut surface, &mut app, (397., 280.));
+        click_at(&mut ctx, &mut surface, &mut app, (268., 277.));
         step(&mut app, None, "");
+        assert!(app.analysis.cleanup.as_ref().unwrap().visible_files().is_empty());
         dpi_dark(&mut app, 760, 580, 1., "cleanup-app-small");
         dpi(&mut app, 1400, 880, 1., "cleanup-app");
+        click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));
+        step(&mut app, None, "");
+        assert_eq!(app.analysis.cleanup.as_ref().unwrap().visible_files().len(), 128);
         click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));
         assert!(app.analysis.cleanup.as_ref().unwrap().visible_files().is_empty());
         click_at(&mut ctx, &mut surface, &mut app, (1162., 202.));

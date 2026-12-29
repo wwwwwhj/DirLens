@@ -17,6 +17,7 @@ use dir_lens::{
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
+    ops::Range,
     path::{Path, PathBuf},
     sync::mpsc::Sender,
 };
@@ -82,14 +83,29 @@ struct FileList {
     error: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Card {
+    App(String),
+    Directory(String),
+}
+
 #[derive(Default)]
 struct Group {
-    app: Option<String>,
+    card: Option<Card>,
     bytes: u128,
     missing: usize,
     rows: Vec<(FileEntry, Choice)>,
     available: usize,
     picked: Totals,
+}
+
+struct Category {
+    title: &'static str,
+    groups: Range<usize>,
+    bytes: u128,
+    missing: usize,
+    directories: usize,
+    collapsed: bool,
 }
 
 #[derive(Default)]
@@ -101,7 +117,7 @@ pub struct Report {
     retained_files: HashMap<String, Vec<(String, u64)>>,
     files: FileList,
     groups: Vec<(&'static str, Group)>,
-    breakdown: Vec<(&'static str, u128)>,
+    breakdown: Vec<Category>,
     candidates: usize,
     open_group: Option<usize>,
     expanded: Option<usize>,
@@ -167,11 +183,22 @@ impl Group {
         total(self.bytes, self.missing, self.rows.len(), unit)
     }
 
-    fn icon(&self, ui: &mut Ui<'_>, title: &str, size: f32) {
-        if let Some(app) = &self.app {
-            icons::software(ui, app, size);
-            return;
+    fn name<'a>(&'a self, title: &'a str) -> &'a str {
+        match &self.card {
+            Some(Card::App(name) | Card::Directory(name)) => name,
+            None => title,
         }
+    }
+
+    fn icon(&self, ui: &mut Ui<'_>, title: &str, size: f32) {
+        if let Some(Card::App(app)) = &self.card {
+            icons::software(ui, app, size);
+        } else {
+            Self::category_icon(ui, title, size);
+        }
+    }
+
+    fn category_icon(ui: &mut Ui<'_>, title: &str, size: f32) {
         let p = Palette::of(&ui.theme());
         let (icon, (bg, fg)) = match title {
             "日志与诊断" => (Icon::FileText, p.cache),
@@ -200,11 +227,11 @@ impl Group {
 
     fn tile(&mut self, ui: &mut Ui<'_>, title: &str, unit: &Unit, size: f32) -> bool {
         let p = Palette::of(&ui.theme());
-        let name = self.app.as_deref().unwrap_or_else(|| {
+        let name = self.name(
             title
                 .trim_end_matches("（不计入）")
-                .trim_end_matches("（保留）")
-        });
+                .trim_end_matches("（保留）"),
+        );
         let mut change = None;
         let (clicked, tile) = ui
             .column()
@@ -311,10 +338,9 @@ impl Report {
             // 独立快照的目录编号会重复，必须在所属快照内取出文件统计再合并。
             for row in scan.candidates {
                 let at = &row.attribution;
-                let app = match (at.purpose, at.classification.software_category) {
-                    (Purpose::Cache, SoftwareCategory::System) => None,
-                    (Purpose::Cache, _) => owner(at).map(str::to_owned),
-                    _ => None,
+                let card = match owner(at) {
+                    Some(app) => Card::App(app.to_owned()),
+                    None => Card::Directory(row.name.clone()),
                 };
                 let files = scan
                     .candidate_files
@@ -326,7 +352,7 @@ impl Report {
                     })
                     .unwrap_or_default();
                 groups
-                    .entry((category(at), app))
+                    .entry((category(at), card))
                     .or_default()
                     .push(row, files);
             }
@@ -352,8 +378,8 @@ impl Report {
                 extra[3].push(row, Totals::default());
             }
         }
-        for ((title, app), mut group) in groups {
-            group.app = app;
+        for ((title, card), mut group) in groups {
+            group.card = Some(card);
             report.groups.push((title, group));
         }
         report.groups.extend(
@@ -379,28 +405,28 @@ impl Report {
         });
         self.files = FileList::default();
         self.open_group = None;
-        self.expanded = Some(0);
+        self.expanded = None;
         self.ascending = false;
         // 移动行时带上勾选状态。筛选不重新查询快照，也不复制文件明细。
         let mut groups = BTreeMap::<_, Group>::new();
         for (title, group) in self.groups.drain(..).chain(self.hidden.drain(..)) {
             groups
-                .entry((title, group.app))
+                .entry((title, group.card))
                 .or_default()
                 .rows
                 .extend(group.rows);
         }
-        let mut breakdown = BTreeMap::new();
+        self.breakdown.clear();
         let mut extra = Vec::new();
         self.count = 0;
         self.missing = 0;
-        for ((title, app), group) in groups {
+        for ((title, card), group) in groups {
             let mut shown = Group {
-                app: app.clone(),
+                card: card.clone(),
                 ..Default::default()
             };
             let mut hidden = Group {
-                app,
+                card,
                 ..Default::default()
             };
             for (row, choice) in group.rows {
@@ -429,18 +455,29 @@ impl Report {
             } else {
                 self.count += shown.rows.len();
                 self.missing += shown.missing;
-                *breakdown.entry(title).or_insert(0u128) += shown.bytes;
                 self.groups.push((title, shown));
             }
         }
-        self.groups.sort_by_key(|(_, g)| Reverse(g.bytes));
+        // BTreeMap 已将同类卡片排在一起，折叠只隐藏卡片，不改变详情和勾选使用的下标。
+        let mut start = 0;
+        for cards in self.groups.chunk_by_mut(|a, b| a.0 == b.0) {
+            cards.sort_by_key(|(_, g)| Reverse(g.bytes));
+            self.breakdown.push(Category {
+                title: cards[0].0,
+                groups: start..start + cards.len(),
+                bytes: cards.iter().map(|(_, g)| g.bytes).sum(),
+                missing: cards.iter().map(|(_, g)| g.missing).sum(),
+                directories: cards.iter().map(|(_, g)| g.rows.len()).sum(),
+                collapsed: false,
+            });
+            start += cards.len();
+        }
         self.candidates = self.groups.len();
         extra.sort_by_key(|(order, _, _)| *order);
         self.groups
             .extend(extra.into_iter().map(|(_, t, g)| (t, g)));
-        self.bytes = breakdown.values().sum();
-        self.breakdown = breakdown.into_iter().collect();
-        self.breakdown.sort_by_key(|(_, bytes)| Reverse(*bytes));
+        self.bytes = self.breakdown.iter().map(|c| c.bytes).sum();
+        self.breakdown.sort_by_key(|c| Reverse(c.bytes));
     }
 
     pub fn volume_picker(&mut self, ui: &mut Ui<'_>, wide: bool) {
@@ -494,6 +531,70 @@ fn total(bytes: u128, missing: usize, n: usize, unit: &Unit) -> String {
         value
     } else {
         format!("≥ {value}")
+    }
+}
+
+fn select_all(
+    ui: &mut Ui<'_>,
+    groups: &mut [(&str, Group)],
+    picked: Totals,
+    label: &str,
+    aria: &str,
+) {
+    let available = groups.iter().map(|(_, g)| g.available).sum();
+    if available > 0
+        && let Some(checked) = picked.check(ui, available, label, aria)
+    {
+        for (_, group) in groups {
+            group.set(checked);
+        }
+        ui.request_repaint();
+    }
+}
+
+impl Category {
+    fn header(&mut self, ui: &mut Ui<'_>, groups: &mut [(&str, Group)], unit: &Unit) {
+        let title = self.title;
+        let capacity = total(self.bytes, self.missing, self.directories, unit);
+        let p = Palette::of(&ui.theme());
+        ui.row().w_fill().gap(12).children(|ui| {
+            let (clicked, hit) = ui
+                .row()
+                .w_fill()
+                .gap(8)
+                .rounded(6)
+                .hover(|s| s.bg(p.hover_bg))
+                .children_with_response(|ui| {
+                    let action = if self.collapsed { "展开" } else { "收起" };
+                    let toggle = ui
+                        .button(format!("{action}{title}"))
+                        .icon(if self.collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        })
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip(action)
+                        .clicked();
+                    Group::category_icon(ui, title, 24.);
+                    ui.text(title).font_semibold();
+                    ui.text(format!("{} 项", groups.len())).text_sm().muted();
+                    ui.spacer();
+                    ui.text(capacity).font_medium().tabular_nums(true);
+                    toggle
+                });
+            if hit.hovered() {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+            }
+            if clicked || hit.clicked() {
+                self.collapsed = !self.collapsed;
+                ui.request_repaint();
+            }
+            let picked: Totals = groups.iter().map(|(_, g)| g.picked).sum();
+            select_all(ui, groups, picked, "全选", &format!("全选{title}"));
+        });
     }
 }
 
@@ -609,7 +710,7 @@ impl Report {
         }
     }
 
-    fn summary(&self, ui: &mut Ui<'_>, w: f32, unit: &Unit) {
+    fn summary(&mut self, ui: &mut Ui<'_>, w: f32, unit: &Unit) {
         let p = Palette::of(&ui.theme());
         let wide = w >= 1080.;
         ui.row()
@@ -645,11 +746,22 @@ impl Report {
                     ui.vertical_separator();
                 }
                 ui.column().w_fill().gap(8).children(|ui| {
-                    ui.text(format!(
-                        "{} 个候选目录  ·  仅扫描，不删除",
-                        count(self.count as u32)
-                    ))
-                    .font_medium();
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text(format!(
+                            "{} 个候选目录  ·  仅扫描，不删除",
+                            count(self.count as u32)
+                        ))
+                        .font_medium();
+                        ui.spacer();
+                        let groups = &mut self.groups[..self.candidates];
+                        if !groups.is_empty() && groups.iter().all(|(_, g)| g.available == 0) {
+                            ui.text("没有可勾选的文件，请检查快照索引")
+                                .text_sm()
+                                .muted();
+                        } else {
+                            select_all(ui, groups, picked, "全选候选", "全选候选");
+                        }
+                    });
                     if self.explorer_history {
                         ui.text("采集时检测到资源管理器搜索记录，已保留。")
                             .text_sm()
@@ -662,8 +774,9 @@ impl Report {
                         let (width, h) = painter.size();
                         painter.rounded(Rect::new(0., 0., width, h), 6., p.track);
                         let mut x = 0.;
-                        for (i, (_, bytes)) in self.breakdown.iter().enumerate() {
-                            let part = width * (*bytes as f64 / self.bytes.max(1) as f64) as f32;
+                        for (i, category) in self.breakdown.iter().enumerate() {
+                            let part =
+                                width * (category.bytes as f64 / self.bytes.max(1) as f64) as f32;
                             if part > 0. {
                                 let left = if i == 0 { 6. } else { 0. };
                                 let right = if x + part >= width - 0.01 { 6. } else { 0. };
@@ -682,7 +795,7 @@ impl Report {
                             .muted();
                     } else if self.bytes > 0 {
                         ui.row().w_fill().gap(16).children(|ui| {
-                            for (i, (title, bytes)) in self
+                            for (i, category) in self
                                 .breakdown
                                 .iter()
                                 .take(if w >= 1320. {
@@ -697,8 +810,9 @@ impl Report {
                                 ui.row().gap(6).children(|ui| {
                                     theme::swatch(ui, Color::hex(COLORS[i]), 9.);
                                     ui.text(format!(
-                                        "{title} {:.1}%",
-                                        *bytes as f64 * 100. / self.bytes as f64
+                                        "{} {:.1}%",
+                                        category.title,
+                                        category.bytes as f64 * 100. / self.bytes as f64
                                     ))
                                     .text_sm()
                                     .muted();
@@ -719,21 +833,28 @@ impl Report {
     ) {
         let p = Palette::of(&ui.theme());
         let (_, area) = ui.scroll().fill().gap(16).children_with_response(|ui| {
-            for (range, heading, icon) in [
-                (0..self.candidates, "清理候选", Icon::Modules),
-                (
-                    self.candidates..self.groups.len(),
-                    "核对与保留",
-                    Icon::ShieldCheck,
-                ),
-            ] {
-                if range.is_empty() {
-                    continue;
-                }
-                let section = &self.groups[range.clone()];
-                let picked: Totals = section.iter().map(|(_, g)| g.picked).sum();
-                let available: usize = section.iter().map(|(_, g)| g.available).sum();
-                let review = range.start == self.candidates;
+            for i in 0..self.breakdown.len() {
+                ui.key(self.breakdown[i].title, |ui| {
+                    ui.column()
+                        .w_fill()
+                        .px(20)
+                        .py(16)
+                        .gap(12)
+                        .bg(p.toolbar)
+                        .bordered()
+                        .rounded(10)
+                        .children(|ui| {
+                            let category = &mut self.breakdown[i];
+                            let range = category.groups.clone();
+                            category.header(ui, &mut self.groups[range.clone()], unit);
+                            if !category.collapsed {
+                                self.tiles(ui, range, unit, size);
+                            }
+                        });
+                });
+            }
+            let range = self.candidates..self.groups.len();
+            if !range.is_empty() {
                 ui.column()
                     .w_fill()
                     .px(20)
@@ -743,57 +864,43 @@ impl Report {
                     .bordered()
                     .rounded(10)
                     .children(|ui| {
+                        let section = &mut self.groups[range.clone()];
+                        let picked: Totals = section.iter().map(|(_, g)| g.picked).sum();
                         ui.row().w_fill().gap(8).children(|ui| {
-                            ui.icon(icon).size(18).text_color(p.accent_fg);
-                            ui.text(heading).text_size(15).font_semibold();
+                            ui.icon(Icon::ShieldCheck).size(18).text_color(p.accent_fg);
+                            ui.text("核对与保留").text_size(15).font_semibold();
                             ui.text(format!("{} 项", range.len())).text_sm().muted();
-                            if review && picked.files > 0 {
+                            if picked.files > 0 {
                                 ui.text(picked.label(unit))
                                     .text_color(p.accent_fg)
                                     .font_medium()
                                     .tabular_nums(true);
                             }
                             ui.spacer();
-                            if (review && (picked.files == 0 || ui.available_width() >= 800.))
-                                || available == 0
-                            {
-                                ui.text(if review {
-                                    "不计入候选目录合计"
-                                } else {
-                                    "没有可勾选的文件，请检查快照索引"
-                                })
-                                .text_sm()
-                                .muted();
+                            if picked.files == 0 || ui.available_width() >= 800. {
+                                ui.text("不计入候选目录合计").text_sm().muted();
                             }
-                            if available > 0 {
-                                let label = if review {
-                                    "全选核对文件"
-                                } else {
-                                    "全选候选"
-                                };
-                                if let Some(checked) = picked.check(ui, available, label, label) {
-                                    for (_, group) in &mut self.groups[range.clone()] {
-                                        group.set(checked);
-                                    }
-                                    ui.request_repaint();
-                                }
-                            }
+                            select_all(ui, section, picked, "全选核对文件", "全选核对文件");
                         });
                         ui.separator();
-                        ui.grid(88. + size).w_fill().gap(8).children(|ui| {
-                            for i in range {
-                                let (title, group) = &mut self.groups[i];
-                                if group.tile(ui, title, unit, size) {
-                                    self.open_group = Some(i);
-                                    self.expanded = Some(0);
-                                    self.files = FileList::default();
-                                }
-                            }
-                        });
+                        self.tiles(ui, range, unit, size);
                     });
             }
         });
         scroll.track(area);
+    }
+
+    fn tiles(&mut self, ui: &mut Ui<'_>, range: Range<usize>, unit: &Unit, size: f32) {
+        ui.grid(88. + size).w_fill().gap(8).children(|ui| {
+            for i in range {
+                let (title, group) = &mut self.groups[i];
+                if group.tile(ui, title, unit, size) {
+                    self.open_group = Some(i);
+                    self.expanded = None;
+                    self.files = FileList::default();
+                }
+            }
+        });
     }
 
     fn entries(
@@ -814,7 +921,7 @@ impl Report {
         if !ui.is_dialog_open(ID) {
             ui.open_dialog(ID);
         }
-        let name = group.app.as_deref().unwrap_or(title).to_owned();
+        let name = group.name(title).to_owned();
         let file = *title == FILES;
         let (w, h) = ui.window_size();
         let height = if file && n <= 2 {
@@ -891,7 +998,7 @@ impl Report {
                                 .w(120)
                                 .changed()
                         {
-                            self.expanded = Some(0);
+                            self.expanded = None;
                             self.files = FileList::default();
                         }
                         close = ui
