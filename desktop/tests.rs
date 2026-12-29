@@ -1356,11 +1356,36 @@ fn categories_rules_and_dpi() {
         modified: None,
         has_children: false,
     };
-    let protected_only = crate::cleanup::Report::from(dir_lens::db::CleanupScan {
+    let file = std::path::Path::new(r"C:\Shared\Intel\GCC\gcc_svc_log_2024-02-29.txt");
+    let review_only = crate::cleanup::Report::from(dir_lens::db::CleanupScan {
         candidates: Vec::new(),
         protected: vec![recovery],
+        xml: Some(db::XmlReview {
+            paths: 3993,
+            files: vec![dir_lens::model::FileEntry {
+                name: "crashdump.dmp".into(),
+                path: r"C:\示例应用\Reports\crashdump.dmp".into(),
+                bytes: Some("32768".into()),
+                size_state: "indexed",
+                attributes: Some(32),
+                modified: None,
+                attribution: rules.explain_file(std::path::Path::new(r"C:\示例应用\Reports\crashdump.dmp"), Some(32)),
+            }],
+        }),
+        files: vec![dir_lens::model::FileEntry {
+            name: "gcc_svc_log_2024-02-29.txt".into(),
+            path: file.to_string_lossy().into_owned(),
+            bytes: Some("4096".into()),
+            size_state: "indexed",
+            attributes: Some(32),
+            modified: None,
+            attribution: rules.explain_file(file, Some(32)),
+        }],
     });
-    assert_eq!((protected_only.count, protected_only.bytes, protected_only.missing), (0, 0, 0));
+    assert_eq!((review_only.count, review_only.bytes, review_only.missing), (0, 0, 0));
+    let original = app.analysis.cleanup.replace(review_only);
+    dpi_dark(&mut app, 760, 580, 1., "cleanup-xml-small");
+    app.analysis.cleanup = original;
     dpi(&mut app, 1400, 880, 1., "cleanup");
     dpi_dark(&mut app, 760, 580, 1., "cleanup-small");
     click(&mut app, (1318., 360.));

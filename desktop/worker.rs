@@ -40,7 +40,7 @@ pub enum Work {
     Probe,
     Client(crate::client::Request),
     Insights,
-    Cleanup,
+    Cleanup(Option<PathBuf>),
     Large,
     Duplicates(u64, Arc<db::duplicates::Progress>),
     Software,
@@ -346,7 +346,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Event::PathTrend(path, points)
                 }
                 Work::Insights => Event::Insights(Box::new(svc.special_locations(current()?.id)?)),
-                Work::Cleanup => Event::Cleanup(svc.cleanup_candidates(current()?.id)?),
+                Work::Cleanup(xml) => Event::Cleanup(svc.cleanup_with_xml(current()?.id, xml)?),
                 Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
                         notify(connection(false));

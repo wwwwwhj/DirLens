@@ -12,7 +12,7 @@ use std::{cmp::Reverse, collections::BTreeMap};
 struct Group {
     bytes: u128,
     missing: usize,
-    rows: Vec<Directory>,
+    rows: Vec<FileEntry>,
 }
 
 pub struct Report {
@@ -20,6 +20,7 @@ pub struct Report {
     selected: usize,
     expanded: Option<usize>,
     ascending: bool,
+    xml_paths: usize,
     pub count: usize,
     pub bytes: u128,
     pub missing: usize,
@@ -41,7 +42,7 @@ fn category(at: &Attribution) -> &'static str {
     }
 }
 
-fn size(row: &Directory) -> Option<u128> {
+fn size(row: &FileEntry) -> Option<u128> {
     match row.size_state {
         "indexed" | "rolled_up" => row.bytes.as_ref()?.parse().ok(),
         _ => None,
@@ -49,9 +50,31 @@ fn size(row: &Directory) -> Option<u128> {
 }
 
 const PROTECTED: &str = "保护项（不计入）";
+const XML: &str = "XML 核对（不计入）";
+const FILES: &str = "文件核对（不计入）";
 
 impl Group {
     fn push(&mut self, row: Directory) {
+        self.push_entry(FileEntry {
+            name: row.name,
+            path: row.path,
+            bytes: row.bytes,
+            size_state: row.size_state,
+            attributes: row.attributes,
+            modified: row.modified,
+            attribution: row.attribution,
+        });
+    }
+
+    fn from_files(rows: Vec<FileEntry>) -> Self {
+        let mut group = Self::default();
+        for row in rows {
+            group.push_entry(row);
+        }
+        group
+    }
+
+    fn push_entry(&mut self, row: FileEntry) {
         if let Some(n) = size(&row) {
             self.bytes += n;
         } else {
@@ -75,6 +98,16 @@ impl From<dir_lens::db::CleanupScan> for Report {
         let missing = groups.values().map(|g| g.missing).sum();
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by_key(|(_, group)| Reverse(group.bytes));
+        if !scan.files.is_empty() {
+            groups.push((FILES, Group::from_files(scan.files)));
+        }
+        let mut selected = 0;
+        let mut xml_paths = 0;
+        if let Some(xml) = scan.xml {
+            selected = groups.len();
+            xml_paths = xml.paths;
+            groups.push((XML, Group::from_files(xml.files)));
+        }
         if !scan.protected.is_empty() {
             let mut protected = Group::default();
             for row in scan.protected {
@@ -90,16 +123,17 @@ impl From<dir_lens::db::CleanupScan> for Report {
             bytes,
             missing,
             groups,
-            selected: 0,
+            selected,
+            xml_paths,
             expanded: Some(0),
             ascending: false,
         }
     }
 }
 
-const COLORS: [u32; 10] = [
+const COLORS: [u32; 12] = [
     0x4895FF, 0x45C8A0, 0xA587FA, 0xFFAB4D, 0x22BBD4, 0x7188F8, 0xF6758D, 0xA4ADBB, 0xA6856B,
-    0x8794A5,
+    0x8794A5, 0x779BB2, 0x8794A5,
 ];
 
 fn total(bytes: u128, missing: usize, n: usize, unit: &Unit) -> String {
@@ -122,7 +156,7 @@ impl Lens {
                 .description("请先点击顶栏「采集快照」，获取当前盘的目录与文件索引。");
             return;
         }
-        let mut rescan = false;
+        let mut rescan = None;
         let mut target = None;
         let unit = &self.prefs.unit;
         ui.column().fill().p(20).gap(16).children(|ui| {
@@ -135,7 +169,7 @@ impl Lens {
             }
             let Some(report) = &mut self.analysis.cleanup else {
                 ui.alert(&self.notice).danger();
-                rescan = ui.button("重新扫描").icon(Icon::Refresh).clicked();
+                rescan = scan_buttons(ui);
                 return;
             };
             rescan = report.summary(ui, w, unit);
@@ -147,27 +181,44 @@ impl Lens {
             }
             ui.row().fill().gap(14).children(|ui| {
                 report.categories(ui, w, unit, &mut self.scroll);
-                target = report.entries(ui, unit, &mut self.scroll);
+                target = report.entries(ui, w, unit, &mut self.scroll);
             });
         });
-        if rescan {
+        if let Some(work) = rescan {
             self.notice.clear();
-            self.analysis.cleanup = None;
-            self.send(Work::Cleanup);
+            self.send(work);
         } else if let Some(path) = target {
             self.locate(path);
         }
     }
 }
 
+fn scan_buttons(ui: &mut Ui<'_>) -> Option<Work> {
+    if ui
+        .button("用 XML 扫描")
+        .tooltip("选择本地 kclear XML，仅在本次扫描中补充文件核对项。")
+        .clicked()
+    {
+        return rfd::FileDialog::new()
+            .add_filter("XML", &["xml"])
+            .pick_file()
+            .map(|file| Work::Cleanup(Some(file)));
+    }
+    ui.button("重新扫描")
+        .icon(Icon::Refresh)
+        .tooltip("仅使用内置规则重新扫描当前快照。要更新磁盘内容，请重新采集快照。")
+        .clicked()
+        .then_some(Work::Cleanup(None))
+}
+
 impl Report {
-    fn summary(&self, ui: &mut Ui<'_>, w: f32, unit: &Unit) -> bool {
+    fn summary(&self, ui: &mut Ui<'_>, w: f32, unit: &Unit) -> Option<Work> {
         let p = Palette::of(&ui.theme());
-        let mut rescan = false;
+        let mut rescan = None;
         let wide = w >= 1080.;
         let candidates = &self.groups[..self
             .groups
-            .partition_point(|(title, _)| *title != PROTECTED)];
+            .partition_point(|(title, _)| !matches!(*title, PROTECTED | FILES | XML))];
         ui.row()
             .w_fill()
             .p(18)
@@ -242,11 +293,7 @@ impl Report {
                         });
                     }
                 });
-                rescan = ui
-                    .button("重新扫描")
-                    .icon(Icon::Refresh)
-                    .tooltip("使用当前快照重新匹配规则。要更新磁盘内容，请重新采集快照。")
-                    .clicked();
+                rescan = scan_buttons(ui);
             });
         rescan
     }
@@ -279,7 +326,7 @@ impl Report {
                         .hover(|s| s.bg(if active { p.selected_bg } else { p.hover_bg }))
                         .children_with_response(|ui| {
                             theme::swatch(ui, Color::hex(COLORS[i]), 11.);
-                            ui.text(*title)
+                            ui.text(title.trim_end_matches("（不计入）"))
                                 .text_size(if w > 1100. { 14 } else { 13 })
                                 .w_fill()
                                 .truncate()
@@ -297,7 +344,7 @@ impl Report {
                     }
                 }
                 ui.separator();
-                ui.text("合计已排除嵌套的重复项，实际可释放空间可能更小。")
+                ui.text("文件核对、XML 核对和保护项不计入候选目录合计。")
                     .text_sm()
                     .muted();
             });
@@ -307,6 +354,7 @@ impl Report {
     fn entries(
         &mut self,
         ui: &mut Ui<'_>,
+        w: f32,
         unit: &Unit,
         scroll: &mut WorkspaceScroll,
     ) -> Option<String> {
@@ -336,14 +384,28 @@ impl Report {
                         self.expanded = Some(0);
                     }
                     ui.spacer();
-                    ui.text(format!(
-                        "{} 项  ·  合计 {}",
-                        count(n as u32),
-                        total(group.bytes, group.missing, n, unit)
-                    ))
-                    .font_medium()
-                    .tabular_nums(true);
+                    let mut summary = format!("{} 项", count(n as u32));
+                    if w >= 960. || !matches!(*title, FILES | XML | PROTECTED) {
+                        summary.push_str(&format!(
+                            "  ·  合计 {}",
+                            total(group.bytes, group.missing, n, unit)
+                        ));
+                    }
+                    ui.text(summary).font_medium().tabular_nums(true);
                 });
+                if *title == XML {
+                    ui.text(format!(
+                        "已解析 {} 个目录模板，仅显示内置扫描之外的匹配文件。",
+                        self.xml_paths
+                    ))
+                    .text_sm()
+                    .muted();
+                    if n == 0 {
+                        ui.empty("本次没有新增文件").icon(Icon::Search);
+                        return;
+                    }
+                }
+                let file = matches!(*title, FILES | XML);
                 ui.key((*title, self.ascending), |ui| {
                     let area = ui
                         .list(n)
@@ -361,13 +423,19 @@ impl Report {
                             let expanded = self.expanded == Some(i);
                             ui.column().w_fill().gap(0).children(|ui| {
                                 ui.separator();
-                                if entry(ui, row, unit, expanded) {
+                                if entry(ui, row, unit, expanded, file) {
                                     self.expanded = (!expanded).then_some(i);
                                 }
                                 if expanded {
                                     ui.column().w_fill().pb(12).children(|ui| {
                                         if details(ui, &row.attribution.classification) {
-                                            target = Some(row.path.clone());
+                                            target = if file {
+                                                std::path::Path::new(&row.path)
+                                                    .parent()
+                                                    .map(|p| p.to_string_lossy().into_owned())
+                                            } else {
+                                                Some(row.path.clone())
+                                            };
                                         }
                                     });
                                 }
@@ -380,7 +448,7 @@ impl Report {
     }
 }
 
-fn entry(ui: &mut Ui<'_>, row: &Directory, unit: &Unit, expanded: bool) -> bool {
+fn entry(ui: &mut Ui<'_>, row: &FileEntry, unit: &Unit, expanded: bool, file: bool) -> bool {
     let p = Palette::of(&ui.theme());
     let at = &row.attribution;
     let c = &at.classification;
@@ -399,7 +467,11 @@ fn entry(ui: &mut Ui<'_>, row: &Directory, unit: &Unit, expanded: bool) -> bool 
         .rounded(6)
         .hover(|s| s.bg(p.hover_bg))
         .children_with_response(|ui| {
-            icons::folder(ui);
+            if file {
+                icons::file(ui);
+            } else {
+                icons::folder(ui);
+            }
             ui.column().w_fill().gap(5).children(|ui| {
                 ui.row().w_fill().gap(9).children(|ui| {
                     ui.text(&name)

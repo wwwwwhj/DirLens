@@ -501,6 +501,9 @@ impl Rules {
     pub fn explain_file(&self, path: &Path, attributes: Option<u32>) -> Attribution {
         self.classify(path, attributes, true).0
     }
+    pub(crate) fn scan_root(&self, key: &str) -> Option<&Path> {
+        self.catalog.roots.get(key).map(|p| p.as_path())
+    }
     pub(crate) fn protected_scan_paths(&self) -> HashMap<String, &'static str> {
         // 这些位置也会出现在磁盘工具的结果页，仅展示实际占用，不能作为清理候选。
         let roots = &self.catalog.roots;

@@ -17,7 +17,7 @@ use std::{
 
 mod capture;
 mod cleanup;
-pub use cleanup::{CleanupScan, cleanup_candidates};
+pub use cleanup::{CleanupScan, XmlReview, cleanup_candidates, cleanup_with_xml};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -3470,6 +3470,139 @@ mod size_tests {
         assert!(includes_package(&conn));
         insert_files(&mut conn, id, &[file("user.txt")], true).unwrap();
         assert!(!includes_package(&conn));
+    }
+
+    #[test]
+    fn cleanup_mixed_files_respect_snapshot_age_and_directory_boundaries() {
+        let (_home, mut conn, id) = populate("file-review", &[]);
+        let mut catalog = crate::software::Catalog::default();
+        catalog.roots.insert("ProgramData".into(), r"C:\Shared".into());
+        catalog.roots.insert("RoamingAppData".into(), r"C:\Roaming".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let logs = r"C:\Shared\Intel\GCC";
+        let emoji = r"C:\Roaming\Tencent\QQTempSys";
+        let other = r"C:\Shared\Intel\GCC\Other";
+        let dirs = [logs, emoji, other].into_iter().map(|path| NativeRow {
+            path: path.into(), bytes: Some(100), attributes: Some(16), modified: None,
+        }).collect();
+        insert(&mut conn, id, prepare(r"C:\", dirs, &rules, &[]).unwrap()).unwrap();
+        let end = 1_800_000_000_000_i64;
+        let cutoff = end - 7 * 86_400_000;
+        conn.execute("UPDATE snapshot SET finished=?1 WHERE id=?2", params![end, id]).unwrap();
+        let file = |dir, name: &str, modified, attrs| StoredFile {
+            parent_id: Some(find_directory(&conn, id, dir).unwrap().id),
+            name: name.into(), bytes: Some(10), modified, attrs: Some(attrs),
+        };
+        let log = "GCC_SVC_LOG_2024-02-29.txt";
+        let picture = "abcdefghijklmnopqrstuvw.jpg";
+        let files = [
+            file(logs, log, None, 32),
+            file(logs, "gcc_svc_log_2025-02-29.txt", None, 32),
+            file(logs, "gcc_svc_log_2025-01-01.txt", None, 0x400),
+            file(logs, "IGCCSvc.db", None, 32),
+            file(other, log, None, 32),
+            file(emoji, picture, Some(cutoff), 32),
+            file(emoji, "abcdefghijklmnopqrstuvw.png", Some(cutoff + 1), 32),
+            file(emoji, "abcdefghijklmnopqrstuvw.gif", None, 32),
+            file(emoji, "abcdefghijklmnopqrstuvw.bmp", Some(end + 1), 32),
+            file(emoji, "abcdefghijklmnopqrstuvw.exe", Some(cutoff), 32),
+        ];
+        let scan = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap().files
+            .into_iter().map(|f| f.name).collect::<Vec<_>>();
+        insert_files(&mut conn, id, &files, false).unwrap();
+        assert!(scan(&conn).is_empty());
+        insert_files(&mut conn, id, &[], true).unwrap();
+        let mut names = scan(&conn);
+        names.sort();
+        assert_eq!(names, [log, picture]);
+        conn.execute("UPDATE directory SET attrs=1024 WHERE search=?1", [logs.to_lowercase()]).unwrap();
+        assert_eq!(scan(&conn), [picture]);
+    }
+
+    #[test]
+    fn cleanup_xml_only_adds_distinct_uncovered_files_in_scope() {
+        let root = r"C:\Local\Demo";
+        let cache = r"C:\Local\Demo\Profile\Cache";
+        let deep = r"C:\Local\Demo\Profile\Cache\deep";
+        let old = r"C:\Local\Lenovo\devicecenter\oldvirs";
+        let (home, mut conn, id) = populate("cleanup-xml", &[
+            (root, Some(100)), (r"C:\Local\Demo\Profile", Some(80)),
+            (cache, Some(60)), (deep, Some(30)), (old, Some(10)),
+        ]);
+        let mut catalog = crate::software::Catalog::default();
+        catalog.roots.insert("LocalAppData".into(), r"C:\Local".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let xml = home.0.join("rules.xml");
+        let source = r#"<kclear><softs><item defsel="1"><os><execute>
+            <dir path="%LocalAppData%\Demo" wildcard="*.log;*.dmp" recursion="1" depth="2"/>
+            <dir path="%LocalAppData%\Demo\%enum%\Cache" wildcard="data_*;f_*;*.log" recursion="0"/>
+            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0" filtration="user.tmp"/>
+            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0" filetimelimit="1440"/>
+            <dir path="%LocalAppData%\Demo\..\Demo" wildcard="*.tmp" recursion="0"/>
+            <dir path="%LocalAppData%\Demo" wildcard="*.*" recursion="0"/>
+            </execute></os><uninstall_residual_rule><os><execute>
+            <dir path="%LocalAppData%\Demo" wildcard="*.tmp" recursion="0"/>
+            </execute></os></uninstall_residual_rule></item></softs></kclear>"#;
+        fs::write(&xml, source).unwrap();
+        let scan = |conn: &Connection| cleanup_with_xml(conn, id, &rules, Some(&xml));
+        assert!(scan(&conn).is_err());
+        let file = |dir, name: &str, attrs| StoredFile {
+            parent_id: Some(find_directory(&conn, id, dir).unwrap().id),
+            name: name.into(), bytes: Some(10), modified: None, attrs: Some(attrs),
+        };
+        let mixed = file(old, "personal.txt", 32);
+        let files = [
+            file(old, "crithash.db192431", 32), file(root, "user.tmp", 32),
+            file(root, "cloud.dmp", 0x1000), file(root, "crash.DMP", 32),
+            file(cache, "app.log", 32), file(cache, "000001.log", 32),
+            file(cache, "f_000abc", 32), file(cache, "data_42", 32),
+            file(deep, "deep.log", 32),
+        ];
+        insert_files(&mut conn, id, &files, true).unwrap();
+        let report = scan(&conn).unwrap();
+        assert!(report.candidates.iter().any(|d| d.path == old));
+        assert!(report.files.is_empty());
+        let xml_report = report.xml.unwrap();
+        assert_eq!(xml_report.paths, 2);
+        let mut names = xml_report.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["app.log", "crash.DMP", "f_000abc"]);
+        insert_files(&mut conn, id, &[mixed], true).unwrap();
+        conn.execute("UPDATE directory SET attrs=1024 WHERE name='Profile'", []).unwrap();
+        let report = scan(&conn).unwrap();
+        assert!(!report.candidates.iter().any(|d| d.path == old));
+        assert_eq!(report.xml.unwrap().files.len(), 1);
+        fs::write(&xml, source.trim_end_matches("</kclear>")).unwrap();
+        assert!(scan(&conn).is_err());
+    }
+
+    #[test]
+    fn updater_scan_requires_known_layout_and_counts_pending_once() {
+        let (_home, mut conn, id) = populate("updater-scan", &[]);
+        let mut catalog = crate::software::Catalog::default();
+        catalog.roots.insert("LocalAppData".into(), r"C:\Local".into());
+        let rules = Rules::load(&catalog).unwrap();
+        let root = r"C:\Local\openfilm-desktop-updater";
+        let pending = r"C:\Local\openfilm-desktop-updater\pending";
+        let dirs = [root, pending].into_iter().map(|path| NativeRow {
+            path: path.into(), bytes: Some(100), attributes: Some(16), modified: None,
+        }).collect();
+        insert(&mut conn, id, prepare(r"C:\", dirs, &rules, &[]).unwrap()).unwrap();
+        let root_id = find_directory(&conn, id, root).unwrap().id;
+        let pending_id = find_directory(&conn, id, pending).unwrap().id;
+        let scan = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap()
+            .candidates.into_iter().map(|d| d.id).collect::<Vec<_>>();
+        let file = |parent, name: &str| StoredFile {
+            parent_id: Some(parent), name: name.into(), bytes: Some(50), modified: None, attrs: Some(32),
+        };
+        insert_files(&mut conn, id, &[file(pending_id, "Setup.exe")], true).unwrap();
+        assert_eq!(scan(&conn), [pending_id]);
+        insert_files(&mut conn, id, &[file(root_id, "installer.exe")], false).unwrap();
+        assert_eq!(scan(&conn), [pending_id]);
+        insert_files(&mut conn, id, &[file(root_id, "current.blockmap")], true).unwrap();
+        assert_eq!(scan(&conn), [root_id]);
+        insert_files(&mut conn, id, &[file(root_id, "notes.txt")], true).unwrap();
+        assert_eq!(scan(&conn), [pending_id]);
     }
 
     #[test]

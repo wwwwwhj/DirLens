@@ -1,4 +1,6 @@
 use super::{directories_by_ids, files};
+mod review;
+mod xml;
 use crate::{inspect, model::*, rules::Rules};
 use rusqlite::{Connection, params};
 use std::{
@@ -9,6 +11,13 @@ use std::{
 pub struct CleanupScan {
     pub candidates: Vec<Directory>,
     pub protected: Vec<Directory>,
+    pub files: Vec<FileEntry>,
+    pub xml: Option<XmlReview>,
+}
+
+pub struct XmlReview {
+    pub paths: usize,
+    pub files: Vec<FileEntry>,
 }
 
 // 部分精确缓存规则只匹配目录本身，子目录会重新继承更上层的应用保护。
@@ -53,7 +62,7 @@ fn app_context(at: &Attribution) -> Option<&'static str> {
     }
 }
 
-// 这两个路径的用途由文件布局推断，索引不完整或混入其他文件时不统计整棵目录。
+// 这些路径的用途由文件布局推断，索引不完整或混入其他文件时不统计整棵目录。
 fn matches_files(
     conn: &Connection,
     id: i64,
@@ -61,9 +70,32 @@ fn matches_files(
     hint: &Attribution,
     special: u32,
 ) -> Result<bool> {
-    let dumps = match hint.evidence.first().map(|e| e.scope.as_str()) {
-        Some("ProgramData/NVIDIA/Streamline/Client-Win64-Shipping") => true,
-        Some("ProgramData/Lenovo/LeAppStore/cicada") => false,
+    enum Layout {
+        Dumps,
+        Packages,
+        Updater,
+        UpdateLogs,
+        BaiduLogs,
+        Icons,
+        MusicUpdate,
+        Symbols,
+        LenovoDefinitions,
+    }
+    let layout = match hint.evidence.first().map(|e| e.scope.as_str()) {
+        Some("ProgramData/NVIDIA/Streamline/Client-Win64-Shipping") => Layout::Dumps,
+        Some("ProgramData/Lenovo/LeAppStore/cicada") => Layout::Packages,
+        Some("ProgramData/USOShared/Logs/System" | "ProgramData/USOShared/Logs/User") => {
+            Layout::UpdateLogs
+        }
+        Some("RoamingAppData/BaiduYunKernel/Data") => Layout::BaiduLogs,
+        Some(
+            "ProgramData/Lenovo/LeAppStore/dytRepo" | "ProgramData/Lenovo/LeAppStore/defDytRepo",
+        ) => Layout::Icons,
+        Some("RoamingAppData/Tencent/QQMusic/QQMusicUp") => Layout::MusicUpdate,
+        Some("ProgramData/Dbg/sym") => Layout::Symbols,
+        Some("LocalAppData/Lenovo/devicecenter/oldvirs") => Layout::LenovoDefinitions,
+        // 只有显式命中 scanOnly 规则的更新器才会进入这里。
+        Some(s) if s.starts_with("LocalAppData/") && s.ends_with("-updater") => Layout::Updater,
         _ => return Ok(true),
     };
     if !super::has_files(conn, id)? {
@@ -74,7 +106,8 @@ fn matches_files(
     if total == 0 || total as usize != files.len() {
         return Ok(false);
     }
-    Ok(files.iter().all(|f| {
+    let mut primary = false;
+    let valid = files.iter().all(|f| {
         if f.bytes.is_none() || f.attributes.is_some_and(|a| a & special != 0) {
             return false;
         }
@@ -82,32 +115,110 @@ fn matches_files(
             return false;
         };
         let name = name.to_ascii_lowercase();
-        if dumps {
-            let Some(parent) = f
-                .path
-                .parent()
-                .and_then(|p| p.strip_prefix(&root).ok())
-                .and_then(Path::to_str)
-            else {
-                return false;
-            };
-            parent.len() == 10
-                && parent.bytes().all(|c| c.is_ascii_digit())
-                && name
-                    .strip_prefix("sl-sha-")
-                    .and_then(|s| s.strip_suffix(".dmp"))
-                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        } else {
-            f.path.parent() == Some(root.as_path())
-                && name
-                    .strip_suffix(".exe")
-                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        let Some(parent) = f
+            .path
+            .parent()
+            .and_then(|p| p.strip_prefix(&root).ok())
+            .and_then(Path::to_str)
+        else {
+            return false;
+        };
+        match layout {
+            Layout::Dumps => {
+                parent.len() == 10
+                    && parent.bytes().all(|c| c.is_ascii_digit())
+                    && name
+                        .strip_prefix("sl-sha-")
+                        .and_then(|s| s.strip_suffix(".dmp"))
+                        .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            }
+            Layout::Updater if parent.eq_ignore_ascii_case("pending") => {
+                matches!(name.as_str(), "current.blockmap" | "update-info.json")
+                    || name.ends_with(".exe")
+            }
+            Layout::Symbols => {
+                if parent.is_empty() {
+                    return name == "pingme.txt";
+                }
+                let Some((module, version)) = parent.split_once('\\') else {
+                    return false;
+                };
+                let module = module.to_ascii_lowercase();
+                if !(module.ends_with(".pdb") || module.ends_with(".dll"))
+                    || !(8..=40).contains(&version.len())
+                    || !version.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+                primary |= name == module;
+                name == module
+                    || name
+                        .strip_prefix("download")
+                        .and_then(|n| n.strip_suffix(".error"))
+                        .is_some_and(|n| n.len() == 32 && n.bytes().all(|c| c.is_ascii_hexdigit()))
+            }
+            _ if !parent.is_empty() => false,
+            Layout::LenovoDefinitions => {
+                let Some((base, time)) = name.split_at_checked(name.len().saturating_sub(6)) else {
+                    return false;
+                };
+                primary |= base == "crithash.db";
+                matches!(
+                    base,
+                    "crithash.db"
+                        | "prop.db"
+                        | "hwl.db"
+                        | "pset.db"
+                        | "troj.db"
+                        | "wlst.db"
+                        | "libvxf.vdl"
+                        | "libvxf.vds"
+                        | "libvxf.tdl"
+                        | "libvxf.dat"
+                ) && chrono::NaiveTime::parse_from_str(time, "%H%M%S").is_ok()
+            }
+            Layout::Updater => {
+                primary |= name == "installer.exe";
+                matches!(name.as_str(), "installer.exe" | "current.blockmap")
+            }
+            Layout::Packages => name
+                .strip_suffix(".exe")
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+            Layout::UpdateLogs => name.ends_with(".etl"),
+            Layout::BaiduLogs => name.starts_with("baidukernel_") && name.ends_with(".log"),
+            Layout::Icons => {
+                primary |= name.ends_with(".ico");
+                name.ends_with(".ico") || name == "softinfos.txt"
+            }
+            Layout::MusicUpdate => {
+                primary |= name == "qqmusicupforceqmdl.exe";
+                matches!(name.as_str(), "qqmusicupforceqmdl.exe" | "qqmusicupconfig")
+            }
         }
-    }))
+    });
+    // 单独的更新记录、图标清单或下载错误不能证明主体缓存仍存在。
+    let needs_primary = matches!(
+        layout,
+        Layout::Updater
+            | Layout::Icons
+            | Layout::Symbols
+            | Layout::MusicUpdate
+            | Layout::LenovoDefinitions
+    );
+    Ok(valid && (!needs_primary || primary))
 }
 
 /// 读取全量候选，不受洞察摘要每组只保留前 25 项的限制。
 pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<CleanupScan> {
+    cleanup_with_xml(conn, id, rules, None)
+}
+
+pub fn cleanup_with_xml(
+    conn: &Connection,
+    id: i64,
+    rules: &Rules,
+    xml: Option<&Path>,
+) -> Result<CleanupScan> {
     let schema = files::bind(conn, id)?;
     let names = serde_json::to_string(&Rules::scan_names()?)
         .map_err(|e| Error::new("rules", e.to_string()))?;
@@ -236,9 +347,12 @@ pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<C
         c.precondition = Some("受保护，仅用于核对占用，不计入清理候选。".into());
         true
     });
+    let (files, xml) = review::scan(conn, id, rules, &rows, &links, special, xml)?;
     Ok(CleanupScan {
         candidates: rows,
         protected,
+        files,
+        xml,
     })
 }
 
