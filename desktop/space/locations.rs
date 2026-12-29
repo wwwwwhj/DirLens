@@ -53,6 +53,7 @@ fn status(value: CheckStatus) -> &'static str {
 
 pub(super) fn show(
     ui: &mut Ui<'_>,
+    w: f32,
     report: &StorageInsights,
     category: &mut Option<usize>,
     unit: &Unit,
@@ -63,7 +64,7 @@ pub(super) fn show(
     let mut target = None;
     let selected = category.get_or_insert(0);
     let tiers = &report.regret_tiers;
-    let width = (ui.window_size().0 * 0.26).clamp(236., 348.);
+    let width = (w * 0.26).clamp(236., 348.);
     ui.row().fill().gap(14).children(|ui| {
         let (_, area) = ui
             .scroll()

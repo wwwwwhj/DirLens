@@ -5,8 +5,20 @@ use crate::{
     zh::*,
 };
 use cpui::{Color, IconName as Icon, Rect, Sizing, Ui};
-use dir_lens::{model::*, settings::Unit};
-use std::{cmp::Reverse, collections::BTreeMap};
+use dir_lens::{model::*, service::Service, settings::Unit};
+use std::{cmp::Reverse, collections::BTreeMap, path::PathBuf};
+
+pub const SCOPE: &str = r"C:\";
+
+pub fn scan(svc: &Service, xml: Option<PathBuf>) -> Result<Option<Report>> {
+    // 清理使用独立的已挂载卷快照，不能替换目录树正在使用的 snapshot。
+    let snapshots = svc.snapshots(SCOPE.to_owned())?;
+    let Some(s) = snapshots.iter().find(|s| s.require_current().is_ok()) else {
+        return Ok(None);
+    };
+    let rows = svc.cleanup_with_xml(s.id, xml)?;
+    Ok(Some(Report::new(s.started as i64, rows)))
+}
 
 #[derive(Default)]
 struct Group {
@@ -16,6 +28,7 @@ struct Group {
 }
 
 pub struct Report {
+    pub started: i64,
     groups: Vec<(&'static str, Group)>,
     selected: usize,
     expanded: Option<usize>,
@@ -84,8 +97,8 @@ impl Group {
     }
 }
 
-impl From<dir_lens::db::CleanupScan> for Report {
-    fn from(scan: dir_lens::db::CleanupScan) -> Self {
+impl Report {
+    pub fn new(started: i64, scan: dir_lens::db::CleanupScan) -> Self {
         let count = scan.candidates.len();
         let mut groups = BTreeMap::<_, Group>::new();
         for row in scan.candidates {
@@ -119,6 +132,7 @@ impl From<dir_lens::db::CleanupScan> for Report {
             group.rows.sort_by_cached_key(|row| Reverse(size(row)));
         }
         Self {
+            started,
             count,
             bytes,
             missing,
@@ -150,29 +164,29 @@ fn total(bytes: u128, missing: usize, n: usize, unit: &Unit) -> String {
 
 impl Lens {
     pub fn cleanup_view(&mut self, ui: &mut Ui<'_>, w: f32) {
-        if !self.current() {
-            ui.empty("垃圾清理")
-                .icon(Icon::HardDrive)
-                .description("请先点击顶栏「采集快照」，获取当前盘的目录与文件索引。");
-            return;
-        }
-        let mut rescan = None;
         let mut target = None;
-        let unit = &self.prefs.unit;
         ui.column().fill().p(20).gap(16).children(|ui| {
-            if self.pending {
+            if self.pending || self.job.is_some() {
                 ui.row().fill().center().gap(10).children(|ui| {
                     ui.spinner();
-                    ui.text("正在扫描快照中的缓存、日志和临时文件…");
+                    if let Some(job) = &self.job {
+                        ui.text(format!("正在采集 C 盘快照 · 已读取 {} 项", count(job.downloaded)));
+                    } else {
+                        ui.text("正在扫描快照中的缓存、日志和临时文件…");
+                    }
                 });
                 return;
             }
             let Some(report) = &mut self.analysis.cleanup else {
-                ui.alert(&self.notice).danger();
-                rescan = scan_buttons(ui);
+                if let Some(error) = &self.analysis.cleanup_error {
+                    ui.alert(error).danger();
+                } else {
+                    self.first_snapshot(ui);
+                }
                 return;
             };
-            rescan = report.summary(ui, w, unit);
+            let unit = &self.prefs.unit;
+            report.summary(ui, w, unit);
             if report.groups.is_empty() {
                 ui.empty("未发现匹配的清理候选")
                     .icon(Icon::Search)
@@ -184,16 +198,18 @@ impl Lens {
                 target = report.entries(ui, w, unit, &mut self.scroll);
             });
         });
-        if let Some(work) = rescan {
-            self.notice.clear();
-            self.send(work);
-        } else if let Some(path) = target {
-            self.locate(path);
+        if let Some(path) = target {
+            self.cleanup_return = Some(self.scope.clone());
+            if self.scope == SCOPE && self.current() {
+                self.locate(path);
+            } else {
+                self.change_drive(SCOPE.to_owned(), crate::Tab::Tree, Some(path));
+            }
         }
     }
 }
 
-fn scan_buttons(ui: &mut Ui<'_>) -> Option<Work> {
+pub fn scan_buttons(ui: &mut Ui<'_>) -> Option<Work> {
     if ui
         .button("用 XML 扫描")
         .tooltip("选择本地 kclear XML，仅在本次扫描中补充文件核对项。")
@@ -206,15 +222,15 @@ fn scan_buttons(ui: &mut Ui<'_>) -> Option<Work> {
     }
     ui.button("重新扫描")
         .icon(Icon::Refresh)
-        .tooltip("仅使用内置规则重新扫描当前快照。要更新磁盘内容，请重新采集快照。")
+        .primary()
+        .tooltip("仅使用内置规则重新扫描 C 盘快照。要更新磁盘内容，请重新采集快照。")
         .clicked()
         .then_some(Work::Cleanup(None))
 }
 
 impl Report {
-    fn summary(&self, ui: &mut Ui<'_>, w: f32, unit: &Unit) -> Option<Work> {
+    fn summary(&self, ui: &mut Ui<'_>, w: f32, unit: &Unit) {
         let p = Palette::of(&ui.theme());
-        let mut rescan = None;
         let wide = w >= 1080.;
         let candidates = &self.groups[..self
             .groups
@@ -293,9 +309,7 @@ impl Report {
                         });
                     }
                 });
-                rescan = scan_buttons(ui);
             });
-        rescan
     }
 
     fn categories(&mut self, ui: &mut Ui<'_>, w: f32, unit: &Unit, scroll: &mut WorkspaceScroll) {

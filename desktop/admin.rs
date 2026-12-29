@@ -225,6 +225,7 @@ impl Lens {
                 self.admin.volumes = Some(volumes);
             }
             Reply::Refresh(removed) => {
+                self.analysis.cleanup = None;
                 self.notice = "快照已更新".into();
                 if removed.is_some_and(|id| !self.history.list.all.iter().any(|s| s.id == id)) {
                     self.load_volumes();

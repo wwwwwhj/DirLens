@@ -8,6 +8,10 @@ use tree::Quick;
 mod test_dir;
 use test_dir::TestDir;
 
+fn workspace_point(x: f32, y: f32) -> (f32, f32) {
+    (view::NAV_WIDTH + x, browse::DRIVE_HEADER + y)
+}
+
 fn click_at(ctx: &mut Context, surface: &mut Offscreen, app: &mut Lens, pos: (f32, f32)) {
     // 表单变化会改变按钮的可用状态，先让命中测试使用最新布局。
     ctx.input.pointer = Some(pos);
@@ -136,6 +140,76 @@ fn window_preferences_survive_restart_and_preserve_manual_size() {
     std::fs::remove_dir(home).unwrap();
 }
 
+fn add_sample_drives(app: &mut Lens) {
+    for (letter, label, free) in [
+        ("D", "设计素材", 738_u64),
+        ("E", "开发环境", 132),
+        ("F", "备份", 49),
+        ("G", "移动硬盘与长期归档数据", 638),
+        ("H", "外接设备", 320),
+    ] {
+        app.drives.push(DriveInfo {
+            letter: letter.into(),
+            scope: format!("{letter}:\\"),
+            label: label.into(),
+            volume_id: format!("fixture-{letter}"),
+            drive_type: "fixed",
+            total_bytes: Some((931_u64 << 30).to_string()),
+            free_bytes: Some((free << 30).to_string()),
+            used_bytes: Some(((931 - free) << 30).to_string()),
+        });
+    }
+}
+
+#[test]
+fn drive_cards_scroll_without_changing_the_workspace() {
+    let temp = TestDir::new("drive-cards");
+    let mut app = Lens::new(temp.0.clone(), true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    let generation = app.tree_gen;
+    let mut theme = style(Theme::light());
+    theme.motion = 0.;
+    let mut ctx = Context::new(theme);
+    let mut surface = Offscreen::new(760., 580., 1.).unwrap();
+    add_sample_drives(&mut app);
+    dpi(&mut app, 760, 580, 1., "drive-scroll");
+    dpi_dark(&mut app, 1400, 880, 1., "drives-dark");
+    click_at(&mut ctx, &mut surface, &mut app, (168., 36.));
+    assert_eq!(app.tree_gen, generation);
+    ctx.input.pointer = Some((270., 36.));
+    ctx.input.scroll = 2000.;
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.tree_gen, generation);
+    click_at(&mut ctx, &mut surface, &mut app, (650., 36.));
+    step(&mut app, None, "");
+    assert_eq!(app.scope, r"H:\");
+    assert!(app.tab == Tab::Tree && app.tree_gen == generation + 1);
+
+    // 重新创建工作区时末尾的当前盘应可见，再横向滚回首盘用键盘切换。
+    add_sample_drives(&mut app);
+    let mut ctx = Context::new(theme);
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    click_at(&mut ctx, &mut surface, &mut app, (650., 36.));
+    assert_eq!(app.tree_gen, generation + 1);
+    ctx.input.pointer = Some((270., 36.));
+    ctx.input.scroll_x = -2000.;
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    click_at(&mut ctx, &mut surface, &mut app, (168., 36.));
+    step(&mut app, None, "");
+    assert_eq!(app.scope, r"C:\");
+    add_sample_drives(&mut app);
+    click_at(&mut ctx, &mut surface, &mut app, (168., 36.));
+    ctx.input.push_key(Key::Tab);
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.scope, r"D:\");
+}
+
 #[test]
 fn virtual_memory_guidance_refreshes_without_snapshot() {
     use dir_lens::diagnostics::{PageFile, Policy, Pressure, SystemDrive};
@@ -196,8 +270,18 @@ fn mixed_pages_annotation_and_cancel() {
     let mut step = driver();
     step(&mut app, None, "");
     app.tree.filter.sort = Sort::Name;
-    app.task(Task::Inventory);
+    app.navigate(Tab::Cleanup);
     step(&mut app, None, "");
+    assert!(app.analysis.cleanup.is_none() && app.notice.is_empty());
+    dpi(&mut app, 1400, 880, 1., "cleanup-first-run");
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    click_at(&mut ctx, &mut surface, &mut app, (784., 514.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Cleanup && app.analysis.cleanup.is_some(), "{}", app.notice);
+    app.receive(Event::Cleanup(Err(Error::new("read_error", "无法读取 XML"))));
+    assert!(app.analysis.cleanup.is_some() && app.analysis.cleanup_error.is_none());
+    app.navigate(Tab::Tree);
     assert_eq!(
         app.snap.as_ref().map(|s| s.count),
         Some(100_000),
@@ -216,10 +300,8 @@ fn mixed_pages_annotation_and_cancel() {
     assert!(app.tree.rows[find(&app, "b.bin")].entry().unwrap().id.is_none());
     let initial_files = app.tree.stats().files;
     assert_eq!(app.tree.stats().deepest, 0);
-    let mut ctx = Context::new(style(Theme::light()));
-    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     ctx.frame(&mut surface, &mut app);
-    ctx.input.pointer = Some((110., 155.));
+    ctx.input.pointer = Some(workspace_point(110., 99.));
     assert_eq!(
         ctx.frame(&mut surface, &mut app).cursor,
         cpui::CursorIcon::Pointer
@@ -304,7 +386,7 @@ fn mixed_pages_annotation_and_cancel() {
     step(&mut app, Some(Key::Right), "");
     let file = app.tree.selected + 1;
     assert!(app.tree.rows[file].entry().unwrap().id.is_none());
-    ctx.input.pointer = Some((110., 155. + file as f32 * app.browse.height()));
+    ctx.input.pointer = Some(workspace_point(110., 99. + file as f32 * app.browse.height()));
     assert_ne!(
         ctx.frame(&mut surface, &mut app).cursor,
         cpui::CursorIcon::Pointer
@@ -417,7 +499,7 @@ fn mixed_pages_annotation_and_cancel() {
         app.notice
     );
     // 分布图不列 0 B 目录，仍可直接切回本层完整列表。
-    click_at(&mut ctx, &mut surface, &mut app, (272., 131.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(272., 75.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.root.is_none());
     assert!(app.tree.rows.iter().filter_map(|r| r.entry()).any(|e| e.bytes.as_deref() == Some("0")));
@@ -889,7 +971,10 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     // 两次都点击文件夹图标，不能误命中一旁的箭头或名称。
-    for (pos, name) in [((53., 155.), "设计素材"), ((77., 191.), "源文件")] {
+    for (pos, name) in [
+        (workspace_point(53., 99.), "设计素材"),
+        (workspace_point(77., 135.), "源文件"),
+    ] {
         click_at(&mut ctx, &mut surface, &mut app, pos);
         step(&mut app, None, "");
         assert_eq!(app.tree.entry().unwrap().name, name);
@@ -900,6 +985,8 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     app.tree.selected = 0;
     app.selected(true);
     step(&mut app, None, "");
+    add_sample_drives(&mut app);
+    app.drives.truncate(4);
     dpi(&mut app, 1400, 880, 1., "tree-expanded");
     dpi_dark(&mut app, 1400, 880, 1., "tree-dark");
     app.navigate(Tab::Space);
@@ -909,7 +996,7 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     dpi(&mut app, 760, 580, 1., "space-small");
     assert_eq!(app.space.map.as_ref().map(|p| p.rows.len()), Some(12), "{}", app.notice);
     // 先从排行定位叶子目录，再从图中选回父目录，确保操作使用当前选中路径。
-    click_at(&mut ctx, &mut surface, &mut app, (1042., 262.));
+    click_at(&mut ctx, &mut surface, &mut app, (1042., browse::DRIVE_HEADER + 206.));
     click_at(&mut ctx, &mut surface, &mut app, (1325., 798.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree);
@@ -917,16 +1004,16 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     app.navigate(Tab::Space);
     assert!(!app.pending);
     click_at(&mut ctx, &mut surface, &mut app, (200., 250.));
-    click_at(&mut ctx, &mut surface, &mut app, (1020., 798.));
+    click_at(&mut ctx, &mut surface, &mut app, (1046., 798.));
     step(&mut app, None, "");
     let points = &app.space.trend.as_ref().unwrap().1;
     assert_eq!(points.last().unwrap().1, Some((68 * gib).to_string()));
     assert_eq!(points[points.len() - 2].1, Some((56 * gib).to_string()));
-    click_at(&mut ctx, &mut surface, &mut app, (1105., 798.));
+    click_at(&mut ctx, &mut surface, &mut app, (1131., 798.));
     step(&mut app, None, "");
     assert!(app.space.trend.is_none());
     assert_eq!(app.space.map.as_ref().unwrap().rows[0].path, r"C:\设计素材\源文件");
-    click_at(&mut ctx, &mut surface, &mut app, (56., 131.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(56., 75.));
     step(&mut app, None, "");
     assert_eq!(app.space.map.as_ref().unwrap().rows.len(), 12);
     app.space.mode = SpaceMode::Locations;
@@ -955,7 +1042,7 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     app.history.map = false;
     app.history.trend = false;
     ctx.frame(&mut surface, &mut app);
-    click_at(&mut ctx, &mut surface, &mut app, (52., 396.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(52., 340.));
     step(&mut app, None, "history-detail");
     let rows = &app.history.rows;
     assert_eq!(rows.len(), roots + 4);
@@ -969,7 +1056,7 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
         r.change.name == "素材包.zip" && r.change.delta_bytes == Some((3 * gib).to_string())
     }));
 
-    click_at(&mut ctx, &mut surface, &mut app, (125., 438.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(125., 382.));
     step(&mut app, None, "");
     assert!(app.history.open(1));
     app.toggle_history(6);
@@ -992,10 +1079,10 @@ fn changes_count_parents_once_and_separate_unmatched_paths() {
     assert_eq!(result.volume_delta_bytes, Some((18 * gib).to_string()));
     assert_eq!(result.root_file_net_bytes, Some((-12 * gib).to_string()));
     assert_eq!(result.unexplained_bytes, Some((14 * gib).to_string()));
-    click_at(&mut ctx, &mut surface, &mut app, (135., 301.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(135., 245.));
     assert_eq!(app.history.rows.len(), 3);
     assert_eq!(app.history.rows[1].change.name, r"C:\pagefile.sys");
-    click_at(&mut ctx, &mut surface, &mut app, (120., 438.));
+    click_at(&mut ctx, &mut surface, &mut app, workspace_point(120., 382.));
     assert!(app.tab == Tab::Diagnostics);
     step(&mut app, None, "");
 }
@@ -1171,7 +1258,17 @@ fn categories_rules_and_dpi() {
     let mut click = |app: &mut Lens, pos| click_at(&mut ctx, &mut surface, app, pos);
     let generation = app.tree_gen;
     app.search = "未提交的搜索".into();
-    click(&mut app, (1370., 27.));
+    click(&mut app, (31., 31.));
+    assert!(app.nav_collapsed);
+    dpi(&mut app, 1400, 880, 1., "nav-compact");
+    click(&mut app, (26., 144.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Space);
+    click(&mut app, (26., 113.));
+    assert!(app.tab == Tab::Tree);
+    click(&mut app, (31., 31.));
+    assert!(!app.nav_collapsed && app.picked && app.tree.selected == 2);
+    click(&mut app, (84., 784.));
     assert!(app.admin.section == Some(Section::General));
     app.admin.form.unit = dir_lens::settings::Unit::MB;
     app.admin.window.centered = !app.window.centered;
@@ -1188,9 +1285,17 @@ fn categories_rules_and_dpi() {
     assert!(app.picked && app.tree.selected == 2 && !app.pending);
     assert_eq!(app.search, "未提交的搜索");
     assert_eq!(app.tree_gen, generation);
+    // 重试连接不能刷新盘符列表，也不能重建当前树。
+    let drives = std::mem::take(&mut app.drives);
+    app.client_status(ProviderStatus::new("disconnected"));
+    click(&mut app, (216., 864.));
+    step(&mut app, None, "");
+    assert!(app.ready() && app.drives.is_empty());
+    assert_eq!(app.search, "未提交的搜索");
+    app.drives = drives;
     app.search.clear();
     // 实际点击左上角，确保侧栏不会只在程序调用时可用。
-    click(&mut app, (31., 31.));
+    click(&mut app, (view::NAV_WIDTH + 31., 31.));
     for _ in 0..18 {
         std::thread::sleep(Duration::from_millis(16));
         ctx.frame(&mut surface, &mut app);
@@ -1205,6 +1310,13 @@ fn categories_rules_and_dpi() {
         std::fs::write(PathBuf::from(out).join("sidebar.bgrx"), pixels).unwrap();
     }
     assert!(app.analysis.purposes.as_ref().unwrap().contains(&(Purpose::Cache, apps.len() as u32)));
+    app.drives.clear();
+    app.client_status(ProviderStatus::new("disconnected"));
+    click_at(&mut ctx, &mut surface, &mut app, (294., 76.));
+    step(&mut app, None, "");
+    assert!(!app.ready() && !app.drives.is_empty());
+    assert!(app.picked && app.tree.selected == 2 && app.tree_gen == generation);
+    app.client_status(ProviderStatus::new("fixture"));
     dpi(&mut app, 760, 580, 1.25, "compact125");
     continuous_dpi(&mut app);
     app.navigate(Tab::Software);
@@ -1215,20 +1327,20 @@ fn categories_rules_and_dpi() {
     dpi(&mut app, 760, 580, 1.25, "software-compact");
     let mut ctx = Context::new(style(Theme::light()));
     let mut click = |app: &mut Lens, pos| click_at(&mut ctx, &mut surface, app, pos);
-    click(&mut app, (120., 275.));
+    click(&mut app, workspace_point(120., 219.));
     dpi(&mut app, 1400, 880, 1., "software-single");
-    click(&mut app, (128., 91.));
+    click(&mut app, workspace_point(128., 35.));
     assert!(app.analysis.software_mode == catalog::Mode::Installed);
     dpi(&mut app, 760, 580, 1., "installed");
-    click(&mut app, (56., 91.));
+    click(&mut app, workspace_point(56., 35.));
     assert!(app.analysis.software_mode == catalog::Mode::Ranking);
-    click(&mut app, (120., 227.));
+    click(&mut app, workspace_point(120., 171.));
     let software = app.analysis.software.as_ref().unwrap();
     assert_eq!(software.summary.group_bytes.len(), apps.len() + 1);
     let group = &software.summary.group_bytes[0];
     assert_eq!(software.summary.software_purposes[&group.0].len(), 4);
     let key = group.0.clone();
-    click(&mut app, (1100., 404.));
+    click(&mut app, (1100., browse::DRIVE_HEADER + 348.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.quick == Quick::Purpose(Purpose::BuildOutput));
     assert_eq!(app.tree.filter.software.as_ref(), Some(&key));
@@ -1289,7 +1401,7 @@ fn categories_rules_and_dpi() {
     let projects = app.space.projects.as_ref().unwrap();
     assert_eq!(projects.len(), entries.len());
     assert_eq!(projects[0].bytes.as_deref(), Some("3990000000"));
-    click(&mut app, (1314., 252.));
+    click(&mut app, (1314., browse::DRIVE_HEADER + 196.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.mode == db::Mode::Development);
     assert_eq!(app.tree.rows.len(), 1);
@@ -1306,7 +1418,7 @@ fn categories_rules_and_dpi() {
     assert!(!app.panel && !app.picked && app.inspection.is_none());
     app.panel = true;
     app.navigate(Tab::Space);
-    click(&mut app, (1314., 154.));
+    click(&mut app, (1314., browse::DRIVE_HEADER + 98.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree && app.tree.filter.mode == db::Mode::Development);
     assert!(app.tree.filter.query.is_empty());
@@ -1316,7 +1428,7 @@ fn categories_rules_and_dpi() {
     app.load(Load::Root);
     step(&mut app, None, "");
     assert_eq!(app.tree.rows.len(), entries.len());
-    click(&mut app, (244., 77.));
+    click(&mut app, workspace_point(244., 21.));
     step(&mut app, None, "");
     assert!(app.tree.filter.mode == db::Mode::Branch);
     assert!(app.tree.filter.quick == Quick::Purpose(Purpose::BuildOutput));
@@ -1333,11 +1445,16 @@ fn categories_rules_and_dpi() {
     assert_eq!(report.regret_tiers[0].item_count, 3);
     assert!(report.regret_tiers[0].items[0].name.ends_with(".iso"));
     assert_eq!(report.regret_tiers[1].id, "tier4_silent_hogs");
-    click(&mut app, (139., 244.));
+    click(&mut app, workspace_point(139., 188.));
     dpi_dark(&mut app, 760, 580, 1., "locations-other");
-    click(&mut app, (322., 27.));
+    // D 盘没有快照，清理仍应使用 C 盘，且查看目录详情后能回到原来的浏览盘。
+    app.change_drive(r"D:\".into(), Tab::Space, None);
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Space && app.snap.is_none());
+    click(&mut app, (80., 314.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Cleanup);
+    assert_eq!(app.scope, r"D:\");
     let scan = app.analysis.cleanup.as_ref().unwrap();
     assert_eq!(scan.count, apps.len() + entries.len());
     assert_eq!(scan.bytes, 163_190_000_000);
@@ -1357,7 +1474,7 @@ fn categories_rules_and_dpi() {
         has_children: false,
     };
     let file = std::path::Path::new(r"C:\Shared\Intel\GCC\gcc_svc_log_2024-02-29.txt");
-    let review_only = crate::cleanup::Report::from(dir_lens::db::CleanupScan {
+    let review_only = crate::cleanup::Report::new(scan.started, dir_lens::db::CleanupScan {
         candidates: Vec::new(),
         protected: vec![recovery],
         xml: Some(db::XmlReview {
@@ -1392,8 +1509,15 @@ fn categories_rules_and_dpi() {
     step(&mut app, None, "");
     assert!(app.tab == Tab::Tree);
     assert_eq!(app.tree.entry().unwrap().path, r"C:\示例应用\Visual Studio Code");
+    assert_eq!(app.scope, r"C:\");
+    click(&mut app, (view::NAV_WIDTH + 68., 27.));
+    step(&mut app, None, "");
+    assert!(app.tab == Tab::Cleanup && app.analysis.cleanup.is_some());
+    assert_eq!(app.scope, r"D:\");
+    app.change_drive(r"C:\".into(), Tab::Tree, None);
+    step(&mut app, None, "");
     app.navigate(Tab::Software);
-    click(&mut app, (199., 91.));
+    click(&mut app, workspace_point(199., 35.));
     assert!(app.analysis.software_mode == catalog::Mode::Changes);
     step(&mut app, None, "");
     dpi(&mut app, 1400, 880, 1., "residue");

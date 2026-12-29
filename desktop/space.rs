@@ -168,7 +168,7 @@ impl Lens {
                 let ratio = number(used).zip(number(total))
                     .filter(|(_, b)| *b > 0.)
                     .map(|(a, b)| (a / b).clamp(0., 1.));
-                let caption = if self.history.list.update_count(snap.id) > 0 { "采集时已用" } else { "已用" };
+                let caption = "采集时已用";
                 let capacity = format!("{caption} {} / {}", amount(used, u), amount(total, u));
                 let compact = w < 910. && s.mode == Mode::Locations;
                 if !compact || ratio.is_none() {
@@ -462,12 +462,12 @@ impl Lens {
                 }
                 Mode::Projects => {
                     if let Some(rows) = &s.projects {
-                        project = projects::show(ui, rows, u, &mut self.scroll);
+                        project = projects::show(ui, w, rows, u, &mut self.scroll);
                     }
                 }
                 Mode::Locations => {
                     if let Some(report) = &s.insights {
-                        path = locations::show(ui, report, &mut s.category, u,
+                        path = locations::show(ui, w, report, &mut s.category, u,
                             &mut self.scroll, &mut copied_msg);
                     }
                 }

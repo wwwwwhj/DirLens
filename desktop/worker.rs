@@ -36,6 +36,7 @@ pub enum Work {
     PathTrend(String),
     Map(Option<i64>),
     Diagnose,
+    Drives,
     VirtualMemory,
     Probe,
     Client(crate::client::Request),
@@ -73,14 +74,15 @@ pub enum Event {
     History(Vec<Snapshot>, Vec<db::DirectoryUpdate>),
     Map(db::Page),
     Insights(Box<StorageInsights>),
-    Cleanup(db::CleanupScan),
+    Cleanup(Result<Option<crate::cleanup::Report>>),
     Large(Vec<LargeFileItem>),
     Duplicates(Option<db::duplicates::Report>),
     Software(Box<crate::catalog::CatalogView>),
     PathTrend(String, Vec<crate::charts::TrendPoint>),
     Compared(growth::Comparison),
     Breakdown(growth::Breakdown),
-    Connection(ProviderStatus, Vec<DriveInfo>, Option<PathBuf>, bool),
+    Connection(ProviderStatus, Option<PathBuf>, Option<Vec<DriveInfo>>),
+    Drives(Vec<DriveInfo>),
     Probe(ProviderStatus),
     ClientProgress(u8),
     Client(Result<crate::client::Reply>),
@@ -199,14 +201,14 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
             let _ = prefetch.catalog();
         });
     }
-    let connection = |diagnosis| {
+    let connection = |drives| {
         let provider = svc.provider();
         let path = if fixture {
             None
         } else {
             crate::client::detect(&svc)
         };
-        Event::Connection(provider, svc.drives(), path, diagnosis)
+        Event::Connection(provider, path, drives)
     };
     let mut snapshot: Option<Snapshot> = None;
     let mut summary_cache: Option<Arc<db::Summary>> = None;
@@ -253,7 +255,8 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                         fixture,
                     )?)
                 }
-                Work::Diagnose => connection(true),
+                Work::Diagnose => connection(None),
+                Work::Drives => Event::Drives(svc.drives()),
                 Work::VirtualMemory => {
                     Event::VirtualMemory(dir_lens::diagnostics::virtual_memory())
                 }
@@ -346,10 +349,10 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Event::PathTrend(path, points)
                 }
                 Work::Insights => Event::Insights(Box::new(svc.special_locations(current()?.id)?)),
-                Work::Cleanup(xml) => Event::Cleanup(svc.cleanup_with_xml(current()?.id, xml)?),
+                Work::Cleanup(xml) => Event::Cleanup(crate::cleanup::scan(&svc, xml)),
                 Work::Refresh(epoch, scope, preview, filter) => {
                     if preview.is_none() {
-                        notify(connection(false));
+                        notify(connection(Some(svc.drives())));
                     }
                     let all = svc.snapshots(scope)?;
                     snapshot = all

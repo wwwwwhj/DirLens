@@ -326,7 +326,7 @@ impl Lens {
             if h.after == 0 {
                 ui.empty("暂无可对比快照")
                     .icon(cpui::IconName::HardDrive)
-                    .description("需要同一卷、同一来源的两份完整快照。请点击顶栏「采集快照」采集完成后再回来对比。");
+                    .description("对比需要同一驱动器、同一来源的两份完整快照");
                 return;
             }
             let later: Vec<_> = h

@@ -34,7 +34,7 @@ pub struct Client {
     pub path: Option<PathBuf>,
     dialog: Option<Install>,
     poll_at: Option<Instant>,
-    starting_until: Option<Instant>,
+    pub(super) starting_until: Option<Instant>,
 }
 
 struct Install {

@@ -3,7 +3,7 @@ use dir_lens::model::{Deletability, RiskLevel, SystemScope};
 use std::{hash::Hash, time::Instant};
 
 /// 明暗双主题基准样式：保留 Alabaster / Warm Graphite 精密工作台层次，
-/// 并确保按钮白字、强调色文字与弹窗遮罩在双主题下都拥有清晰对比度。
+/// 并确保按钮文字、强调色文字与弹窗遮罩在双主题下都拥有清晰对比度。
 pub fn style(t: Theme) -> Theme {
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
@@ -30,16 +30,16 @@ pub fn style(t: Theme) -> Theme {
             muted_foreground: Color::hex(0x9CA3AF),
             border: Color::hex(0x2E313B),
             border_strong: Color::hex(0x434857),
-            accent: Color::hex(0x0A84FF),
-            accent_hover: Color::hex(0x389BFF),
-            accent_active: Color::hex(0x0066CC),
-            accent_foreground: Color::hex(0xFFFFFF),
+            accent: Color::hex(0x3399FF),
+            accent_hover: Color::hex(0x4CA5FF),
+            accent_active: Color::hex(0x178AFF),
+            accent_foreground: Color::hex(0x06182C),
             secondary: Color::hex(0x2A2D36),
             secondary_foreground: Color::hex(0xF3F4F6),
-            danger: Color::hex(0xEF4444),
-            danger_hover: Color::hex(0xF87171),
-            danger_active: Color::hex(0xDC2626),
-            danger_foreground: Color::hex(0xFFFFFF),
+            danger: Color::hex(0xFF6D6D),
+            danger_hover: Color::hex(0xFF8585),
+            danger_active: Color::hex(0xEF4444),
+            danger_foreground: Color::hex(0x260608),
             success: Color::hex(0x22C55E),
             success_foreground: Color::hex(0x052E16),
             warning: Color::hex(0xF59E0B),

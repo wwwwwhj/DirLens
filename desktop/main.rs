@@ -76,6 +76,8 @@ struct Lens {
     search: String,
     focus: Option<String>,
     tab: Tab,
+    nav_collapsed: bool,
+    cleanup_return: Option<String>,
     scroll: view::WorkspaceScroll,
     browse: browse::Browse,
     drafts: Vec<maintenance::Draft>,
@@ -135,6 +137,8 @@ impl Lens {
             search: String::new(),
             focus: None,
             tab: Tab::Tree,
+            nav_collapsed: false,
+            cleanup_return: None,
             scroll: Default::default(),
             browse: Default::default(),
             drafts: vec![],
@@ -239,6 +243,20 @@ impl Lens {
     }
 
     fn refresh(&mut self, preview: Option<i64>) {
+        self.refresh_root(preview, None);
+    }
+
+    fn change_drive(&mut self, scope: String, tab: Tab, path: Option<String>) {
+        self.notice.clear();
+        self.scope = scope;
+        // 浏览盘变化不影响已扫描的清理结果，包括本次 XML 核对项。
+        let cleanup = self.analysis.cleanup.take();
+        self.refresh_root(None, path);
+        self.tab = tab;
+        self.analysis.cleanup = cleanup;
+    }
+
+    fn refresh_root(&mut self, preview: Option<i64>, path: Option<String>) {
         // 后台刷新只重置分析视图，不能切走设置页，否则确认框的 Esc 和取消按钮会失效。
         self.scroll = Default::default();
         self.restore_open.clear();
@@ -261,6 +279,8 @@ impl Lens {
             self.tree.filter.sort = self.prefs.default_sort.clone();
             self.tree.filter.files = self.prefs.show_files;
             self.reset();
+            self.focus = path.clone();
+            self.tree.filter.exact = path;
         }
         self.space = Default::default();
         self.analysis = Default::default();
@@ -319,18 +339,20 @@ impl Lens {
         if self.busy() {
             return;
         }
+        let cleanup = self.tab == Tab::Cleanup && matches!(kind, Task::Inventory);
+        let scope = if cleanup { cleanup::SCOPE.to_owned() } else { self.scope.clone() };
         if matches!(kind, Task::Inventory | Task::DirectoryUpdate(_))
-            && self.drafts.iter().any(|d| d.scope == self.scope)
+            && self.drafts.iter().any(|d| d.scope == scope)
         {
             self.show_maintenance();
             self.notice = "请先保存或放弃此卷的标注草稿，再采集或更新。".into();
             return;
         }
         self.notice.clear();
-        if !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
+        if !cleanup && !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
             self.tab = Tab::Tree;
         }
-        self.send(Work::Start(kind, self.scope.clone()));
+        self.send(Work::Start(kind, scope));
     }
 
     fn receive(&mut self, event: Event) {
@@ -414,9 +436,18 @@ impl Lens {
                 self.pending = false;
                 self.space.accept_insights(r);
             }
-            Event::Cleanup(rows) => {
+            Event::Cleanup(Ok(report)) => {
                 self.pending = false;
-                self.analysis.cleanup = Some(rows.into());
+                self.analysis.cleanup_error = None;
+                self.analysis.cleanup = report;
+            }
+            Event::Cleanup(Err(e)) => {
+                self.pending = false;
+                // 重扫失败时保留上次的报告，首次失败则在页面内提供重试入口。
+                if self.analysis.cleanup.is_none() {
+                    self.analysis.cleanup_error = Some(e.to_string());
+                }
+                self.notify(e.to_string(), Tone::Danger);
             }
             Event::Large(f) => {
                 self.pending = false;
@@ -437,12 +468,21 @@ impl Lens {
                     self.load_changes();
                 }
             }
-            Event::Connection(p, drives, path, diagnosis) => {
-                if diagnosis {
+            Event::Connection(p, path, drives) => {
+                // 随快照加载的连接信息只是中间结果，要等目录行返回才能解除 pending。
+                if let Some(drives) = drives {
+                    self.drives = drives;
+                } else {
                     self.pending = false;
+                    if self.admin.section.is_none() && !matches!(p.state, "ready" | "loading" | "fixture") {
+                        self.toast("仍未连接，请在「全局设置 → 连接与诊断」中检查 Everything", Tone::Warning);
+                    }
                 }
                 self.client.path = path;
                 self.client_status(p);
+            }
+            Event::Drives(drives) => {
+                self.pending = false;
                 self.drives = drives;
             }
             Event::Probe(p) => self.client_status(p),
@@ -502,6 +542,8 @@ impl Lens {
                     self.tree_loaded = true;
                     if self.admin.section == Some(Section::Maintenance) && self.job.is_none() {
                         self.load_volumes();
+                    } else if self.tab != Tab::Tree {
+                        self.navigate(self.tab);
                     }
                 }
                 if root
@@ -547,6 +589,11 @@ impl Lens {
                             self.analysis.report = None;
                             self.send(Work::Software);
                         }
+                    } else if self.tab == Tab::Cleanup && job.kind == "inventory" {
+                        if job.state == "complete" {
+                            self.analysis.cleanup = None;
+                            self.refresh_after_read = Some(job.kind);
+                        }
                     } else if job.kind != "directory_update" || job.state == "complete" {
                         self.refresh_after_read = Some(job.kind);
                     }
@@ -555,6 +602,7 @@ impl Lens {
                         self.pending = false;
                     }
                     if self.snap.is_none()
+                        && self.tab != Tab::Cleanup
                         && !self.pending
                         && job.kind == "inventory"
                         && job.first_batch_ms.is_some()
@@ -630,7 +678,16 @@ impl Lens {
             && self.expanding.is_empty()
             && !self.failed
         {
-            self.refresh(None);
+            if self.tab == Tab::Cleanup && self.scope != cleanup::SCOPE {
+                self.refresh_after_read = None;
+                self.navigate(Tab::Cleanup);
+            } else {
+                let cleanup = self.tab == Tab::Cleanup;
+                self.refresh(None);
+                if cleanup {
+                    self.tab = Tab::Cleanup;
+                }
+            }
         }
     }
 }

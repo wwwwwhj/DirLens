@@ -1,19 +1,31 @@
 use crate::{
-    Lens, Load, Tab, Task,
+    Lens, Load, Tab, Task, Work,
     theme::{self, Palette},
     tree::{Filter, Quick},
     view::SORTS,
     zh::*,
 };
 use cpui::{IconName as Icon, Key, Shortcut, Side, Sizing, Ui};
-use dir_lens::model::Purpose;
+use dir_lens::model::{DriveInfo, Purpose};
 use std::path::Path;
+
+const CARD_HEIGHT: f32 = 60.;
+pub const DRIVE_HEADER: f32 = CARD_HEIGHT + 20.;
+
+fn drive_usage(d: &DriveInfo) -> Option<f64> {
+    let number = |v: &Option<String>| v.as_ref()?.parse::<f64>().ok();
+    number(&d.used_bytes)
+        .zip(number(&d.total_bytes))
+        .filter(|v| v.1 > 0.)
+        .map(|(u, total)| (u / total).clamp(0., 1.))
+}
 
 #[derive(Default)]
 pub struct Browse {
     back: Vec<(Filter, Option<String>)>,
     forward: Vec<(Filter, Option<String>)>,
     pub compact: bool,
+    drive_view: (Option<usize>, f32),
     pub address: bool,
     pub path: String,
 }
@@ -123,6 +135,109 @@ impl Lens {
         }
         false
     }
+
+    fn drive_card(&self, ui: &mut Ui<'_>, d: &DriveInfo, width: Sizing) -> cpui::Response {
+        let t = ui.theme();
+        let p = Palette::of(&t);
+        let active = self.scope == d.scope;
+        let title = format!("{}:  {}", d.letter, d.label);
+        let ratio = drive_usage(d);
+        let capacity = format!(
+            "可用 {} / 共 {}",
+            amount(d.free_bytes.as_deref(), &self.prefs.unit),
+            amount(d.total_bytes.as_deref(), &self.prefs.unit)
+        );
+        let prefix = if active { "当前驱动器 " } else { "" };
+        let label = format!("{prefix}{title} · 检测时{capacity}");
+        ui.key(&d.scope, |ui| {
+            ui.stack().w(width).h(CARD_HEIGHT).children(|ui| {
+                ui.column()
+                    .fill()
+                    .rounded(8)
+                    .border(1, if active { p.accent_fg } else { t.border })
+                    .bg(if active { p.selected_bg } else { p.card })
+                    .px(12)
+                    .justify_center()
+                    .gap(4)
+                    .children(|ui| {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            ui.icon(Icon::HardDrive).size(16)
+                                .text_color(if active { p.accent_fg } else { t.muted_foreground });
+                            ui.text(&title).w_fill().truncate().font_medium()
+                                .text_color(if active { p.accent_fg } else { t.foreground });
+                            if active {
+                                ui.icon(Icon::Check).size(14).text_color(p.accent_fg);
+                            }
+                            if let Some(r) = ratio {
+                                ui.text(theme::short_pct(r)).text_sm().tabular_nums(true)
+                                    .text_color(if r >= 0.9 { p.danger.1 } else { t.muted_foreground });
+                            }
+                        });
+                        if let Some(r) = ratio {
+                            theme::meter_bar(ui, "capacity", r, Sizing::FILL, 4., theme::MeterKind::Drive);
+                        }
+                        ui.text(&capacity).w_fill().truncate().text_sm().muted().tabular_nums(true);
+                    });
+                // 用整卡大小的原生按钮统一鼠标、键盘焦点和读屏操作。
+                let mut button = t;
+                button.control_height = CARD_HEIGHT;
+                button.muted = t.foreground.alpha(0.06);
+                ui.with_theme(button, |ui| {
+                    ui.button("").ghost().w_fill().aria_label(&label).tooltip(&label)
+                        .disabled(self.busy()).response()
+                })
+            })
+        })
+    }
+
+    pub fn drive_strip(&mut self, ui: &mut Ui<'_>) {
+        let current = self.drives.iter().position(|d| d.scope == self.scope);
+        let mut selected = None;
+        let mut target = None;
+        let (_, area) = ui.scroll().flex_row().fill().pt(8).pb(12).gap(8)
+            .scrollbar(cpui::Scrollbar::Auto)
+            .children_with_response(|ui| {
+                // 刷新列表时卷可能已拔出，保留快照所属盘符，避免误认成其他盘。
+                if current.is_none() {
+                    ui.row().h(CARD_HEIGHT).px(12).gap(8).children(|ui| {
+                        ui.icon(Icon::HardDrive).size(16);
+                        ui.text(format!("{}  未检测到", self.scope)).muted();
+                    });
+                }
+                for (i, d) in self.drives.iter().enumerate() {
+                    let card = self.drive_card(ui, d, 208.into());
+                    if Some(i) == current {
+                        selected = Some(card);
+                    }
+                    if card.clicked() {
+                        ui.scroll_into_view(&card);
+                        if Some(i) != current {
+                            target = Some(d.scope.clone());
+                        }
+                    }
+                }
+            });
+        if self.busy() {
+            return;
+        }
+        if let Some(scope) = target {
+            self.cleanup_return = None;
+            self.change_drive(scope, self.tab, None);
+            return;
+        }
+        // 仅在切盘、重进页面或可视宽度变化时定位，不能打断用户主动滚动。
+        let metrics = ui.scroll_metrics(&area);
+        let view = (current, metrics.map_or(0., |m| m.viewport));
+        if metrics.is_none() || self.browse.drive_view != view {
+            if let Some(card) = selected {
+                ui.scroll_into_view(&card);
+            } else {
+                ui.set_scroll_offset(&area, 0.);
+            }
+            self.browse.drive_view = view;
+        }
+    }
+
     pub fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let p = Palette::of(&t);
@@ -139,73 +254,21 @@ impl Lens {
                     .gap(12)
                     .disabled(self.pending)
                     .children(|ui| {
-                        ui.text("驱动器").text_sm().font_semibold().muted();
+                        ui.row().w_fill().children(|ui| {
+                            ui.text("驱动器").text_sm().font_semibold().muted();
+                            ui.spacer();
+                            if ui.button("刷新列表").icon(Icon::Refresh).small().ghost()
+                                .tooltip("更新驱动器列表和可用空间，保留当前快照")
+                                .disabled(self.busy()).clicked()
+                            {
+                                self.send(Work::Drives);
+                            }
+                        });
+                        if self.drives.is_empty() {
+                            ui.text("未检测到可用驱动器").text_sm().muted();
+                        }
                         for d in &self.drives {
-                            let active = self.scope == d.scope;
-                            let bg = if active { p.selected_bg } else { p.card };
-                            let border = if active { p.selected_border } else { t.border };
-                            let (_, r) = ui
-                                .column()
-                                .w_fill()
-                                .rounded(10)
-                                .border(1, border)
-                                .bg(bg)
-                                .p(12)
-                                .gap(8)
-                                .hover(|s| s.bg(bg.mix(t.accent, 0.06)))
-                                .children_with_response(|ui| {
-                                    ui.row().w_fill().gap(8).children(|ui| {
-                                        ui.icon(Icon::HardDrive)
-                                            .size(16)
-                                            .text_color(if active {
-                                                p.accent_fg
-                                            } else {
-                                                t.muted_foreground
-                                            });
-                                        ui.text(format!("{}   {}", d.scope, d.label))
-                                            .w_fill()
-                                            .truncate()
-                                            .font_semibold();
-                                        if active {
-                                            theme::pill(ui, "当前", (p.selected_bg, p.accent_fg));
-                                        }
-                                    });
-                                    let number =
-                                        |v: &Option<String>| v.as_ref()?.parse::<f64>().ok();
-                                    let ratio = number(&d.used_bytes)
-                                        .zip(number(&d.total_bytes))
-                                        .filter(|v| v.1 > 0.)
-                                        .map(|(u, total)| (u / total).clamp(0., 1.));
-                                    if let Some(ratio) = ratio {
-                                        theme::meter_bar(
-                                            ui,
-                                            ("drive", &d.scope),
-                                            ratio,
-                                            Sizing::FILL,
-                                            6.,
-                                            theme::MeterKind::Drive,
-                                        );
-                                    }
-                                    ui.row().w_fill().children(|ui| {
-                                        ui.text(format!(
-                                            "可用 {} / 共 {}",
-                                            amount(d.free_bytes.as_deref(), &self.prefs.unit),
-                                            amount(d.total_bytes.as_deref(), &self.prefs.unit)
-                                        ))
-                                        .text_sm()
-                                        .tabular_nums(true)
-                                        .muted();
-                                        ui.spacer();
-                                        if let Some(ratio) = ratio {
-                                            ui.text(theme::short_pct(ratio))
-                                                .text_sm()
-                                                .font_medium()
-                                                .tabular_nums(true)
-                                                .text_color(p.meter_fill(ratio, theme::MeterKind::Drive));
-                                        }
-                                    });
-                                });
-                            if r.clicked() {
+                            if self.drive_card(ui, d, Sizing::FILL).clicked() {
                                 drive = Some(d.scope.clone());
                             }
                         }
@@ -243,7 +306,7 @@ impl Lens {
                         ui.separator();
                         ui.switch(&mut self.browse.compact, "紧凑行高");
                         settings = ui.button("全局设置").w_fill().clicked();
-                        if ui.button("收起侧栏").w_fill().ghost().clicked() {
+                        if ui.button("关闭面板").w_fill().ghost().clicked() {
                             ui.close_dialog("navigation");
                         }
                     });
@@ -251,9 +314,9 @@ impl Lens {
         if drive.is_some() || filter.is_some() || settings {
             ui.close_dialog("navigation");
         }
-        if let Some(scope) = drive {
-            self.scope = scope;
-            self.refresh(None);
+        if let Some(scope) = drive.filter(|scope| *scope != self.scope) {
+            self.cleanup_return = None;
+            self.change_drive(scope, self.tab, None);
         } else if let Some(q) = filter {
             self.start_tree_navigation();
             self.tree.filter.quick = q;

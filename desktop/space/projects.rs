@@ -10,6 +10,7 @@ use std::path::Path;
 
 pub(super) fn show(
     ui: &mut Ui<'_>,
+    w: f32,
     rows: &[ProjectUsage],
     unit: &Unit,
     scroll: &mut WorkspaceScroll,
@@ -17,7 +18,7 @@ pub(super) fn show(
     let t = ui.theme();
     let p = Palette::of(&t);
     let mut query = None;
-    let meter = (ui.window_size().0 * 0.16).clamp(90., 222.);
+    let meter = (w * 0.16).clamp(90., 222.);
     let enter = theme::reveal(ui, "projects");
     ui.column()
         .fill()

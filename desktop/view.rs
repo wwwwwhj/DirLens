@@ -9,6 +9,9 @@ use crate::{
 use cpui::{Appearance, IconName as Icon, Key, ToastPosition, Tone, Ui};
 use dir_lens::{db::Sort, model::Level};
 
+pub const NAV_WIDTH: f32 = 168.;
+const NAV_MIN: f32 = 760. + NAV_WIDTH;
+
 pub const SORTS: &[(Sort, &str)] = &[
     (Sort::Largest, "占用从大到小"),
     (Sort::Smallest, "占用从小到大"),
@@ -65,7 +68,7 @@ impl Lens {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui<'_>, w: f32) {
+    fn navigation(&mut self, ui: &mut Ui<'_>, compact: bool, drawer: bool) {
         let t = ui.theme();
         let p = Palette::of(&t);
         let locked = self.busy();
@@ -75,172 +78,194 @@ impl Lens {
                 .drafts
                 .iter()
                 .any(|draft| self.tree.filter.exact.as_ref() == Some(&draft.path));
-        ui.row()
-            .w_fill()
-            .h(54)
-            .px(14)
-            .gap(8)
-            .bg(p.header)
-            .children(|ui| {
-                // 保持左上角首个图标按钮覆盖 (31., 31.)，兼容既有交互测试。
-                if ui
-                    .button("浏览侧栏")
-                    .icon(Icon::ListTree)
-                    .icon_only()
-                    .ghost()
-                    .tooltip("驱动器、分类与显示选项")
-                    .disabled(locked)
-                    .clicked()
+        ui.column().fill().px(if compact { 12 } else { 8 }).pb(12).gap(4).bg(p.header).children(|ui| {
+            // 保持左上角首个图标按钮覆盖 (31., 31.)，兼容既有交互测试。
+            if !drawer {
+                ui.row().w_fill().h(56).gap(8).children(|ui| {
+                    let (icon, hint) = if compact {
+                        (Icon::CollapseRight, "展开导航")
+                    } else {
+                        (Icon::CollapseLeft, "收起导航")
+                    };
+                    if ui.button(hint).icon(icon).icon_only().ghost().tooltip(hint).clicked() {
+                        self.nav_collapsed = !compact;
+                    }
+                    if !compact {
+                        ui.icon(Icon::HardDrive).size(18).text_color(p.accent_fg);
+                        ui.text("目录镜").text_size(15).font_semibold();
+                    }
+                });
+            }
+            let mut active = t;
+            active.row_height = 36.;
+            active.muted = p.header.mix(p.accent_fg, 0.12);
+            active.secondary = p.selected_bg;
+            active.secondary_foreground = p.accent_fg;
+            let item = |ui: &mut Ui<'_>, label: &str, icon: Icon, selected: bool, disabled: bool| {
+                let mut style = active;
+                if selected {
+                    style.foreground = p.accent_fg;
+                }
+                ui.with_theme(style, |ui| {
+                    if compact {
+                        let btn = ui.button(label).icon(icon).icon_only().tooltip(label).disabled(disabled);
+                        let btn = if selected { btn } else { btn.ghost() };
+                        btn.clicked()
+                    } else {
+                        let mut current = selected;
+                        let response = ui.sidebar_item(&mut current, true, label)
+                            .icon(icon).disabled(disabled).response();
+                        response.changed() || response.clicked()
+                    }
+                })
+            };
+            for (tab, label, icon) in [
+                (Tab::Tree, "目录树", Icon::ListTree),
+                (Tab::Space, "空间分析", Icon::Diagram),
+                (Tab::Software, "软件占用", Icon::Modules),
+                (Tab::History, "历史对比", Icon::Clock),
+                (Tab::Cleanup, "垃圾清理", Icon::Trash),
+                (Tab::Diagnostics, "系统检测", Icon::Monitor),
+            ] {
+                if matches!(tab, Tab::Tree | Tab::Cleanup) {
+                    let gap = if tab == Tab::Cleanup { 12 } else { 0 };
+                    ui.row().w_fill().h(28 + gap).pt(gap).px(8).children(|ui| {
+                        if compact {
+                            ui.separator();
+                        } else {
+                            ui.text(if tab == Tab::Tree { "磁盘分析" } else { "本机工具" })
+                                .text_sm().muted();
+                        }
+                    });
+                }
+                let selected = self.tab == tab;
+                if item(ui, label, icon, selected, locked) && !locked {
+                    ui.clear_focus();
+                    if drawer {
+                        ui.close_dialog("functions");
+                    }
+                    if !selected {
+                        self.navigate(tab);
+                    }
+                }
+            }
+            ui.spacer();
+            ui.separator();
+            let blocked = self.editor.is_some() || self.admin.confirm.is_some() || restoring_draft;
+            if item(ui, "全局设置", Icon::Gear, false, blocked) {
+                ui.clear_focus();
+                if drawer {
+                    ui.close_dialog("functions");
+                }
+                self.open_settings(Section::General);
+            }
+            let icon = if t.is_dark() { Icon::Sun } else { Icon::Moon };
+            if item(ui, "切换主题", icon, false, false) {
+                let to_dark = !t.is_dark();
+                self.prefs.theme = if to_dark {
+                    dir_lens::settings::Theme::Dark
+                } else {
+                    dir_lens::settings::Theme::Light
+                };
+                ui.set_appearance(if to_dark { Appearance::Dark } else { Appearance::Light });
+            }
+        });
+    }
+
+    fn header(&mut self, ui: &mut Ui<'_>, w: f32) {
+        let p = Palette::of(&ui.theme());
+        let locked = self.busy();
+        let height = match self.tab {
+            Tab::Cleanup | Tab::Diagnostics => 56.,
+            _ => crate::browse::DRIVE_HEADER,
+        };
+        ui.row().w_fill().h(height).px(16).gap(8).bg(p.header).children(|ui| {
+            if ui.window_size().0 < NAV_MIN
+                && ui.button("功能导航").icon(Icon::Menu).icon_only().ghost()
+                    .tooltip("功能导航").clicked()
+            {
+                ui.open_dialog("functions");
+            }
+            if self.tab == Tab::Diagnostics {
+                ui.heading("系统检测");
+                ui.spacer();
+                if ui.button("重新检测").icon(Icon::Refresh).primary().disabled(locked).clicked() {
+                    self.navigate(Tab::Diagnostics);
+                }
+            } else if self.tab == Tab::Cleanup {
+                ui.heading("垃圾清理");
+                ui.text("当前覆盖 C 盘").muted();
+                if w >= 870. && let Some(scan) = &self.analysis.cleanup {
+                    ui.text(format!("快照 {}", date(Some(scan.started)))).text_sm().muted();
+                }
+                ui.spacer();
+                if self.job.is_none() && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
+                    ui.row().gap(8).disabled(locked).children(|ui| {
+                        if let Some(work) = crate::cleanup::scan_buttons(ui) {
+                            self.notice.clear();
+                            self.send(work);
+                        }
+                    });
+                    if ui.button("更新快照")
+                        .disabled(!self.ready() || locked)
+                        .tooltip("从 Everything 采集 C 盘，完成后自动扫描").clicked()
+                    {
+                        self.task(Task::Inventory);
+                    }
+                }
+            } else {
+                if self.cleanup_return.is_some()
+                    && ui.button("返回垃圾清理").icon(Icon::ArrowLeft).ghost()
+                        .disabled(locked).clicked()
+                {
+                    self.navigate(Tab::Cleanup);
+                    return;
+                }
+
+                if ui.button("驱动器与显示选项").icon(Icon::Settings).icon_only().ghost()
+                    .tooltip("驱动器与显示选项 · 刷新列表、按用途筛选").disabled(locked).clicked()
                 {
                     ui.open_dialog("navigation");
                     if self.current() && self.analysis.purposes.is_none() {
                         self.send(Work::Purposes);
                     }
                 }
-                ui.row().gap(6).children(|ui| {
-                    ui.icon(Icon::HardDrive).size(18).text_color(p.accent_fg);
-                    ui.text("目录镜").text_size(15).font_semibold();
-                });
-                let mut tab = self.tab;
-                let items = [
-                    (Tab::Tree, "目录树"),
-                    (Tab::Space, "空间分析"),
-                    (Tab::Cleanup, "垃圾清理"),
-                    (Tab::Software, "软件占用"),
-                    (Tab::History, "历史对比"),
-                    (Tab::Diagnostics, "系统检测"),
-                ];
-                ui.row().disabled(locked).ml(4).children(|ui| {
-                    if w < 1100. {
-                        ui.select(&mut tab, &items).w(128);
-                    } else {
-                        ui.with_theme(theme::navigation(t), |ui| {
-                            ui.tabs(&mut tab, &items).line();
-                        });
-                    }
-                });
-                if !locked && tab != self.tab {
-                    ui.clear_focus();
-                    self.navigate(tab);
-                }
-                ui.spacer();
-                let options: Vec<_> = self
-                    .drives
-                    .iter()
-                    .map(|d| (d.scope.clone(), format!("{}:  {}", d.letter, d.label)))
-                    .collect();
-                let diagnostics = self.tab == Tab::Diagnostics;
-                if !diagnostics
-                    && !options.is_empty()
-                    && ui
-                        .select(&mut self.scope, &options)
-                        .w(if w > 1180. { 150 } else { 96 })
-                        .disabled(locked)
-                        .changed()
+                self.drive_strip(ui);
+                let missing = !self.drives.iter().any(|d| d.scope == self.scope);
+                if (self.tab == Tab::History || self.snap.is_some())
+                    && self.job.is_none() && ui.button("采集快照").icon(Icon::Play).primary()
+                    .tooltip("从 Everything 采集当前卷的目录与文件快照")
+                    .disabled(missing || !self.ready() || locked).clicked()
                 {
-                    self.notice.clear();
-                    self.refresh(None);
+                    self.task(Task::Inventory);
                 }
-                if !diagnostics
-                    && ui
-                        .button("重新检测")
-                        .icon(Icon::Refresh)
-                        .icon_only()
-                        .ghost()
-                        .tooltip("检测 Everything 与驱动器")
-                        .disabled(locked)
-                        .clicked()
-                {
-                    self.notice.clear();
-                    self.refresh(None);
-                }
-                if diagnostics {
-                    if ui
-                        .button("重新检测")
-                        .icon(Icon::Refresh)
-                        .primary()
-                        .disabled(locked)
-                        .clicked()
-                    {
-                        self.navigate(Tab::Diagnostics);
-                    }
-                } else if let Some(j) = &self.job {
-                    if ui
-                        .button("取消任务")
-                        .danger()
-                        .disabled(matches!(j.state, "cancelling" | "publishing"))
-                        .clicked()
-                    {
-                        let _ = self.tx.send(Work::Cancel(j.id));
-                    }
+            }
+            if let Some(j) = &self.job && ui.button("取消任务").danger()
+                .disabled(matches!(j.state, "cancelling" | "publishing")).clicked()
+            {
+                let _ = self.tx.send(Work::Cancel(j.id));
+            }
+            if self.tab == Tab::Tree && self.snap.is_some() {
+                let btn = ui
+                    .button("详情")
+                    .icon(Icon::PanelRight)
+                    .icon_only()
+                    .tooltip("显示或隐藏详情")
+                    .disabled(self.editor.is_some());
+                let clicked = if self.panel {
+                    btn.clicked()
                 } else {
-                    let enabled = self.ready() && !locked;
-                    if ui
-                        .button("采集快照")
-                        .icon(Icon::Play)
-                        .primary()
-                        .tooltip("从 Everything 采集当前卷的目录与文件快照")
-                        .disabled(!enabled)
-                        .clicked()
-                    {
-                        self.task(Task::Inventory);
-                    }
+                    btn.ghost().clicked()
+                };
+                if clicked {
+                    self.panel = !self.panel;
+                    self.selected(self.picked);
                 }
-                if ui
-                    .button("切换主题")
-                    .ghost()
-                    .icon(if t.is_dark() { Icon::Sun } else { Icon::Moon })
-                    .icon_only()
-                    .tooltip("切换明暗主题")
-                    .clicked()
-                {
-                    let to_dark = !t.is_dark();
-                    self.prefs.theme = if to_dark {
-                        dir_lens::settings::Theme::Dark
-                    } else {
-                        dir_lens::settings::Theme::Light
-                    };
-                    ui.set_appearance(if to_dark {
-                        Appearance::Dark
-                    } else {
-                        Appearance::Light
-                    });
-                }
-                if self.tab == Tab::Tree {
-                    let btn = ui
-                        .button("详情")
-                        .icon(Icon::PanelRight)
-                        .icon_only()
-                        .tooltip("显示或隐藏详情")
-                        .disabled(self.editor.is_some());
-                    let clicked = if self.panel {
-                        btn.clicked()
-                    } else {
-                        btn.ghost().clicked()
-                    };
-                    if clicked {
-                        self.panel = !self.panel;
-                        self.selected(self.picked);
-                    }
-                }
-                if self.updates.available() && ui.button("有新版本").small().clicked() {
-                    ui.open_dialog("dirlens_update");
-                }
-                if ui
-                    .button("全局设置")
-                    .icon(Icon::Gear)
-                    .icon_only()
-                    .ghost()
-                    .tooltip("全局设置")
-                    .disabled(
-                        self.editor.is_some() || self.admin.confirm.is_some() || restoring_draft,
-                    )
-                    .clicked()
-                {
-                    ui.clear_focus();
-                    self.open_settings(Section::General);
-                }
-            });
+            }
+            if self.updates.available() && ui.button("有新版本").small().clicked() {
+                ui.open_dialog("dirlens_update");
+            }
+        });
     }
 
     fn keys(&mut self, ui: &mut Ui<'_>, page: usize) {
@@ -289,6 +314,65 @@ impl Lens {
             return;
         }
         self.selected(true);
+    }
+
+    pub(super) fn first_snapshot(&mut self, ui: &mut Ui<'_>) {
+        if self.pending {
+            ui.column().fill().center().gap(12).children(|ui| {
+                ui.spinner().size(24);
+                ui.text("正在加载…").muted();
+            });
+            return;
+        }
+        let cleanup = self.tab == Tab::Cleanup;
+        if !cleanup && self.ready() && !self.drives.iter().any(|d| d.scope == self.scope) {
+            ui.empty(format!("未检测到 {}", self.scope))
+                .icon(Icon::HardDrive)
+                .description("请切换驱动器，或在「驱动器与显示选项」中刷新列表");
+            return;
+        }
+        let subtitle = match self.provider.as_ref().map(|p| p.state) {
+            Some("ready" | "fixture") if cleanup => "采集后自动扫描缓存、日志和临时文件，不会删除文件",
+            Some("ready" | "fixture") => "使用 Everything 的现有索引，无需遍历磁盘",
+            Some("unsupported") => "请退出当前实例，启动新版 Everything 完整版",
+            Some("loading") => "Everything 正在准备文件索引",
+            Some("disconnected") if cleanup => "连接后即可采集 C 盘快照，扫描缓存、日志和临时文件",
+            Some("disconnected") => "启动 Everything 完整版的默认实例，即可采集目录和文件快照",
+            _ => "请在「全局设置 → 连接与诊断」中检查 Everything 和 SDK",
+        };
+        ui.empty(if !self.ready() {
+            "连接 Everything"
+        } else if cleanup {
+            "还没有 C 盘的完整快照"
+        } else {
+            "采集首份快照"
+        })
+        .icon(Icon::HardDrive)
+        .description(subtitle)
+        .children(|ui| {
+            if self.ready() {
+                if !cleanup && let Some(d) = self.drives.iter().find(|d| d.scope == self.scope) {
+                    ui.text(format_args!(
+                        "{} · 已用 {} / {}",
+                        d.scope,
+                        amount(d.used_bytes.as_deref(), &self.prefs.unit),
+                        amount(d.total_bytes.as_deref(), &self.prefs.unit)
+                    )).text_sm().tabular_nums(true).muted();
+                }
+                let label = if cleanup { "采集 C 盘快照" } else { "采集快照" };
+                if ui.button(label).icon(Icon::Play).primary().disabled(self.busy()).clicked() {
+                    self.task(Task::Inventory);
+                }
+            } else {
+                if let Some(s) = &self.provider
+                    && s.state != "disconnected"
+                    && let Some(e) = &s.error
+                {
+                    ui.alert(&e.detail).danger();
+                }
+                self.client_actions(ui);
+            }
+        });
     }
 
     fn grid(&mut self, ui: &mut Ui<'_>, width: f32) {
@@ -348,53 +432,10 @@ impl Lens {
                         ui.spinner().size(24);
                         ui.text("正在加载本地快照…").muted();
                     });
-                } else if self.snap.is_some() {
+                } else {
                     ui.empty("此范围没有匹配项")
                         .icon(Icon::Search)
                         .description("尝试清空搜索关键词或切换分类筛选。");
-                } else {
-                    let subtitle = match self.provider.as_ref().map(|p| p.state) {
-                        Some("ready" | "fixture") => "仅使用 Everything 现有索引，不遍历磁盘。",
-                        Some("unsupported") => "版本过低，请退出当前实例并使用新版 Everything 完整版。",
-                        Some("loading") => "Everything 正在准备文件索引。",
-                        Some("disconnected") => "启动 Everything 完整版的默认实例，即可从已有索引采集快照。",
-                        _ => "请检查 Everything 连接和 SDK 状态。",
-                    };
-                    ui.empty(if self.ready() {
-                        "从索引采集目录"
-                    } else {
-                        "等待 Everything 连接"
-                    })
-                    .icon(Icon::HardDrive)
-                    .description(subtitle)
-                    .children(|ui| {
-                        if self.ready()
-                            && let Some(d) = self.drives.iter().find(|d| d.scope == self.scope)
-                        {
-                            ui.text(format_args!(
-                                "{} · 已用 {} / {}",
-                                d.scope,
-                                amount(d.used_bytes.as_deref(), &self.prefs.unit),
-                                amount(d.total_bytes.as_deref(), &self.prefs.unit)
-                            ))
-                            .text_sm()
-                            .tabular_nums(true)
-                            .muted();
-                        }
-                        if self.ready() {
-                            if ui.button("开始采集").icon(Icon::Play).primary().clicked() {
-                                self.task(Task::Inventory);
-                            }
-                        } else {
-                            if let Some(s) = &self.provider
-                                && s.state != "disconnected"
-                                && let Some(e) = &s.error
-                            {
-                                ui.alert(&e.detail).danger();
-                            }
-                            self.client_actions(ui);
-                        }
-                    });
                 }
                 return;
             }
@@ -848,6 +889,12 @@ impl Lens {
             .opacity(0.84 + 0.16 * enter)
             .translate(0.0, (1.0 - enter) * 4.0)
             .children(|ui| {
+                if matches!(self.tab, Tab::Tree | Tab::Space | Tab::Software)
+                    && self.snap.is_none() && self.job.is_none()
+                {
+                    self.first_snapshot(ui);
+                    return;
+                }
                 if self.tab == Tab::Tree {
                     self.toolbar(ui, w);
                     if let Some(j) = &self.job {
@@ -889,7 +936,7 @@ impl Lens {
                         ui.separator();
                     }
                     let two_row_bar = w < 1140.;
-                    let header_h = if two_row_bar { 240. } else { 198. };
+                    let header_h = crate::browse::DRIVE_HEADER + if two_row_bar { 184. } else { 142. };
                     self.keys(
                         ui,
                         ((h - header_h) / self.browse.height()).floor().max(1.) as usize,
@@ -953,7 +1000,20 @@ impl Lens {
                 ui.key("settings", |ui| self.admin_view(ui, w, section));
             } else {
                 self.scroll.areas.clear();
-                self.workspace(ui, w, h);
+                // 最小窗口保留完整的工作区宽度，导航临时覆盖在内容上方。
+                if w < NAV_MIN {
+                    self.workspace(ui, w, h);
+                } else {
+                    let compact = self.nav_collapsed;
+                    let width = if compact { 56. } else { NAV_WIDTH };
+                    ui.row().fill().gap(0).children(|ui| {
+                        ui.column().w(width - 1.).h_fill().children(|ui| {
+                            self.navigation(ui, compact, false);
+                        });
+                        ui.vertical_separator();
+                        ui.column().fill().gap(0).children(|ui| self.workspace(ui, w - width, h));
+                    });
+                }
                 for (area, offset) in self.scroll.saved.drain(..) {
                     ui.set_scroll_offset(&area, offset);
                 }
@@ -973,19 +1033,22 @@ impl Lens {
                         ui.text("Windows 本机数据 · 只读检测");
                     } else if let Some(pr) = &self.provider {
                         let ready = self.ready();
-                        ui.row().gap(6).children(|ui| {
-                            theme::swatch(ui, if ready { t.success } else { t.danger }, 7.);
-                            ui.text(format_args!(
-                                "Everything {}  {}",
-                                pr.version.as_deref().unwrap_or(""),
-                                provider(pr.state)
-                            ))
-                            .text_color(if ready {
-                                t.foreground
-                            } else {
-                                t.danger
-                            });
+                        let waiting = pr.state == "loading" || self.client.starting_until.is_some();
+                        let retry = !ready && !waiting && self.admin.section.is_none();
+                        let color = if ready { t.success } else if waiting { t.warning } else { t.danger };
+                        ui.row().gap(8).children(|ui| {
+                            theme::swatch(ui, color, 8.);
+                            ui.text(format!("Everything {}", provider(pr.state)))
+                                .text_color(if ready || waiting { t.foreground } else { color });
+                            if let Some(version) = &pr.version {
+                                ui.text(version).muted();
+                            }
                         });
+                        if retry && ui.button("重试").icon(Icon::Refresh).small()
+                            .tooltip("重新检测 Everything 连接").disabled(self.busy()).clicked()
+                        {
+                            self.send(Work::Diagnose);
+                        }
                     }
                     if self.pending {
                         ui.spinner();
@@ -1023,7 +1086,7 @@ impl Lens {
                         }
                         if w > 1080. && (updates == 0 || w > 1300.) {
                             ui.text(format_args!(
-                                "磁盘已用 {} / {}",
+                                "采集时已用 {} / {}",
                                 amount(s.volume_used_bytes.as_deref(), &self.prefs.unit),
                                 amount(s.volume_total_bytes.as_deref(), &self.prefs.unit)
                             ))
@@ -1048,6 +1111,8 @@ impl Lens {
                 });
         });
         if self.admin.section.is_none() {
+            ui.sheet("functions").side(cpui::Side::Left).size(220).title("目录镜")
+                .children(|ui| self.navigation(ui, false, true));
             self.sidebar(ui);
         }
         self.confirm_dialog(ui);
