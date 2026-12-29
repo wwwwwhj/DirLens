@@ -66,6 +66,7 @@ struct Lens {
     tree: Tree,
     tree_loaded: bool,
     pending: bool,
+    pending_label: &'static str,
     tree_gen: u64,
     expanding: HashSet<i64>,
     refresh_after_read: Option<&'static str>,
@@ -127,6 +128,7 @@ impl Lens {
             tree: Tree::default(),
             tree_loaded: false,
             pending: false,
+            pending_label: "",
             tree_gen: 0,
             expanding: HashSet::new(),
             refresh_after_read: None,
@@ -198,6 +200,13 @@ impl Lens {
     }
 
     fn send(&mut self, work: Work) {
+        // 清理页也能发起采集和连接检测，进度提示必须跟随请求。
+        self.pending_label = match &work {
+            Work::Cleanup => "正在扫描本地快照…",
+            Work::Start(Task::CleanupInventory, _) => "正在准备采集快照…",
+            Work::Diagnose => "正在检测 Everything 连接…",
+            _ => "正在加载…",
+        };
         self.pending = true;
         if self.tx.send(work).is_err() {
             self.failed = true;

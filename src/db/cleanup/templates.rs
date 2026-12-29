@@ -1,5 +1,5 @@
 use super::{Connection, Path, Rules, review};
-use crate::{db, model::*};
+use crate::model::*;
 use rusqlite::params;
 use serde::Deserialize;
 use std::{collections::BTreeMap, rc::Rc};
@@ -100,7 +100,7 @@ impl Template {
 }
 
 pub(super) type Targets = BTreeMap<String, Vec<Rc<Template>>>;
-pub(super) fn roots(conn: &Connection, id: i64, rules: &Rules) -> Result<Targets> {
+pub(super) fn roots(lookup: &review::ScanPaths<'_>, rules: &Rules) -> Result<Targets> {
     let mut roots = Targets::new();
     let templates: BTreeMap<String, Vec<Template>> =
         serde_json::from_str(include_str!("../../../rules/cleanup/templates.json"))
@@ -114,7 +114,8 @@ pub(super) fn roots(conn: &Connection, id: i64, rules: &Rules) -> Result<Targets
         } else {
             rules.scan_root(key)
         };
-        if let Some(base) = base {
+        // 用户目录可以迁到其他盘，只在实际所属卷上展开模板。
+        if let Some(base) = base.filter(|p| in_scope(&lookup.snapshot.scope, p)) {
             let path = base.join(relative).to_string_lossy().to_lowercase();
             roots
                 .entry(path)
@@ -130,17 +131,14 @@ pub(super) fn roots(conn: &Connection, id: i64, rules: &Rules) -> Result<Targets
         ));
     }
     // %enum% 只代表快照中已有的一级目录，不解释任意通配符或环境变量。
-    let mut names = conn.prepare_cached(review::CHILD_NAMES)?;
     for (pattern, filters) in roots
         .extract_if(.., |p, _| p.contains(r"\%enum%"))
         .collect::<Vec<_>>()
     {
         let (base, rest) = pattern.split_once(r"\%enum%").unwrap();
-        let mut rows = names.query(params![id, base])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
+        lookup.each_child(base, |name| {
             if name.is_empty() || name.ends_with(['.', ' ']) || name.contains(['\\', '/', ':']) {
-                continue;
+                return Ok(());
             }
             let path = format!(r"{base}\{}{rest}", name.to_lowercase());
             conditions += filters.len();
@@ -154,7 +152,8 @@ pub(super) fn roots(conn: &Connection, id: i64, rules: &Rules) -> Result<Targets
                 .entry(path)
                 .or_default()
                 .extend(filters.iter().cloned());
-        }
+            Ok(())
+        })?;
     }
     Ok(roots)
 }
@@ -203,8 +202,7 @@ fn annotate(dir: &mut Directory) {
 }
 
 pub(super) fn expand(
-    conn: &Connection,
-    id: i64,
+    lookup: &review::ScanPaths<'_>,
     rules: &Rules,
     mut roots: Targets,
     covered: &super::HashSet<String>,
@@ -216,7 +214,8 @@ pub(super) fn expand(
     let mut references = Vec::new();
     let mut conditions = 0;
     // 只沿快照内的父子关系展开，不访问模板指向的磁盘路径。
-    let mut children = conn.prepare(
+    let id = lookup.snapshot.id;
+    let mut children = lookup.conn.prepare(
         "WITH RECURSIVE tree(node, path, level) AS (
            SELECT ?2, ?3, 0 UNION ALL
            SELECT d.id,d.search,t.level+1 FROM tree t
@@ -224,7 +223,7 @@ pub(super) fn expand(
            WHERE t.level<?4 AND d.deletability<>'do_not_delete' AND d.system_scope<>'system_core'
          ) SELECT path,level FROM tree",
     )?;
-    for mut dir in db::find_directories_by_searches(conn, id, &paths)? {
+    for mut dir in lookup.directories(&paths)? {
         let root = dir.path.to_lowercase();
         let Some(filters) = roots.get(&root) else {
             continue;

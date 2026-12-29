@@ -264,6 +264,7 @@ fn mixed_pages_annotation_and_cancel() {
     step(&mut app, None, "");
     app.tree.filter.sort = Sort::Name;
     app.navigate(Tab::Cleanup);
+    assert!(app.pending && app.pending_label == "正在扫描本地快照…");
     step(&mut app, None, "");
     assert!(app.analysis.cleanup.is_none() && app.notice.is_empty());
     dpi(&mut app, 1400, 880, 1., "cleanup-first-run");

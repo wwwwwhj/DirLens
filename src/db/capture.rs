@@ -247,6 +247,9 @@ impl Capture {
              CREATE INDEX IF NOT EXISTS directory_search_tail ON directory(substr(search,-16));
              CREATE INDEX IF NOT EXISTS directory_attribution ON directory(attribution);",
         )?;
+        if state == "complete" {
+            super::cleanup::index_cleanup(conn)?;
+        }
         super::save_summaries(conn, id)?;
         // 先持久化独立文件，再用管理库的短事务切换。中断时旧快照仍是唯一可见的当前代次。
         super::phase("file_commit");

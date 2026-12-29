@@ -1,6 +1,7 @@
 use super::{Connection, HashSet, Path, Rules, under_link};
 use crate::{db, model::*};
 use rusqlite::params;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 fn hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -316,10 +317,138 @@ fn personal_clue(at: &Attribution, path: &Path, rules: &Rules) -> bool {
             }))
 }
 
-pub(super) const CHILD_NAMES: &str =
-    "SELECT a.name FROM directory d JOIN directory a ON a.parent_id=d.id
-     WHERE d.snapshot=?1 AND a.snapshot=?1 AND d.search=?2
-     AND substr(d.search,-16)=substr(?2,-16)";
+// 老版独立快照没有路径索引。只在本卷的读事务中建一次紧凑索引，不改写快照。
+pub(super) struct ScanPaths<'a> {
+    pub conn: &'a Connection,
+    pub snapshot: &'a Snapshot,
+    legacy: Option<Vec<(u64, i64)>>,
+}
+
+fn path_hash(path: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    path.hash(&mut hash);
+    hash.finish()
+}
+
+impl<'a> ScanPaths<'a> {
+    pub fn new(conn: &'a Connection, snapshot: &'a Snapshot) -> Result<Self> {
+        let schema = db::files::bind(conn, snapshot.id)?;
+        let index_name = if schema == "main" {
+            "directory_search"
+        } else {
+            "directory_search_tail"
+        };
+        let legacy = if db::has_schema_index(conn, &schema, index_name)? {
+            None
+        } else {
+            let mut index = Vec::with_capacity(snapshot.count.min(db::MAX_ROWS as u32) as usize);
+            let mut stmt = conn.prepare("SELECT search,id FROM directory WHERE snapshot=?1")?;
+            let mut rows = stmt.query([snapshot.id])?;
+            while let Some(row) = rows.next()? {
+                let path = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| Error::new("database", "目录路径格式错误"))?;
+                index.push((path_hash(path), row.get(1)?));
+            }
+            index.sort_unstable();
+            Some(index)
+        };
+        Ok(Self {
+            conn,
+            snapshot,
+            legacy,
+        })
+    }
+
+    // 哈希只用于缩小范围。完整路径与快照编号仍须相等，重名目录按节点编号升序返回。
+    fn ids(&self, search: &str) -> Result<Vec<i64>> {
+        let id = self.snapshot.id;
+        if let Some(index) = &self.legacy {
+            let key = path_hash(search);
+            let start = index.partition_point(|&(hash, _)| hash < key);
+            let mut found = Vec::new();
+            for &(hash, node) in &index[start..] {
+                if hash != key {
+                    break;
+                }
+                let mut check = self.conn.prepare_cached(
+                    "SELECT 1 FROM directory WHERE id=?1 AND snapshot=?2 AND search=?3",
+                )?;
+                if check.exists(params![node, id, search])? {
+                    found.push(node);
+                }
+            }
+            return Ok(found);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM directory WHERE snapshot=?1 AND search=?2 AND substr(search,-16)=substr(?2,-16)")?;
+        Ok(stmt
+            .query_map(params![id, search], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn directories(&self, searches: &[String]) -> Result<Vec<Directory>> {
+        if self.legacy.is_none() {
+            return db::find_directories_by_searches(self.conn, self.snapshot.id, searches);
+        }
+        let mut ids = Vec::new();
+        for search in searches {
+            if let Some(&node) = self.ids(search)?.first() {
+                ids.push(node);
+            }
+        }
+        db::directories_by_ids(self.conn, self.snapshot.id, &ids)
+    }
+
+    pub fn each_child(
+        &self,
+        parent: &str,
+        mut visit: impl FnMut(String) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT name FROM directory WHERE snapshot=?1 AND parent_id=?2")?;
+        for node in self.ids(parent)? {
+            let mut rows = stmt.query(params![self.snapshot.id, node])?;
+            while let Some(row) = rows.next()? {
+                visit(row.get(0)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn cleanup_unindexed_paths_keep_all_parents_and_verify_full_path() {
+    let (_home, conn, id) = db::size_tests::populate(
+        "cleanup-paths",
+        &[
+            (r"C:\Other", Some(1)),
+            (r"C:\App", Some(1)),
+            (r"C:\app", Some(1)),
+        ],
+    );
+    let info = db::snapshot(&conn, id).unwrap();
+    let search = r"c:\app";
+    let indexed = ScanPaths::new(&conn, &info).unwrap();
+    assert!(indexed.legacy.is_none());
+    let parents = indexed.ids(search).unwrap();
+    assert_eq!(parents.len(), 2);
+    let other = indexed.ids(r"c:\other").unwrap()[0];
+    conn.execute_batch("DROP INDEX directory_search").unwrap();
+    let mut legacy = ScanPaths::new(&conn, &info).unwrap();
+    // 强制模拟散列相同的其他路径，不能让它参与子目录展开或抢占首个命中。
+    let index = legacy.legacy.as_mut().unwrap();
+    index.push((path_hash(search), other));
+    index.sort_unstable();
+    assert_eq!(legacy.ids(search).unwrap(), parents);
+    let dirs = legacy
+        .directories(&[r"c:\missing".into(), search.into()])
+        .unwrap();
+    assert_eq!(dirs.len(), 1);
+    assert_eq!(dirs[0].id, parents[0]);
+}
 
 pub(super) fn age(finished: Option<u64>, modified: Option<i64>) -> Option<u64> {
     let time = modified.filter(|&t| t > 0)?;
@@ -361,7 +490,8 @@ pub(super) fn scan(
     let complete = db::has_files(conn, id)?;
     let snapshot = db::snapshot(conn, id)?;
     let finished = snapshot.finished;
-    let roots = super::templates::roots(conn, id, rules)?;
+    let lookup = ScanPaths::new(conn, &snapshot)?;
+    let roots = super::templates::roots(&lookup, rules)?;
     super::templates::check_candidates(
         conn,
         id,
@@ -375,8 +505,7 @@ pub(super) fn scan(
         return Ok(());
     }
     // 搜索历史没有可证明的文件路径。注册表线索不伪造目录或占用。
-    let (extended, history) =
-        super::extended::targets(conn, &snapshot, rules, links, special, peers)?;
+    let (extended, history) = super::extended::targets(&lookup, rules, links, special, peers)?;
     report.explorer_history = history;
     super::extended::check_candidates(conn, &snapshot, &extended, &mut report.candidates, special)?;
     // 目录逻辑大小可能与文件索引不同。全选按与明细相同的子树统计，无须把文件路径全部载入内存。
@@ -408,26 +537,26 @@ pub(super) fn scan(
     let mut filters = std::collections::BTreeMap::new();
     for &(pattern, label, accepts) in RULES {
         let (root, relative) = pattern.split_once('\\').unwrap();
-        let Some(base) = rules.scan_root(root) else {
+        let Some(base) = rules
+            .scan_root(root)
+            .filter(|p| in_scope(&snapshot.scope, p))
+        else {
             continue;
         };
         let target = base.join(relative).to_string_lossy().to_lowercase();
         if let Some((users, rest)) = target.split_once(r"\{number}") {
             // 只展开快照内的数字账号，不能将任意同名 WinTemp 当作 QQ 数据。
-            let mut accounts = conn.prepare_cached(CHILD_NAMES)?;
-            let mut rows = accounts.query(params![id, users])?;
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(0)?;
+            lookup.each_child(users, |name| {
                 if (5..=12).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_digit()) {
                     filters.insert(format!(r"{users}\{name}{rest}"), (label, accepts));
                 }
-            }
+                Ok(())
+            })?;
         } else {
             filters.insert(target, (label, accepts));
         }
     }
-    let (templates, references) =
-        super::templates::expand(conn, id, rules, roots, &covered, links)?;
+    let (templates, references) = super::templates::expand(&lookup, rules, roots, &covered, links)?;
     report.references = references;
     let paths: Vec<_> = filters
         .keys()
@@ -440,7 +569,7 @@ pub(super) fn scan(
         .filter(|p| !under_link(p, links) && !under_link(p, &covered))
         .cloned()
         .collect();
-    let mut dirs = db::find_directories_by_searches(conn, id, &paths)?;
+    let mut dirs = lookup.directories(&paths)?;
     if extended.contains_key(&snapshot.scope.to_lowercase()) {
         dirs.push(super::extended::volume(&snapshot, rules));
     }

@@ -8,12 +8,72 @@ const SPECIAL: u32 = inspect::ATTR_REPARSE_POINT
 mod review;
 mod templates;
 use crate::{inspect, model::*, rules::Rules};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
 };
 
+#[derive(PartialEq)]
+pub(crate) struct CleanupInputs {
+    // 年龄条件以快照的 finished 为基准，不能只比较目录数量或盘符。
+    snapshot: Snapshot,
+    pub roots: Option<BTreeMap<String, PathBuf>>,
+    payload: Option<String>,
+    file_count: u64,
+    complete: bool,
+    evidence: Vec<(i64, u32, String, Vec<u8>)>,
+}
+
+pub(crate) fn cleanup_inputs(
+    conn: &Connection,
+    info: &Snapshot,
+    peers: &[Snapshot],
+) -> Result<CleanupInputs> {
+    let id = info.id;
+    info.require_current()?;
+    let mut evidence = Vec::new();
+    // 采集结束后才会写入状态证据，此时修订号不变。没有证据的其他卷不参与本卷匹配。
+    let mut stmt = conn.prepare_cached(
+        "SELECT value FROM main.snapshot_cache WHERE snapshot=?1 AND kind=?2 AND version=?3",
+    )?;
+    for peer in peers {
+        if &super::snapshot(conn, peer.id)? != peer {
+            return Err(Error::new("snapshot_stale", "快照已更新，请重新扫描。"));
+        }
+        let value: Option<String> = stmt
+            .query_row(
+                params![peer.id, extended::cache_key(), peer.revision],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(value) = value {
+            let digest = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
+            evidence.push((
+                peer.id,
+                peer.revision,
+                peer.volume_id.clone(),
+                digest.as_ref().to_vec(),
+            ));
+        }
+    }
+    let (file_count, complete, payload) = conn.query_row(
+        "SELECT s.file_count,s.files_complete,f.identity FROM main.snapshot s
+         LEFT JOIN main.snapshot_file f ON f.id=s.id AND f.ready=1 WHERE s.id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(CleanupInputs {
+        snapshot: info.clone(),
+        roots: super::read_main_cache(conn, id, "cleanup_roots", 1)?,
+        payload,
+        file_count,
+        complete,
+        evidence,
+    })
+}
+
+#[derive(Clone)]
 pub struct CleanupScan {
     pub candidates: Vec<Directory>,
     pub candidate_files: HashMap<i64, super::RollupSize>,
@@ -218,6 +278,36 @@ pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<C
     cleanup_with_peers(conn, id, rules, &[])
 }
 
+// 部分索引和查询共用完整条件。内置名称或保护掩码变化后，SQLite 会自动回退到原表。
+pub(super) fn cleanup_filter() -> Result<String> {
+    // SQLite 的部分索引不允许参数和子查询。这里只引用编译进程序的名称，不拼接用户路径。
+    let mut names = Rules::scan_names()?
+        .into_iter()
+        .map(|name| format!("'{}'", name.replace('\'', "''")))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    let names = names.join(",");
+    Ok(format!(
+        "(deletability='do_not_delete' OR attrs & {SPECIAL} <> 0
+           OR (system_scope<>'system_core' AND (bytes IS NULL OR bytes>0 OR size_state='partial')
+             AND ((deletability IN ('deletable','conditional_delete','official_tool_only')
+               AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                    OR purpose IN ('dependency_store','build_output')))
+               OR (deletability='unknown' AND lower(name) IN ({names})))))"
+    ))
+}
+
+pub(super) fn index_cleanup(conn: &Connection) -> Result<()> {
+    conn.execute(
+        &format!(
+            "CREATE INDEX directory_cleanup ON directory(snapshot,id,search,deletability,attrs) WHERE {}",
+            cleanup_filter()?
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn cleanup_with_peers(
     conn: &Connection,
     id: i64,
@@ -226,18 +316,12 @@ pub(crate) fn cleanup_with_peers(
 ) -> Result<CleanupScan> {
     let special = SPECIAL;
     let schema = files::bind(conn, id)?;
-    let names = serde_json::to_string(&Rules::scan_names()?)
-        .map_err(|e| Error::new("rules", e.to_string()))?;
     let mut stmt = conn.prepare(&format!(
         "SELECT id,search,deletability,attrs FROM {schema}.directory
-         WHERE snapshot=?1 AND (deletability='do_not_delete' OR attrs & ?2 <> 0
-           OR (system_scope<>'system_core' AND (bytes IS NULL OR bytes>0 OR size_state='partial')
-             AND ((deletability IN ('deletable','conditional_delete','official_tool_only')
-               AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-                    OR purpose IN ('dependency_store','build_output')))
-               OR (deletability='unknown' AND lower(name) IN (SELECT value FROM json_each(?3))))))"
+         WHERE snapshot=?1 AND {}",
+        cleanup_filter()?
     ))?;
-    let mut rows = stmt.query(params![id, special, names])?;
+    let mut rows = stmt.query([id])?;
     let mut protected = Vec::new();
     let mut links = HashSet::new();
     let mut candidates = Vec::new();

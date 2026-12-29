@@ -18,7 +18,7 @@ use std::{
 mod capture;
 mod cleanup;
 pub use cleanup::{CleanupScan, cleanup_candidates};
-pub(crate) use cleanup::{capture_cleanup_evidence, cleanup_with_peers};
+pub(crate) use cleanup::{CleanupInputs, capture_cleanup_evidence, cleanup_inputs, cleanup_with_peers};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -1104,7 +1104,7 @@ fn rollup_parents(tx: &Connection, id: i64, catalog: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RollupSize {
     pub node_id: i64,
     pub known_sum: i64,
@@ -1818,13 +1818,14 @@ pub fn subtree_files_page(
         }
         Err(e) => return Err(e),
     };
+    // 以子树驱动两次查询，避免 SQLite 为每个待核对目录遍历整卷文件表。
     let total: u32 = conn.query_row(
         "WITH RECURSIVE sub(id) AS (
              SELECT id FROM directory WHERE snapshot=?1 AND id=?2
              UNION ALL
              SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
          )
-         SELECT COUNT(*) FROM file f JOIN sub ON f.parent_id=sub.id WHERE f.snapshot=?1",
+         SELECT COUNT(*) FROM sub CROSS JOIN file f WHERE f.parent_id=sub.id AND f.snapshot=?1",
         params![id, root_id],
         |r| r.get(0),
     )?;
@@ -1835,8 +1836,8 @@ pub fn subtree_files_page(
              SELECT d.id,d.native FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
          )
          SELECT sub.native,f.name,f.bytes,f.modified,f.attrs
-         FROM file f JOIN sub ON f.parent_id=sub.id
-         WHERE f.snapshot=?1
+         FROM sub CROSS JOIN file f
+         WHERE f.parent_id=sub.id AND f.snapshot=?1
          ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name
          LIMIT ?3 OFFSET ?4",
     )?;
@@ -3455,6 +3456,11 @@ mod size_tests {
         let scan = cleanup_candidates(&conn, id, &rules).unwrap();
         assert_eq!(scan.protected.len(), 2);
         assert!(scan.protected.iter().all(|d| d.attribution.classification.deletability == Deletability::DoNotDelete));
+        cleanup::index_cleanup(&conn).unwrap();
+        let indexed = cleanup_candidates(&conn, id, &rules).unwrap();
+        let ids = |dirs: &[Directory]| dirs.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(&indexed.protected), ids(&scan.protected));
+        assert_eq!(ids(&indexed.candidates), ids(&scan.candidates));
         let scan = scan.candidates;
         assert_eq!(scan.len(), 39);
         assert_eq!(scan.iter().filter(|d| d.path.contains(r"\WeGame\")).count(), 2);
@@ -6751,6 +6757,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
+        let filter = cleanup::cleanup_filter().unwrap();
+        let plan: String = conn.query_row(
+            &format!("EXPLAIN QUERY PLAN SELECT id,search,deletability,attrs FROM {schema}.directory
+                       WHERE snapshot=?1 AND {filter}"),
+            [id], |row| row.get(3),
+        ).unwrap();
+        assert!(plan.contains("directory_cleanup"), "{plan}");
         for (index, filter) in [
             ("directory_junk_size", "d.junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')"),
             ("directory_purpose_size", "d.purpose='cache' AND d.modified BETWEEN 1 AND 8"),

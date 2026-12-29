@@ -225,6 +225,7 @@ impl Filter {
 }
 
 struct Resolver<'a> {
+    lookup: &'a review::ScanPaths<'a>,
     conn: &'a Connection,
     snapshot: &'a Snapshot,
     rules: &'a Rules,
@@ -238,15 +239,15 @@ struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     fn new(
-        conn: &'a Connection,
-        snapshot: &'a Snapshot,
+        lookup: &'a review::ScanPaths<'a>,
         rules: &'a Rules,
         links: &'a HashSet<String>,
         special: u32,
     ) -> Self {
         Self {
-            conn,
-            snapshot,
+            lookup,
+            conn: lookup.conn,
+            snapshot: lookup.snapshot,
             rules,
             links,
             special,
@@ -543,16 +544,20 @@ impl<'a> Resolver<'a> {
                     continue;
                 }
                 if !self.children.contains_key(&path) {
-                    let sql = if path.parent().is_none() {
-                        "SELECT name FROM directory WHERE snapshot=?1 AND parent_id IS NULL AND search=?2||lower(name)"
+                    let mut names = Vec::new();
+                    if path.parent().is_none() {
+                        let mut stmt = self.conn.prepare_cached(
+                            "SELECT name FROM directory WHERE snapshot=?1 AND parent_id IS NULL AND search=?2||lower(name)")?;
+                        let mut rows = stmt.query(params![self.snapshot.id, search])?;
+                        while let Some(row) = rows.next()? {
+                            names.push(row.get(0)?);
+                        }
                     } else {
-                        review::CHILD_NAMES
-                    };
-                    let names = self
-                        .conn
-                        .prepare_cached(sql)?
-                        .query_map(params![self.snapshot.id, search], |row| row.get(0))?
-                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                        self.lookup.each_child(&search, |name| {
+                            names.push(name);
+                            Ok(())
+                        })?;
+                    }
                     self.children.insert(path.clone(), names);
                 }
                 for name in &self.children[&path] {
@@ -707,7 +712,7 @@ impl Rule {
     }
 }
 
-fn cache_key() -> &'static str {
+pub(super) fn cache_key() -> &'static str {
     use std::hash::{DefaultHasher, Hash, Hasher};
     static KEY: OnceLock<String> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -827,7 +832,7 @@ fn indexed_bindings(resolver: &mut Resolver<'_>, mut roots: Bindings) -> Result<
     let mut files = conn.prepare_cached(
         "SELECT name FROM file WHERE snapshot=?1 AND parent_id IS ?2 AND attrs & ?3=0 AND bytes>0",
     )?;
-    let mut dirs = db::find_directories_by_searches(conn, info.id, &keys)?;
+    let mut dirs = resolver.lookup.directories(&keys)?;
     if roots.contains_key(&info.scope.to_lowercase()) {
         dirs.push(volume(info, resolver.rules));
     }
@@ -897,7 +902,8 @@ fn linked_bindings(
 ) -> Result<Bindings> {
     let (conn, rules, table) = (resolver.conn, resolver.rules, table()?);
     let links = special_paths(conn, peer.id)?;
-    let mut target = Resolver::new(conn, peer, rules, &links, super::SPECIAL);
+    let lookup = review::ScanPaths::new(conn, peer)?;
+    let mut target = Resolver::new(&lookup, rules, &links, super::SPECIAL);
     target.roots = resolver.roots.clone();
     let mut roots = Bindings::new();
     for &index in approved {
@@ -920,7 +926,8 @@ pub(crate) fn capture_cleanup_evidence(
         return Ok(());
     }
     let links = special_paths(conn, info.id)?;
-    let mut resolver = Resolver::new(conn, info, rules, &links, super::SPECIAL);
+    let lookup = review::ScanPaths::new(conn, info)?;
+    let mut resolver = Resolver::new(&lookup, rules, &links, super::SPECIAL);
     resolver.collecting = true;
     let mut data = Evidence {
         os: software::cleanup::windows_version().map(str::to_owned),
@@ -977,13 +984,13 @@ pub(crate) fn capture_cleanup_evidence(
 }
 
 pub(super) fn targets(
-    conn: &Connection,
-    info: &Snapshot,
+    lookup: &review::ScanPaths<'_>,
     rules: &Rules,
     links: &HashSet<String>,
     special: u32,
     peers: &[Snapshot],
 ) -> Result<(Targets, bool)> {
+    let (conn, info) = (lookup.conn, lookup.snapshot);
     let mut data: Evidence =
         db::read_main_cache(conn, info.id, cache_key(), info.revision)?.unwrap_or_default();
     let mut roots = data.bindings;
@@ -1024,13 +1031,13 @@ pub(super) fn targets(
         }
     }
     let os = data.os.as_deref();
-    let mut resolver = Resolver::new(conn, info, rules, links, special);
+    let mut resolver = Resolver::new(lookup, rules, links, special);
     let table = table()?;
     resolve_roots(&mut resolver, os, &mut roots, None)?;
     let mut targets = Targets::new();
     let mut states = HashMap::new();
     let keys = roots.keys().cloned().collect::<Vec<_>>();
-    let mut dirs = db::find_directories_by_searches(conn, info.id, &keys)?;
+    let mut dirs = lookup.directories(&keys)?;
     if roots.contains_key(&info.scope.to_lowercase()) {
         dirs.push(volume(info, rules));
     }
@@ -1533,7 +1540,8 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
     db::insert_files(&mut conn, other_id, &[], true).unwrap();
     let source = db::finish(&mut conn, other_id, "complete").unwrap();
     let links = HashSet::new();
-    let mut resolver = Resolver::new(&conn, &source, &rules, &links, super::SPECIAL);
+    let lookup = review::ScanPaths::new(&conn, &source).unwrap();
+    let mut resolver = Resolver::new(&lookup, &rules, &links, super::SPECIAL);
     resolver.roots.insert(
         (table.rules[index].base.clone(), false),
         vec![
@@ -1555,7 +1563,12 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         volume_id: info.volume_id.clone(),
         bindings,
     });
+    let peers = [info.clone(), source.clone()];
+    let before = super::cleanup_inputs(&conn, &info, &peers).unwrap();
     db::write_main_cache(&conn, &source, cache_key(), source.revision, &cross);
+    let after = super::cleanup_inputs(&conn, &info, &peers).unwrap();
+    assert!(before != after);
+    assert!(before == super::cleanup_inputs(&conn, &info, &peers[..1]).unwrap());
     db::write_main_cache(
         &conn,
         &info,
@@ -1569,7 +1582,6 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
             .retained_files
             .is_empty()
     );
-    let peers = [info.clone(), source.clone()];
     let linked = super::cleanup_with_peers(&conn, id, &rules, &peers).unwrap();
     assert_eq!(linked.retained_files[path], [("build.zip".into(), 10)]);
     assert!(linked.candidates.is_empty() && linked.files.is_empty());
@@ -1578,6 +1590,9 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         [other_id],
     )
     .unwrap();
+    assert!(
+        matches!(super::cleanup_inputs(&conn, &info, &peers), Err(e) if e.code == "snapshot_stale")
+    );
     assert!(
         super::cleanup_with_peers(&conn, id, &rules, &peers)
             .unwrap()
@@ -1735,7 +1750,8 @@ fn cleanup_probe_requires_indexed_file_and_limits_root_enumeration() {
         .insert("UserProfile".into(), r"C:\Fixture".into());
     let rules = Rules::load(&catalog).unwrap();
     let links = HashSet::new();
-    let mut resolver = Resolver::new(&conn, &info, &rules, &links, 0x400);
+    let lookup = review::ScanPaths::new(&conn, &info).unwrap();
+    let mut resolver = Resolver::new(&lookup, &rules, &links, 0x400);
     assert!(resolver.check("下载目录").unwrap().is_none());
     conn.execute("UPDATE file SET attrs=32", []).unwrap();
     assert_eq!(resolver.check("下载目录").unwrap(), Some("文件检测通过"));

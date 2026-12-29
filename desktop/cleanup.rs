@@ -523,7 +523,7 @@ impl Lens {
                             count(job.downloaded)
                         ));
                     } else {
-                        ui.text("正在扫描快照中的缓存、日志和临时文件…");
+                        ui.text(self.pending_label);
                     }
                 });
                 return;

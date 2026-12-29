@@ -108,7 +108,7 @@ pub struct NativeRow {
     pub attributes: Option<u32>,
     pub modified: Option<i64>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub volume_id: String,
@@ -178,7 +178,7 @@ pub struct LargeFileItem {
     pub modified: Option<i64>,
     pub attributes: Option<u32>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
     pub name: String,

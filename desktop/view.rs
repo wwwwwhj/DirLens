@@ -210,7 +210,7 @@ impl Lens {
                     let drive = &self.cleanup_scope()[..1];
                     if ui.button(format!("更新 {drive} 盘快照"))
                         .disabled(!self.ready() || locked)
-                        .tooltip("只更新按钮所示的盘，只读核对应用设置、下载路径和系统状态，完成后复核所有快照").clicked()
+                        .tooltip("通过 Everything 更新按钮所示盘的快照，只读核对应用设置、下载路径和系统状态，完成后复核所有快照").clicked()
                     {
                         self.task(Task::Inventory);
                     }
@@ -1031,22 +1031,30 @@ impl Lens {
                 .text_size(12)
                 .text_color(t.muted_foreground)
                 .children(|ui| {
-                    if self.admin.section.is_none() && self.tab == Tab::Diagnostics {
+                    let cleanup = self.admin.section.is_none() && self.tab == Tab::Cleanup;
+                    if cleanup && self.job.as_ref().is_some_and(|j| j.kind == "inventory") {
+                        ui.text("通过 Everything 采集快照");
+                    } else if self.admin.section.is_none() && self.tab == Tab::Diagnostics {
                         ui.text("Windows 本机数据 · 只读检测");
-                    } else if let Some(pr) = &self.provider {
+                    } else if let Some(pr) = &self.provider && !(cleanup && self.pending) {
                         let ready = self.ready();
                         let waiting = pr.state == "loading" || self.client.starting_until.is_some();
                         let retry = !ready && !waiting && self.admin.section.is_none();
-                        let color = if ready { t.success } else if waiting { t.warning } else { t.danger };
-                        ui.row().gap(8).children(|ui| {
-                            theme::swatch(ui, color, 8.);
-                            ui.text(format!("Everything {}", provider(pr.state)))
-                                .text_color(if ready || waiting { t.foreground } else { color });
-                            if let Some(version) = &pr.version {
-                                ui.text(version).muted();
-                            }
-                        });
-                        if retry && ui.button("重试").icon(Icon::Refresh).small()
+                        if cleanup && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
+                            ui.text("本地快照扫描 · 只读")
+                                .tooltip("重新扫描只复核已有快照。采集或更新快照时才查询 Everything 索引。");
+                        } else {
+                            let color = if ready { t.success } else if waiting { t.warning } else { t.danger };
+                            ui.row().gap(8).children(|ui| {
+                                theme::swatch(ui, color, 8.);
+                                ui.text(format!("Everything {}", provider(pr.state)))
+                                    .text_color(if ready || waiting { t.foreground } else { color });
+                                if let Some(version) = &pr.version {
+                                    ui.text(version).muted();
+                                }
+                            });
+                        }
+                        if retry && ui.button(if cleanup { "重试连接" } else { "重试" }).icon(Icon::Refresh).small()
                             .tooltip("重新检测 Everything 连接").disabled(self.busy()).clicked()
                         {
                             self.send(Work::Diagnose);
@@ -1054,7 +1062,7 @@ impl Lens {
                     }
                     if self.pending {
                         ui.spinner();
-                        ui.text("正在加载…").w_fill();
+                        ui.text(self.pending_label).w_fill();
                     } else if !self.notice.is_empty() {
                         ui.text(&self.notice)
                             .w_fill()

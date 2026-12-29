@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::Write,
     os::windows::ffi::OsStrExt,
@@ -66,6 +66,12 @@ struct CachedRules {
     version: u64,
     rules: Arc<Rules>,
 }
+struct CachedCleanup {
+    inputs: db::CleanupInputs,
+    catalog: Arc<Catalog>,
+    version: u64,
+    scan: db::CleanupScan,
+}
 pub type JobEmitter = Arc<dyn Fn(&Job) + Send + Sync>;
 
 #[derive(Clone)]
@@ -78,6 +84,7 @@ pub struct Service {
     catalog: Arc<Mutex<Arc<Catalog>>>,
     catalog_init: Arc<Mutex<()>>,
     rules_cache: Arc<Mutex<Option<CachedRules>>>,
+    cleanup_cache: Arc<Mutex<HashMap<i64, CachedCleanup>>>,
     approved_data_dir: Arc<Mutex<Option<PathBuf>>>,
     log_lock: Arc<Mutex<()>>,
     emitter: Option<JobEmitter>,
@@ -116,6 +123,7 @@ impl Service {
             catalog: Default::default(),
             catalog_init: Default::default(),
             rules_cache: Default::default(),
+            cleanup_cache: Default::default(),
             approved_data_dir: Default::default(),
             log_lock: Default::default(),
             emitter,
@@ -916,6 +924,7 @@ impl Service {
             snapshots.push(info);
         }
         snapshots.sort_by(|a, b| a.scope.cmp(&b.scope));
+        lock_or_recover(&self.cleanup_cache).retain(|id, _| snapshots.iter().any(|s| s.id == *id));
         Ok(snapshots)
     }
 
@@ -939,23 +948,42 @@ impl Service {
 
     fn scan_cleanup_volume(&self, info: &Snapshot, snapshots: &[Snapshot]) -> Result<db::CleanupScan> {
         let snapshot_id = info.id;
-        let revision = info.revision;
+        let info = info.clone();
         let peers = snapshots.to_vec();
-        // 重新扫描不能触发软件清单采集。旧快照沿用启动时已经加载的位置。
-        let mut catalog = lock_or_recover(&self.catalog).clone();
-        if let Some(roots) = self.db.read(move |conn| db::read_main_cache(conn, snapshot_id, "cleanup_roots", 1))?
-            && catalog.roots != roots
-        {
-            catalog = Arc::new(Catalog { roots, ..Default::default() });
-        }
-        let rules = self.rules(&catalog)?;
+        let svc = self.clone();
         self.db.read(move |conn| {
-            let current = db::snapshot(conn, snapshot_id)?;
-            current.require_current()?;
-            if current.revision != revision {
-                return Err(Error::new("snapshot_stale", "快照已更新，请重新扫描。"));
+            let inputs = db::cleanup_inputs(conn, &info, &peers)?;
+            let version = svc.preferences.version();
+            // 重新扫描不能触发软件清单采集。旧快照沿用启动时已经加载的位置。
+            let catalog = lock_or_recover(&svc.catalog).clone();
+            if let Some(cached) = lock_or_recover(&svc.cleanup_cache).get(&snapshot_id)
+                && cached.version == version
+                && Arc::ptr_eq(&cached.catalog, &catalog)
+                && cached.inputs == inputs
+            {
+                return Ok(cached.scan.clone());
             }
-            db::cleanup_with_peers(conn, snapshot_id, &rules, &peers)
+            let rules = match &inputs.roots {
+                Some(roots) if catalog.roots != *roots => svc.rules(&Arc::new(Catalog {
+                    roots: roots.clone(), ..Default::default()
+                }))?,
+                _ => svc.rules(&catalog)?,
+            };
+            let scan = db::cleanup_with_peers(conn, snapshot_id, &rules, &peers)?;
+            if svc.preferences.version() != version || !Arc::ptr_eq(&lock_or_recover(&svc.catalog), &catalog) {
+                return Err(Error::new("snapshot_stale", "规则或软件清单已更新，请重新扫描。"));
+            }
+            // 大报告仍完整返回，避免为缓存长期持有第二份文件明细。
+            let rows = scan.candidates.len() + scan.files.len() + scan.protected.len()
+                + scan.references.len() + scan.retained.len()
+                + scan.retained_files.values().map(Vec::len).sum::<usize>();
+            let mut cache = lock_or_recover(&svc.cleanup_cache);
+            if rows <= 20_000 {
+                cache.insert(snapshot_id, CachedCleanup { inputs, catalog, version, scan: scan.clone() });
+            } else {
+                cache.remove(&snapshot_id);
+            }
+            Ok(scan)
         })
     }
 
@@ -1597,7 +1625,9 @@ impl Service {
             return Err(Error::new("job_busy", "后台任务结束后可管理分析缓存"));
         }
         drop(queue);
-        self.db.call(work)
+        self.db.call(work)?;
+        lock_or_recover(&self.cleanup_cache).clear();
+        Ok(())
     }
     fn log(&self, job: &Job) {
         let _guard = lock_or_recover(&self.log_lock);
@@ -2117,6 +2147,52 @@ fn fixture_rollup(scope: &str) -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_cache_tracks_snapshot_age_roots_and_preferences() -> Result<()> {
+        let home = TestDir::new("cleanup-cache");
+        let svc = Service::new(home.0.clone(), home.0.join("missing.dll"), true)?;
+        let id = svc.db.call(|conn| {
+            let id = db::begin(conn, r"C:\", "test", true, true, None)?;
+            let dir = r"C:\Roaming\Tencent\QQTempSys";
+            let rows = vec![NativeRow {
+                path: dir.into(), attributes: Some(16), bytes: Some(10), modified: None,
+            }];
+            let rules = Rules::load(&Catalog::default())?;
+            db::insert(conn, id, db::prepare(r"C:\", rows, &rules, &[])?)?;
+            let node = db::find_directory(conn, id, dir)?.id;
+            db::insert_files(conn, id, &[db::StoredFile {
+                parent_id: Some(node), name: "abcdefghijklmnopqrstuvw.jpg".into(),
+                bytes: Some(10), modified: Some(1_800_000_000_000), attrs: Some(32),
+            }], true)?;
+            db::finish(conn, id, "complete")?;
+            conn.execute("UPDATE snapshot SET finished=1800000000000+7*86400000 WHERE id=?1", [id])?;
+            Ok(id)
+        })?;
+        assert!(svc.cleanup_candidates(id)?.files.is_empty());
+        svc.db.call(move |conn| {
+            let roots = HashMap::from([("RoamingAppData", r"C:\Roaming")]);
+            db::write_main_cache(conn, &db::snapshot(conn, id)?, "cleanup_roots", 1, &roots);
+            Ok(())
+        })?;
+        let mut first = svc.cleanup_candidates(id)?;
+        assert_eq!(first.files.len(), 1);
+        first.files.clear();
+        assert_eq!(svc.cleanup_snapshots()?[0].1.files.len(), 1);
+        svc.preferences.save_settings(Default::default())?;
+        assert_eq!(svc.cleanup_candidates(id)?.files.len(), 1);
+        assert_eq!(svc.cleanup_cache.lock().unwrap()[&id].version, svc.preferences.version());
+        // 时间边界退回一毫秒，即使修订号没变也必须排除原命中。
+        svc.db.call(move |conn| {
+            conn.execute("UPDATE snapshot SET finished=finished-1 WHERE id=?1", [id])?;
+            Ok(())
+        })?;
+        assert!(svc.cleanup_candidates(id)?.files.is_empty());
+        svc.clear()?;
+        assert!(svc.cleanup_snapshots()?.is_empty());
+        assert!(svc.cleanup_cache.lock().unwrap().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn directory_update_checks_page_boundaries_and_path_components() {
