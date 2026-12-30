@@ -144,7 +144,21 @@ impl Snapshot {
             && (self.size_source == "none" || self.missing_size_count > 0)
     }
 }
-#[derive(Clone, Debug, Serialize)]
+// 状态只取固定字面量，不能从临时解压缓冲区借用字符串。
+type SizeState = &'static str;
+
+fn read_size_state<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<SizeState, D::Error> {
+    match String::deserialize(de)?.as_str() {
+        "indexed" => Ok("indexed"),
+        "rolled_up" => Ok("rolled_up"),
+        "partial" => Ok("partial"),
+        "not_indexed" => Ok("not_indexed"),
+        "unknown" => Ok("unknown"),
+        _ => Err(serde::de::Error::custom("未知的大小状态")),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub path_evidence: bool,
@@ -154,7 +168,8 @@ pub struct Directory {
     pub name: String,
     pub path: String,
     pub bytes: Option<String>,
-    pub size_state: &'static str,
+    #[serde(deserialize_with = "read_size_state")]
+    pub size_state: SizeState,
     pub attributes: Option<u32>,
     pub modified: Option<i64>,
     pub has_children: bool,
@@ -178,13 +193,14 @@ pub struct LargeFileItem {
     pub modified: Option<i64>,
     pub attributes: Option<u32>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
     pub bytes: Option<String>,
-    pub size_state: &'static str,
+    #[serde(deserialize_with = "read_size_state")]
+    pub size_state: SizeState,
     pub attributes: Option<u32>,
     pub modified: Option<i64>,
     pub attribution: Attribution,

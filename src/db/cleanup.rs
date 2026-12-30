@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize)]
 pub(crate) struct CleanupInputs {
     // 年龄条件以快照的 finished 为基准，不能只比较目录数量或盘符。
     snapshot: Snapshot,
@@ -23,6 +23,31 @@ pub(crate) struct CleanupInputs {
     file_count: u64,
     complete: bool,
     evidence: Vec<(i64, u32, String, Vec<u8>)>,
+}
+
+impl CleanupInputs {
+    pub(crate) fn key(
+        &self,
+        catalog: &crate::software::Catalog,
+        custom: &[crate::settings::CustomRule],
+        infer: bool,
+    ) -> Option<super::derived::Key> {
+        // 规则数据可在同一程序版本内更新。清单的观测时间会变，匹配依据则包括未对外序列化的安装路径。
+        static RULES: std::sync::OnceLock<ring::digest::Digest> = std::sync::OnceLock::new();
+        let rules = RULES.get_or_init(|| {
+            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+            hash.update(include_bytes!("../../rules/builtin.json"));
+            hash.update(include_bytes!("../../rules/cleanup/templates.json"));
+            hash.update(include_bytes!("../../rules/cleanup/retention.json"));
+            hash.finish()
+        });
+        let kind = if catalog.observed == 0 { "cleanup-roots-v1" } else { "cleanup-v1" };
+        let locations: Vec<_> = catalog.records.iter().map(|r| &r.location).collect();
+        super::derived::Key::new(&self.snapshot, &self.snapshot, kind, (
+            self, rules.as_ref(), custom, infer, &catalog.roots, &catalog.records,
+            locations, catalog.incomplete, &catalog.limitations,
+        ))
+    }
 }
 
 pub(crate) fn cleanup_inputs(
@@ -73,7 +98,7 @@ pub(crate) fn cleanup_inputs(
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CleanupScan {
     pub candidates: Vec<Directory>,
     pub candidate_files: HashMap<i64, super::RollupSize>,
@@ -83,6 +108,29 @@ pub struct CleanupScan {
     pub explorer_history: bool,
     pub protected: Vec<Directory>,
     pub files: Vec<FileEntry>,
+}
+
+impl CleanupScan {
+    pub(crate) fn cacheable(&self) -> bool {
+        self.candidates.len() + self.files.len() + self.protected.len()
+            + self.references.len() + self.retained.len()
+            + self.retained_files.values().map(Vec::len).sum::<usize>() <= 20_000
+    }
+
+    pub(crate) fn restore_observations(&mut self, hints: &HashSet<i64>, observed: u64) {
+        // 文件、临时补充的目录解释和虚拟卷根按当前清单生成。快照原始证据及自定义规则时间不能改。
+        let dirs = self.candidates.iter_mut().filter(|d| hints.contains(&d.id))
+            .chain(self.retained.iter_mut().filter(|d| d.id == 0))
+            .chain(self.references.iter_mut().filter(|d| d.id == 0))
+            .map(|d| &mut d.attribution);
+        for at in dirs.chain(self.files.iter_mut().map(|f| &mut f.attribution)) {
+            for e in &mut at.evidence {
+                if e.kind != "custom_rule" {
+                    e.observed = observed;
+                }
+            }
+        }
+    }
 }
 
 // 部分精确缓存规则只匹配目录本身，子目录会重新继承更上层的应用保护。
@@ -279,7 +327,7 @@ pub fn cleanup_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<C
 }
 
 // 部分索引和查询共用完整条件。内置名称或保护掩码变化后，SQLite 会自动回退到原表。
-pub(super) fn cleanup_filter() -> Result<String> {
+pub(super) fn cleanup_filter(include_protected: bool) -> Result<String> {
     // SQLite 的部分索引不允许参数和子查询。这里只引用编译进程序的名称，不拼接用户路径。
     let mut names = Rules::scan_names()?
         .into_iter()
@@ -287,8 +335,13 @@ pub(super) fn cleanup_filter() -> Result<String> {
         .collect::<Vec<_>>();
     names.sort_unstable();
     let names = names.join(",");
+    let protected = if include_protected {
+        "deletability='do_not_delete' OR "
+    } else {
+        ""
+    };
     Ok(format!(
-        "(deletability='do_not_delete' OR attrs & {SPECIAL} <> 0
+        "({protected}attrs & {SPECIAL} <> 0
            OR (system_scope<>'system_core' AND (bytes IS NULL OR bytes>0 OR size_state='partial')
              AND ((deletability IN ('deletable','conditional_delete','official_tool_only')
                AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
@@ -298,13 +351,16 @@ pub(super) fn cleanup_filter() -> Result<String> {
 }
 
 pub(super) fn index_cleanup(conn: &Connection) -> Result<()> {
-    conn.execute(
-        &format!(
-            "CREATE INDEX directory_cleanup ON directory(snapshot,id,search,deletability,attrs) WHERE {}",
-            cleanup_filter()?
-        ),
-        [],
-    )?;
+    // 系统盘大部分目录受保护。按带分隔符的路径查子树，避免每次扫描复制并排序全部保护项。
+    conn.execute_batch(&format!(
+        "CREATE INDEX directory_cleanup ON directory(snapshot,id,search,deletability,attrs) WHERE {};",
+        cleanup_filter(false)?
+    ))?;
+    if !super::has_schema_index(conn, "main", "directory_full_path")? {
+        conn.execute_batch(
+            r"CREATE INDEX directory_protected ON directory(snapshot,search||'\') WHERE deletability='do_not_delete';",
+        )?;
+    }
     Ok(())
 }
 
@@ -314,12 +370,24 @@ pub(crate) fn cleanup_with_peers(
     rules: &Rules,
     peers: &[Snapshot],
 ) -> Result<CleanupScan> {
+    cleanup_with_hints(conn, id, rules, peers, &mut HashSet::new())
+}
+
+pub(crate) fn cleanup_with_hints(
+    conn: &Connection,
+    id: i64,
+    rules: &Rules,
+    peers: &[Snapshot],
+    hinted: &mut HashSet<i64>,
+) -> Result<CleanupScan> {
     let special = SPECIAL;
     let schema = files::bind(conn, id)?;
+    let full = super::has_schema_index(conn, &schema, "directory_full_path")?;
+    let indexed = full || super::has_schema_index(conn, &schema, "directory_protected")?;
     let mut stmt = conn.prepare(&format!(
         "SELECT id,search,deletability,attrs FROM {schema}.directory
          WHERE snapshot=?1 AND {}",
-        cleanup_filter()?
+        cleanup_filter(!indexed)?
     ))?;
     let mut rows = stmt.query([id])?;
     let mut protected = Vec::new();
@@ -355,6 +423,59 @@ pub(crate) fn cleanup_with_peers(
     }
     protected.sort_unstable();
     candidates.sort_unstable();
+    let mut lookup = if indexed {
+        let (exact_path, subtree) = if full {
+            (
+                "search=?2",
+                r"(search=?2 OR (search >= ?2||'\' AND search < ?3))",
+            )
+        } else {
+            (
+                r"search||'\'=?2||'\'",
+                r"search||'\' >= ?2||'\' AND search||'\' < ?3",
+            )
+        };
+        let mut exact = conn.prepare(&format!(
+            "SELECT id FROM {schema}.directory WHERE snapshot=?1 AND deletability='do_not_delete'
+             AND {exact_path} AND (coalesce(attrs,0) & ?3)=0"
+        ))?;
+        for path in references.keys() {
+            let mut rows = exact.query(params![id, path, special])?;
+            while let Some(row) = rows.next()? {
+                reference_ids.push(row.get(0)?);
+            }
+        }
+        reference_ids.sort_unstable();
+        Some(conn.prepare(&format!(
+            "SELECT id FROM {schema}.directory WHERE snapshot=?1 AND deletability='do_not_delete'
+             AND {subtree} AND (coalesce(attrs,0) & ?4)=0"
+        ))?)
+    } else {
+        None
+    };
+    let mut protected_below = |path: &str, limit: usize| -> Result<Vec<i64>> {
+        // 旧快照的保护项和所有链接均已在初筛读入。新索引只补查当前路径及其子项。
+        let start = protected.partition_point(|(p, _)| p.as_str() < path);
+        let mut nodes: Vec<_> = protected[start..]
+            .iter()
+            .take_while(|(p, _)| p.starts_with(path))
+            .take(limit)
+            .map(|(_, node)| *node)
+            .collect();
+        if let Some(stmt) = &mut lookup
+            && nodes.len() < limit
+        {
+            // 二进制排序中 ']' 紧跟 '\'，因此 Cache-old 和 Cache2 都不在范围内。
+            let root = path.strip_suffix('\\').expect("路径已补分隔符");
+            let mut rows = stmt.query(params![id, root, format!("{root}]"), special])?;
+            while nodes.len() < limit
+                && let Some(row) = rows.next()?
+            {
+                nodes.push(row.get(0)?);
+            }
+        }
+        Ok(nodes)
+    };
     let mut ids = Vec::new();
     let mut covered = None::<String>;
     for (path, node) in candidates {
@@ -368,12 +489,7 @@ pub(crate) fn cleanup_with_peers(
         if under_link(&path, &links) {
             continue;
         }
-        let next = protected.partition_point(|(p, _)| p < &path);
-        let descendants = &protected[next..];
-        if descendants
-            .first()
-            .is_some_and(|(p, _)| p.starts_with(&path))
-        {
+        if !protected_below(&path, 1)?.is_empty() {
             let current = rules.explain(Path::new(&path), None);
             let Some(context) = app_context(&current) else {
                 continue;
@@ -382,11 +498,7 @@ pub(crate) fn cleanup_with_peers(
             if stored.first().and_then(|d| app_context(&d.attribution)) != Some(context) {
                 continue;
             }
-            let children: Vec<_> = descendants
-                .iter()
-                .take_while(|(p, _)| p.starts_with(&path))
-                .map(|(_, id)| *id)
-                .collect();
+            let children = protected_below(&path, usize::MAX)?;
             let items = directories_by_ids(conn, id, &children)?;
             if items.len() != children.len()
                 || items.iter().any(|d| {
@@ -413,6 +525,7 @@ pub(crate) fn cleanup_with_peers(
     let mut rows = directories_by_ids(conn, id, &ids)?;
     for row in &mut rows {
         if let Some(at) = hints.remove(&row.id) {
+            hinted.insert(row.id);
             row.attribution = at;
         }
     }
@@ -466,22 +579,18 @@ pub(crate) fn cleanup_with_peers(
         .references
         .sort_by_cached_key(|d| format!("{}\\", d.path.to_lowercase()));
     let mut parent = String::new();
-    report.references.retain(|d| {
+    for d in std::mem::take(&mut report.references) {
         let mut path = d.path.to_lowercase();
         if occupied.contains(&path) || (!parent.is_empty() && path.starts_with(&parent)) {
-            return false;
+            continue;
         }
         path.push('\\');
-        let next = protected.partition_point(|(p, _)| p < &path);
-        if protected
-            .get(next)
-            .is_some_and(|(p, _)| p.starts_with(&path))
-        {
-            return false;
+        if !protected_below(&path, 1)?.is_empty() {
+            continue;
         }
         parent = path;
-        true
-    });
+        report.references.push(d);
+    }
     Ok(report)
 }
 

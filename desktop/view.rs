@@ -172,11 +172,11 @@ impl Lens {
         });
     }
 
-    fn header(&mut self, ui: &mut Ui<'_>, w: f32) {
+    fn header(&mut self, ui: &mut Ui<'_>) {
         let p = Palette::of(&ui.theme());
         let locked = self.busy();
         let height = match self.tab {
-            Tab::Cleanup | Tab::Diagnostics => 56.,
+            Tab::Diagnostics => 56.,
             _ => crate::browse::DRIVE_HEADER,
         };
         ui.row().w_fill().h(height).px(16).gap(8).bg(p.header).children(|ui| {
@@ -193,13 +193,7 @@ impl Lens {
                     self.navigate(Tab::Diagnostics);
                 }
             } else if self.tab == Tab::Cleanup {
-                ui.heading("垃圾清理");
-                if let Some(scan) = &mut self.analysis.cleanup {
-                    scan.volume_picker(ui, w >= 960.);
-                } else {
-                    ui.text("全部已有快照").muted();
-                }
-                ui.spacer();
+                self.drive_strip(ui);
                 if self.job.is_none() && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
                     if ui.button("重新扫描").icon(Icon::Refresh).primary().disabled(locked)
                         .tooltip("复核所有已挂载盘的当前完整快照，跳过没有快照的盘").clicked()
@@ -208,7 +202,7 @@ impl Lens {
                         self.send(Work::Cleanup);
                     }
                     let drive = &self.cleanup_scope()[..1];
-                    if ui.button(format!("更新 {drive} 盘快照"))
+                    if !self.cleanup_missing_snapshot() && ui.button(format!("更新 {drive} 盘快照"))
                         .disabled(!self.ready() || locked)
                         .tooltip("通过 Everything 更新按钮所示盘的快照，只读核对应用设置、下载路径和系统状态，完成后复核所有快照").clicked()
                     {
@@ -344,6 +338,8 @@ impl Lens {
         };
         ui.empty(if !self.ready() {
             "连接 Everything"
+        } else if cleanup && self.browse.cleanup_filter.is_some() {
+            "所选驱动器还没有完整快照"
         } else if cleanup {
             "已挂载的驱动器还没有完整快照"
         } else {
@@ -361,7 +357,7 @@ impl Lens {
                         amount(d.total_bytes.as_deref(), &self.prefs.unit)
                     )).text_sm().tabular_nums(true).muted();
                 }
-                let label = if cleanup { format!("采集 {} 盘快照", &self.scope[..1]) } else { "采集快照".into() };
+                let label = if cleanup { format!("采集 {} 盘快照", &self.cleanup_scope()[..1]) } else { "采集快照".into() };
                 if ui.button(label).icon(Icon::Play).primary().disabled(self.busy()).clicked() {
                     self.task(Task::Inventory);
                 }
@@ -882,7 +878,7 @@ impl Lens {
 
     fn workspace(&mut self, ui: &mut Ui<'_>, w: f32, h: f32) {
         let p = Palette::of(&ui.theme());
-        self.header(ui, w);
+        self.header(ui);
         let enter = theme::enter_progress(ui, self.tab_at, 0.14);
         ui.separator();
         ui.column()

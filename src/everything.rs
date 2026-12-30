@@ -670,10 +670,13 @@ impl Everything {
             )
         };
         // 减少整卷 IPC 往返。超长路径使回复超限时仅重取当前页，格式或内容校验失败仍直接报错。
-        match fetch(2 * ROLLUP_BATCH) {
-            Err(e) if e.code == "sdk_reply_size" => fetch(ROLLUP_BATCH),
-            result => result,
+        for max in [4 * ROLLUP_BATCH, 2 * ROLLUP_BATCH] {
+            match fetch(max) {
+                Err(e) if e.code == "sdk_reply_size" => continue,
+                result => return result,
+            }
         }
+        fetch(ROLLUP_BATCH)
     }
 
     pub fn query_rollup(&self, scope: &str, offset: u32, cancel: Arc<AtomicBool>) -> Result<Batch> {

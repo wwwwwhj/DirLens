@@ -333,12 +333,13 @@ fn path_hash(path: &str) -> u64 {
 impl<'a> ScanPaths<'a> {
     pub fn new(conn: &'a Connection, snapshot: &'a Snapshot) -> Result<Self> {
         let schema = db::files::bind(conn, snapshot.id)?;
-        let index_name = if schema == "main" {
-            "directory_search"
+        let indexed = if schema == "main" {
+            db::has_schema_index(conn, &schema, "directory_search")?
         } else {
-            "directory_search_tail"
+            db::has_schema_index(conn, &schema, "directory_full_path")?
+                || db::has_schema_index(conn, &schema, "directory_search_tail")?
         };
-        let legacy = if db::has_schema_index(conn, &schema, index_name)? {
+        let legacy = if indexed {
             None
         } else {
             let mut index = Vec::with_capacity(snapshot.count.min(db::MAX_ROWS as u32) as usize);
@@ -509,15 +510,13 @@ pub(super) fn scan(
     report.explorer_history = history;
     super::extended::check_candidates(conn, &snapshot, &extended, &mut report.candidates, special)?;
     // 目录逻辑大小可能与文件索引不同。全选按与明细相同的子树统计，无须把文件路径全部载入内存。
-    let mut totals = conn.prepare(
-        "WITH RECURSIVE sub(id) AS (
-             SELECT ?2
-             UNION ALL
-             SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
-         )
-         SELECT COUNT(f.bytes), COUNT(*)-COUNT(f.bytes), COALESCE(SUM(f.bytes),0)
-         FROM sub CROSS JOIN file f WHERE f.snapshot=?1 AND f.parent_id=sub.id",
-    )?;
+    let schema = db::files::bind(conn, id)?;
+    let source = db::subtree_source(conn, &schema)?;
+    let mut totals = conn.prepare(&format!(
+        "{} SELECT COUNT(f.bytes), COUNT(*)-COUNT(f.bytes), COALESCE(SUM(f.bytes),0)
+         FROM {source}",
+        db::SUBTREE
+    ))?;
     for dir in &report.candidates {
         let size = totals.query_row(params![id, dir.id], |r| {
             Ok(db::RollupSize {
@@ -595,21 +594,32 @@ pub(super) fn scan(
         }
         let mut rows = stmt.query(params![id, node, special])?;
         while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
+            let name = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| Error::new("database", "文件名格式错误"))?;
             let modified: Option<i64> = row.get(2)?;
             let age_ms = age(finished, modified);
-            if !valid_path_segment(&name) {
+            if !valid_path_segment(name) {
                 continue;
             }
-            let lower = name.to_lowercase();
+            // 常见的小写 ASCII 文件名可直接借用，其他名称仍做完整的 Unicode 小写转换。
+            let lower = if name
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+            {
+                std::borrow::Cow::Borrowed(name)
+            } else {
+                std::borrow::Cow::Owned(name.to_lowercase())
+            };
             let attributes = row.get(3)?;
             if bundled.is_some_and(|entries| entries.iter().any(|t| !t.permits(&lower, age_ms))) {
                 continue;
             }
             if protected {
                 if let Some(entries) = supplemental {
-                    retained.add(entries, &lower, &name, age_ms, row.get(1)?, || {
-                        let path = parent.join(&name);
+                    retained.add(entries, &lower, name, age_ms, row.get(1)?, || {
+                        let path = parent.join(name);
                         personal_clue(&rules.explain_file(&path, attributes), &path, rules)
                     });
                 }
@@ -626,13 +636,13 @@ pub(super) fn scan(
                 label
             } else {
                 if let Some(entries) = supplemental {
-                    retained.add(entries, &lower, &name, age_ms, row.get(1)?, || {
-                        !excluded(&rules.explain_file(&parent.join(&name), attributes))
+                    retained.add(entries, &lower, name, age_ms, row.get(1)?, || {
+                        !excluded(&rules.explain_file(&parent.join(name), attributes))
                     });
                 }
                 continue;
             };
-            let path = parent.join(&name);
+            let path = parent.join(name);
             let mut attribution = rules.explain_file(&path, attributes);
             if excluded(&attribution) {
                 continue;
@@ -649,7 +659,7 @@ pub(super) fn scan(
             c.impact = "可能影响应用运行、问题排查或个人数据。请保留原文件。".into();
             c.precondition = Some("仅按文件名和快照元数据匹配，不计入候选目录。".into());
             report.files.push(FileEntry {
-                name,
+                name: name.to_owned(),
                 path: path.to_string_lossy().into_owned(),
                 bytes: Some(row.get::<_, i64>(1)?.to_string()),
                 size_state: "indexed",

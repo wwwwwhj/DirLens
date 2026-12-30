@@ -156,7 +156,10 @@ pub(crate) fn refresh_directory(
             tx.execute_batch("DROP TABLE branch")?;
             if detached {
                 // 跨目录去重的汇总沿用读取时的缓存缺失路径，避免每次小改动都扫描整卷。
-                for table in ["class_summary","software_summary","project_summary","insight_summary"] {
+                for table in [
+                    "class_summary", "software_summary", "project_summary", "insight_summary",
+                    "owner_node", "owner_key",
+                ] {
                     if has_main_table(tx, table)? {
                         tx.execute(&format!("DELETE FROM main.{table}"), [])?;
                     }
@@ -386,6 +389,7 @@ fn directory_update_replaces_only_the_selected_branch_and_publishes_atomically()
             finish(&mut conn, id, "complete")?
         };
         search_blocks::build(&mut conn, id)?;
+        assert_eq!(stored_owners(&conn, &files::bind(&conn, id)?)?, detached);
         files::release(&conn)?;
         let original = files::file(&conn, id)?;
         let replace = |conn: &mut Connection, cancel: bool| {
@@ -455,6 +459,8 @@ fn directory_update_replaces_only_the_selected_branch_and_publishes_atomically()
         assert_eq!(snapshot(&conn, id)?.revision, info.revision);
         replace(&mut conn, false)?;
         assert_eq!(files::file(&conn, id)?, original);
+        assert!(!stored_owners(&conn, &files::bind(&conn, id)?)?);
+        files::release(&conn)?;
         assert_eq!(
             conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?,
             "wal"

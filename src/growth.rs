@@ -19,7 +19,7 @@ pub struct SnapshotRef {
     pub revision: u32,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     only_before: u32,
@@ -61,7 +61,7 @@ pub struct Change {
     directory: Option<DirectoryPair>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct DirectoryPair {
     before: Option<i64>,
     after: Option<i64>,
@@ -152,7 +152,7 @@ fn take_path(
     Ok(first)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Amounts {
     before: u128,
     after: u128,
@@ -178,8 +178,9 @@ struct Span {
     remaining: Option<Amounts>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct SoftwareGrowth {
+    #[serde(skip)]
     spans: Vec<Span>,
     totals: BTreeMap<String, (String, Amounts)>,
 }
@@ -290,7 +291,7 @@ fn same_owner(left: Option<&Owner>, right: Option<&Owner>) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Finding {
     // 两份输入已经按路径归并，序号可以打破同大小的平局，无需复制全部路径。
     order: u32,
@@ -298,7 +299,16 @@ struct Finding {
     before: Option<u64>,
     after: Option<u64>,
     magnitude: Option<u64>,
-    state: &'static str,
+}
+
+impl Finding {
+    fn state(&self) -> &'static str {
+        match (self.nodes.before, self.nodes.after) {
+            (Some(_), Some(_)) => "compared",
+            (Some(_), None) => "only_before",
+            _ => "only_after",
+        }
+    }
 }
 
 fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec<Change>> {
@@ -331,7 +341,7 @@ fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec
                 .expect("ranked directory");
             let (value, path): (Vec<u8>, String) =
                 native.query_row([node], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let selected = selected.entry(row.state).or_default();
+            let selected = selected.entry(row.state()).or_default();
             // Selected subtrees are disjoint. In path order only the adjacent entries can overlap.
             if selected
                 .range::<str, _>((Unbounded, Included(path.as_str())))
@@ -349,7 +359,7 @@ fn rank_directories(conn: &Connection, mut findings: Vec<Finding>) -> Result<Vec
                 db::display_limit(decode(&value).to_string_lossy().into_owned()),
                 row.before.map(u128::from),
                 row.after.map(u128::from),
-                row.state,
+                row.state(),
             );
             change.directory = Some(row.nodes);
             result.push(change);
@@ -400,13 +410,16 @@ fn checked_pair(
     Ok((old, new))
 }
 
-// 缓存只属于当前工作线程和数据库。每次打开独立读事务，避免历史排序占用交互读写队列。
+// 缓存只属于当前服务和数据库。每次打开独立读事务，避免历史排序占用交互读写队列。
 pub struct HistorySearch {
     home: std::path::PathBuf,
     last: Option<Changes>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Changes {
+    #[serde(skip)]
+    pending: Option<db::derived::Key>,
     revisions: [(i64, u32); 2],
     rows: Vec<(String, Finding)>,
     software: SoftwareGrowth,
@@ -433,6 +446,14 @@ impl HistorySearch {
         let result = search_with_cache(&tx, before, after, search, Some(&mut self.last))?;
         tx.commit()?;
         Ok(result)
+    }
+
+    pub(crate) fn persist(&mut self, db: &db::Db) {
+        if let Some(changes) = &mut self.last
+            && let Some(key) = changes.pending.take()
+        {
+            key.save(db, changes);
+        }
     }
 }
 
@@ -464,7 +485,7 @@ fn search_with_cache(
     let mut rankings: [Vec<Finding>; 3] = Default::default();
     let mut select = |path: &str, mut row: Finding| {
         if path.contains(&search) {
-            let group = if row.state != "compared" {
+            let group = if row.state() != "compared" {
                 2
             } else {
                 usize::from(row.after < row.before)
@@ -473,25 +494,31 @@ fn search_with_cache(
             rankings[group].push(row);
         }
     };
-    if let Some(last) = cache.as_deref_mut() {
-        if let Some(hit) = last
-            && hit.revisions == revisions
-        {
-            db::files::pair(conn, old.id, new.id)?;
-            for (path, row) in &hit.rows {
-                select(path, *row);
-            }
-            return ranked(
-                conn,
-                rankings,
-                &mut hit.software,
-                name_search,
-                hit.coverage.clone(),
-                hit.net,
-                (&old, &new),
-            );
+    // 持久化全部变化行，筛选和父子去重仍在当前请求执行。只读 CLI 也能复用已保存的结果。
+    let mut temporary = None;
+    let last = cache.as_deref_mut().unwrap_or(&mut temporary);
+    let mut pending = None;
+    if last.as_ref().is_none_or(|v| v.revisions != revisions) {
+        pending = db::derived::Key::history(conn, &old, &new);
+        *last = pending.as_ref().and_then(|k| k.load::<Changes>(conn))
+            .filter(|v| v.revisions == revisions && v.rows.iter().all(|(_, row)| {
+                row.nodes.before.is_some() || row.nodes.after.is_some()
+            }));
+    }
+    if let Some(hit) = last {
+        db::files::pair(conn, old.id, new.id)?;
+        for (path, row) in &hit.rows {
+            select(path, *row);
         }
-        *last = None;
+        return ranked(
+            conn,
+            rankings,
+            &mut hit.software,
+            name_search,
+            hit.coverage.clone(),
+            hit.net,
+            (&old, &new),
+        );
     }
     // 只保留发生变化的路径。大规模变更超过预算时仍完成本次筛选，不缓存截断结果。
     let mut saved = Vec::new();
@@ -510,8 +537,6 @@ fn search_with_cache(
         }
     };
 
-    // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
-    db::prepare_owners(conn, &old)?;
     struct ClearGrowthOwner<'a>(&'a Connection);
     impl Drop for ClearGrowthOwner<'_> {
         fn drop(&mut self) {
@@ -519,16 +544,28 @@ fn search_with_cache(
         }
     }
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS growth_owner(node INTEGER PRIMARY KEY,product TEXT,title TEXT);
-        DELETE FROM growth_owner;
-        INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review';")?;
+        DELETE FROM growth_owner;")?;
     let _clear_growth_owner = ClearGrowthOwner(conn);
-    db::prepare_owners(conn, &new)?;
+    let source = |info: &Snapshot| -> Result<String> {
+        let schema = db::files::bind(conn, info.id)?;
+        let owners = if db::stored_owners(conn, &schema)? {
+            format!("LEFT JOIN {schema}.owner_node n ON n.node=d.id
+                     LEFT JOIN {schema}.owner_key o ON o.id=n.owner AND o.product<>'shared:review'")
+        } else {
+            // prepare_owners 只缓存一份快照，先保存旧归属，再准备新归属。
+            db::prepare_owners(conn, info)?;
+            conn.execute("INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review'", [])?;
+            "LEFT JOIN growth_owner o ON o.node=d.id".to_owned()
+        };
+        Ok(format!(
+            "SELECT d.id,rtrim(replace(d.search,'/',char(92)),char(92))||char(92) AS path,
+                    CASE WHEN d.size_state<>'partial' THEN d.bytes END,d.size_state,o.product,o.title
+             FROM {schema}.directory d {owners} WHERE d.snapshot=?1 ORDER BY path,d.id"
+        ))
+    };
+    let (left_sql, right_sql) = (source(&old)?, source(&new)?);
     db::files::pair(conn, old.id, new.id)?;
-    conn.execute("INSERT INTO growth_owner SELECT node,product,title FROM software_owner WHERE product<>'shared:review'", [])?;
-    let sql = "SELECT d.id,rtrim(replace(d.search,'/',char(92)),char(92))||char(92) AS path,
-                  CASE WHEN d.size_state<>'partial' THEN d.bytes END,d.size_state,o.product,o.title
-               FROM directory d LEFT JOIN growth_owner o ON o.node=d.id WHERE d.snapshot=?1 ORDER BY path,d.id";
-    let (mut left, mut right) = (conn.prepare(sql)?, conn.prepare(sql)?);
+    let (mut left, mut right) = (conn.prepare(&left_sql)?, conn.prepare(&right_sql)?);
     let (mut left, mut right) = (left.query([old.id])?, right.query([new.id])?);
     let (mut a, mut b) = (next_entry(&mut left)?, next_entry(&mut right)?);
     let mut software = SoftwareGrowth::default();
@@ -611,7 +648,6 @@ fn search_with_cache(
                                 before: prior.bytes,
                                 after: later.bytes,
                                 magnitude: Some(delta.unsigned_abs() as u64),
-                                state: "compared",
                             },
                         );
                     }
@@ -643,11 +679,6 @@ fn search_with_cache(
                         before: if is_after { None } else { entry.bytes },
                         after: if is_after { entry.bytes } else { None },
                         magnitude: entry.bytes,
-                        state: if is_after {
-                            "only_after"
-                        } else {
-                            "only_before"
-                        },
                     },
                 );
             }
@@ -664,6 +695,7 @@ fn search_with_cache(
     )?;
     if let Some(last) = cache {
         *last = Some(Changes {
+            pending,
             revisions,
             rows: saved,
             coverage,
@@ -889,13 +921,12 @@ mod tests {
                 Finding {
                     order: i as u32,
                     nodes: DirectoryPair {
-                        before: None,
+                        before: Some(i as i64),
                         after: Some(i as i64),
                     },
                     before: Some(0),
                     after: Some(bytes),
                     magnitude: Some(bytes),
-                    state: "compared",
                 }
             })
             .collect();

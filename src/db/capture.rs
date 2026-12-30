@@ -71,11 +71,33 @@ pub(crate) struct Capture {
     files_complete: bool,
     inline_rollup_missing: Option<i64>,
     counts: Counts,
+    pending_indexes: &'static [&'static str],
 }
 
-const SIZE_INDEXES: &str = "
-    CREATE INDEX IF NOT EXISTS directory_parent_size ON directory(parent_id,bytes DESC,name COLLATE NOCASE,id);
-    CREATE INDEX IF NOT EXISTS directory_size ON directory(bytes DESC,id);";
+pub(super) const PARENT_NAME: &str =
+    "CREATE INDEX IF NOT EXISTS directory_parent_name ON directory(parent_id,name COLLATE NOCASE,id)";
+
+const DIRECTORY_INDEXES: &[&str] = &[
+    PARENT_NAME,
+    "CREATE INDEX directory_parent_size ON directory(parent_id,bytes DESC,name COLLATE NOCASE,id)",
+    // 反向遍历时仍按名称和 ID 正序，避免最小目录页重排全部零字节目录。
+    "CREATE INDEX directory_size ON directory(bytes DESC,name COLLATE NOCASE DESC,id DESC)",
+    "CREATE INDEX directory_junk_size ON directory(bytes DESC,name COLLATE NOCASE,id)
+        WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')",
+    "CREATE INDEX directory_junk_class_size ON directory(junk_class,bytes DESC,name COLLATE NOCASE,id)
+        WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')",
+    "CREATE INDEX directory_purpose_size ON directory(purpose,bytes DESC,name COLLATE NOCASE,id)",
+    "CREATE INDEX directory_attribution ON directory(attribution)",
+    // 精确查询和子树核对共用路径索引，写入目录时无需按清理规则筛选。
+    "CREATE INDEX directory_full_path ON directory(search)",
+    "CREATE INDEX directory_name ON directory(name COLLATE NOCASE)",
+    "CREATE INDEX directory_modified ON directory(modified)",
+    "CREATE INDEX directory_missing ON directory(bytes DESC,name COLLATE NOCASE,id)
+        WHERE bytes IS NULL OR size_state='partial'",
+    "CREATE INDEX directory_policy ON directory(
+        CASE deletability WHEN 'deletable' THEN 0 WHEN 'conditional_delete' THEN 1
+        WHEN 'official_tool_only' THEN 2 WHEN 'do_not_delete' THEN 4 ELSE 3 END,bytes DESC,id)",
+];
 
 impl Capture {
     pub(crate) fn open(home: &Path, id: i64, preview: u32) -> Result<Self> {
@@ -111,6 +133,8 @@ impl Capture {
                 .ok_or_else(|| Error::new("storage_path", "数据库路径无效"))?],
         )?;
         // 临时排序仍允许溢写磁盘。长事务不持有正式库的读写锁。
+        // 文件按路径分批写入，同时维护索引，避免发布时再扫描三遍完整文件表。
+        // 同一父目录的计数和求和只需索引中的三列，避免为核对快照逐个读取文件记录。
         conn.execute_batch("PRAGMA catalog.cache_size=-2048;
             BEGIN;
             CREATE TABLE payload(id INTEGER PRIMARY KEY,name TEXT NOT NULL);
@@ -124,14 +148,13 @@ impl Capture {
                 purpose TEXT NOT NULL,owner_level TEXT NOT NULL,attribution INTEGER NOT NULL,
                 parent_id INTEGER,size_state TEXT NOT NULL,has_children INTEGER NOT NULL DEFAULT 0,
                 system_scope TEXT NOT NULL,junk_class TEXT NOT NULL,deletability TEXT NOT NULL,modified INTEGER);
-            CREATE INDEX directory_parent_name ON directory(parent_id,name COLLATE NOCASE,id);
             CREATE INDEX directory_unlinked ON directory(parent) WHERE parent_id IS NULL AND parent<>X'';
             CREATE TABLE file(snapshot INTEGER NOT NULL REFERENCES payload(id),
-                parent_id INTEGER, name TEXT NOT NULL, bytes INTEGER, modified INTEGER, attrs INTEGER);")?;
-        // 未提供目录大小时，等文件汇总回填后再建大小索引，避免逐行重排。
-        if info.size_indexed {
-            conn.execute_batch(SIZE_INDEXES)?;
-        }
+                parent_id INTEGER, name TEXT NOT NULL, bytes INTEGER, modified INTEGER, attrs INTEGER);
+            CREATE INDEX file_parent_size ON file(parent_id,bytes DESC,snapshot);
+            CREATE INDEX file_large ON file(bytes DESC,name COLLATE NOCASE) WHERE bytes>=1048576;
+            CREATE INDEX file_aged ON file(snapshot,bytes DESC,modified)
+                WHERE bytes>=1048576 AND modified>=1;")?;
         conn.execute("INSERT INTO payload VALUES(?1,?2)", params![id, name])?;
         // 候选只随唯一证据展开一次，避免为同一软件的每个目录写入相同的名称和两个索引。
         conn.execute("INSERT INTO explanation SELECT id,snapshot,value FROM catalog.explanation WHERE snapshot=?1",[id])?;
@@ -169,6 +192,7 @@ impl Capture {
             files_complete: false,
             inline_rollup_missing: None,
             counts,
+            pending_indexes: DIRECTORY_INDEXES,
         })
     }
 
@@ -178,23 +202,17 @@ impl Capture {
     }
 
     pub(crate) fn append_files(&mut self, rows: &[StoredFile]) -> Result<u32> {
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO file(snapshot,parent_id,name,bytes,modified,attrs) VALUES (?1,?2,?3,?4,?5,?6)",
-        )?;
-        let mut added = 0u32;
-        for row in rows {
-            stmt.execute(params![
-                self.id,
-                row.parent_id,
-                row.name,
-                row.bytes,
-                row.modified,
-                row.attrs.map(i64::from),
-            ])?;
-            added += 1;
-        }
+        let added = super::append_files(&self.conn, self.id, rows)?;
         self.file_count = self.file_count.saturating_add(added);
         Ok(added)
+    }
+
+    pub(crate) fn prepare_directories(&mut self) -> Result<()> {
+        if let Some((sql, rest)) = self.pending_indexes.split_first() {
+            self.conn.execute_batch(sql)?;
+            self.pending_indexes = rest;
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_files_complete(&mut self, complete: bool) {
@@ -223,34 +241,25 @@ impl Capture {
         before_commit: impl FnOnce(&Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
         let id = self.id;
-        let conn = &self.conn;
-        conn.execute_batch(SIZE_INDEXES)?;
-        if state == "complete" {
-            super::rollup_parents(conn, id, false)?;
+        // 未提供目录大小时，等文件汇总回填后再建大小索引，避免逐行重排。
+        // 已有大小的批次也可以等到发布，采集中可见的预览仍在管理库。
+        while !self.pending_indexes.is_empty() {
+            self.prepare_directories()?;
         }
+        let conn = &self.conn;
+        if state == "complete" {
+            // 父级汇总只依赖目录，必须等目录大小确定后执行。
+            super::rollup_parents(conn, id, false)?;
+            // 完整快照在数据定型后建立查询索引。实际保护核对和清理报告在发布后独立执行。
+            super::cleanup::index_cleanup(conn)?;
+        }
+        // 软件汇总要排序原始路径，等文件映射释放后再做，控制峰值内存。
+        super::save_summaries(conn, id)?;
         self.counts.save(conn, "main")?;
         let count = self.preview + self.added;
         if conn.query_row("SELECT count(*) FROM directory", [], |r| r.get::<_, u32>(0))? != count {
             return Err(Error::new("inventory_incomplete", "发布目录计数不一致"));
         }
-        // 先构建紧凑索引并持久化分类汇总，批量写入期间不反复维护 B-tree。
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS file_parent_size ON file(parent_id,bytes DESC);
-             CREATE INDEX IF NOT EXISTS file_large ON file(bytes DESC,name COLLATE NOCASE) WHERE bytes>=1048576;
-             CREATE INDEX IF NOT EXISTS file_aged ON file(snapshot,bytes DESC,modified)
-                 WHERE bytes>=1048576 AND modified>=1;
-             CREATE INDEX IF NOT EXISTS directory_junk_size ON directory(bytes DESC,name COLLATE NOCASE,id)
-                 WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
-             CREATE INDEX IF NOT EXISTS directory_junk_class_size ON directory(junk_class,bytes DESC,name COLLATE NOCASE,id)
-                 WHERE junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp');
-             CREATE INDEX IF NOT EXISTS directory_purpose_size ON directory(purpose,bytes DESC,name COLLATE NOCASE,id);
-             CREATE INDEX IF NOT EXISTS directory_search_tail ON directory(substr(search,-16));
-             CREATE INDEX IF NOT EXISTS directory_attribution ON directory(attribution);",
-        )?;
-        if state == "complete" {
-            super::cleanup::index_cleanup(conn)?;
-        }
-        super::save_summaries(conn, id)?;
         // 先持久化独立文件，再用管理库的短事务切换。中断时旧快照仍是唯一可见的当前代次。
         super::phase("file_commit");
         conn.execute_batch("COMMIT")?;

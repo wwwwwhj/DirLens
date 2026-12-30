@@ -227,7 +227,6 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
         summary_cache = Some(Arc::clone(&summary));
         Ok(summary)
     };
-    let mut history = growth::HistorySearch::new(&svc.db.home);
     for work in rx {
         let result = (|| -> Result<Option<Event>> {
             let current = || {
@@ -272,7 +271,7 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Some(value) => svc.preferences.save_settings(value)?,
                 }),
                 Work::Compare(before, after, search) => Event::Compared(
-                    history.search(before, after, &search)?,
+                    svc.compare(before, after, &search)?,
                 ),
                 Work::Breakdown(before, after, parent) => Event::Breakdown(
                     svc.db

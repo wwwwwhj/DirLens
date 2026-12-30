@@ -17,8 +17,9 @@ use std::{
 
 mod capture;
 mod cleanup;
+pub(crate) mod derived;
 pub use cleanup::{CleanupScan, cleanup_candidates};
-pub(crate) use cleanup::{CleanupInputs, capture_cleanup_evidence, cleanup_inputs, cleanup_with_peers};
+pub(crate) use cleanup::{CleanupInputs, capture_cleanup_evidence, cleanup_inputs, cleanup_with_hints};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -154,8 +155,8 @@ impl Db {
         db.refresh_search();
         Ok(db)
     }
-    pub(crate) fn refresh_search(&self) {
-        self.search.request();
+    pub(crate) fn refresh_search(&self) -> mpsc::Receiver<()> {
+        self.search.request()
     }
     pub fn call<T: Send + 'static>(
         &self,
@@ -537,6 +538,12 @@ fn initialize(path: &Path) -> Result<Connection> {
              version INTEGER NOT NULL,
              value TEXT NOT NULL,
              PRIMARY KEY(snapshot, kind)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS main.snapshot_result(
+             first INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             last INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL, inputs BLOB NOT NULL, checksum BLOB NOT NULL, data BLOB NOT NULL,
+             PRIMARY KEY(first,last,kind)
          ) WITHOUT ROWID;",
     )?;
     files::reap(&conn)?;
@@ -945,6 +952,10 @@ fn append_rows(
     if let Some(first) = first {
         // 乱序子项可在后续页才找到父级。正常有序页只需检查很小的部分索引。
         if tx.prepare_cached("SELECT 1 FROM directory INDEXED BY directory_unlinked WHERE snapshot=?1 AND parent_id IS NULL AND parent<>X'' LIMIT 1")?.exists([id])? {
+            // 父级乱序时要反查跨页子项。有序的独立快照可以等到文件批次再建此索引。
+            if counts.is_some() {
+                tx.execute_batch(capture::PARENT_NAME)?;
+            }
             link_parents(tx, id, first)?;
         }
     }
@@ -1017,6 +1028,12 @@ fn finish_transaction(
             rollup_missing_parents(tx, id)?;
         }
         clear_main_cache(tx, id)?;
+        // 清理只允许使用当前快照。归档时丢弃两种清理报告，保留仍可查询的历史组合。
+        tx.execute(
+            "DELETE FROM main.snapshot_result WHERE first=last AND first IN
+             (SELECT id FROM main.snapshot WHERE scope=?1 AND volume_id=?2 AND current=1)",
+            params![info.scope, info.volume_id],
+        )?;
         // Everything 的路径无法证明同名目录未被替换，新快照中的历史标注需要重新确认。
         tx.execute(
             "UPDATE snapshot SET current=0 WHERE scope=?1 AND volume_id=?2 AND current=1",
@@ -1104,7 +1121,7 @@ fn rollup_parents(tx: &Connection, id: i64, catalog: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RollupSize {
     pub node_id: i64,
     pub known_sum: i64,
@@ -1141,7 +1158,11 @@ pub(crate) fn write_path_key(path: &Path, out: &mut String) {
             out.make_ascii_lowercase();
         } else {
             for ch in raw.chars() {
-                out.extend(ch.to_lowercase());
+                if ch.is_ascii() {
+                    out.push(ch.to_ascii_lowercase());
+                } else {
+                    out.extend(ch.to_lowercase());
+                }
             }
         }
         return;
@@ -1360,6 +1381,36 @@ pub fn has_files(conn: &Connection, id: i64) -> Result<bool> {
         .is_some_and(|v| v != 0))
 }
 
+fn append_files(conn: &Connection, id: i64, rows: &[StoredFile]) -> Result<u32> {
+    // 每批只编译一次多行插入，末尾不足一批时只绑定实际行，保持原始 rowid 顺序。
+    const BATCH: usize = 64;
+    let (full, tail) = rows.split_at(rows.len() / BATCH * BATCH);
+    for batch in [full, tail] {
+        if batch.is_empty() {
+            continue;
+        }
+        let count = batch.len().min(BATCH);
+        let values = ["(?,?,?,?,?,?)"; BATCH][..count].join(",");
+        let mut stmt = conn.prepare_cached(&format!(
+            "INSERT INTO main.file(snapshot,parent_id,name,bytes,modified,attrs) VALUES {values}"
+        ))?;
+        for chunk in batch.chunks_exact(count) {
+            let params = chunk.iter().flat_map(|row| {
+                [
+                    &id as &dyn rusqlite::ToSql,
+                    &row.parent_id,
+                    &row.name,
+                    &row.bytes,
+                    &row.modified,
+                    &row.attrs,
+                ]
+            });
+            stmt.execute(rusqlite::params_from_iter(params))?;
+        }
+    }
+    Ok(rows.len() as u32)
+}
+
 pub fn insert_files(
     conn: &mut Connection,
     id: i64,
@@ -1367,23 +1418,7 @@ pub fn insert_files(
     complete: bool,
 ) -> Result<u32> {
     let tx = conn.transaction()?;
-    let mut added = 0u32;
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO main.file(snapshot,parent_id,name,bytes,modified,attrs) VALUES (?1,?2,?3,?4,?5,?6)",
-        )?;
-        for row in rows {
-            stmt.execute(params![
-                id,
-                row.parent_id,
-                row.name,
-                row.bytes,
-                row.modified,
-                row.attrs.map(i64::from),
-            ])?;
-            added += 1;
-        }
-    }
+    let added = append_files(&tx, id, rows)?;
     tx.execute(
         "UPDATE snapshot SET file_count=file_count+?2,files_complete=?3 WHERE id=?1",
         params![id, added, complete],
@@ -1441,8 +1476,11 @@ fn joined_file_path(scope: &str, dir_native: Option<&[u8]>, name: &str) -> PathB
 }
 
 pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFileItem>> {
-    files::bind(conn, id)?;
+    let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
+    if schema != "main" && !has_schema_table(conn, &schema, "file")? {
+        return Ok(Vec::new());
+    }
     let query = |sql: &str, limit: u32| -> Result<Vec<LargeFileItem>> {
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![id, limit], |row| {
@@ -1462,22 +1500,28 @@ pub fn large_files(conn: &Connection, id: i64, limit: u32) -> Result<Vec<LargeFi
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
+    // 先按索引圈定榜单，再按行号读取明细。同名同大小时保持写入顺序。
     let mut items = query(
-        "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
-         FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-         WHERE f.snapshot=?1 AND f.bytes>=1048576
-         ORDER BY f.bytes DESC,f.name COLLATE NOCASE LIMIT ?2",
+        &format!(
+            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM {schema}.file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             WHERE f.rowid IN (
+                 SELECT rowid FROM {schema}.file WHERE snapshot=?1 AND bytes>=1048576
+                 ORDER BY bytes DESC,name COLLATE NOCASE,rowid LIMIT ?2)
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE,f.rowid"
+        ),
         limit,
     )?;
     if items.len() < limit as usize {
         // file_large 只覆盖至少 1 MiB 的文件。补足余下名额后再关联路径，避免为所有小文件查父目录。
+        let scan = if schema == "main" { "" } else { "NOT INDEXED" };
         items.extend(query(
-            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
-             FROM (SELECT snapshot,parent_id,name,bytes,modified,attrs FROM file
+            &format!("SELECT d.native,f.name,f.bytes,f.modified,f.attrs
+             FROM (SELECT snapshot,parent_id,name,bytes,modified,attrs,rowid AS fid FROM {schema}.file {scan}
                    WHERE snapshot=?1 AND bytes BETWEEN 1 AND 1048575
-                   ORDER BY bytes DESC,name COLLATE NOCASE LIMIT ?2) f
+                   ORDER BY bytes DESC,name COLLATE NOCASE,rowid LIMIT ?2) f
              LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-             ORDER BY f.bytes DESC,f.name COLLATE NOCASE",
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE,f.fid"),
             limit - items.len() as u32,
         )?);
     }
@@ -1513,29 +1557,61 @@ pub(crate) fn aged_files(
     };
     let search = view.search.trim().to_lowercase();
     let scope = info.scope.to_lowercase();
+    // 独立库只含一份清单，整卷筛选走父目录索引反而会逐行随机回表。
+    let scan = if schema == "main" { "" } else { "NOT INDEXED" };
     let fields = "f.parent_id,d.native,d.bytes,d.size_state,f.name,f.bytes,f.modified,f.attrs";
     let join =
         format!("LEFT JOIN {schema}.directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot");
+    // 只有分隔符能跨过目录和文件名的边界。根目录或缺少父行时仍按原来的 scope 拼接。
+    let separate = !search.contains('\\') && scope.ends_with('\\') && !scope.contains(&search);
     // 无搜索词时先取一页文件，再关联父目录，深页跳过的行无需回表读取路径。
     let query = |index: &str| -> Result<Vec<AgedFile>> {
-        let sql = if search.is_empty() {
-            let filter = if index.is_empty() {
-                ""
+        let matches = "instr(coalesce(d.search || '\\',?4) || lower(f.name),?3)>0";
+        let sql = if !index.is_empty() && !search.is_empty() {
+            // 先在有序前缀内核对完整路径。未填满一页时仍从完整快照检索。
+            // 多读一行确定边界。舍弃可能未读完的同大小组，再按 rowid 排序，避免对整组做预排序。
+            format!(
+                "WITH head AS MATERIALIZED (
+                     SELECT f.rowid AS fid,f.bytes FROM {schema}.file f {index}
+                     WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2 AND f.bytes>=1048576
+                     ORDER BY f.bytes DESC LIMIT {SEARCH_WINDOW}+1)
+                 SELECT {fields} FROM head CROSS JOIN {schema}.file f ON f.rowid=head.fid {join}
+                 WHERE head.bytes > (SELECT CASE WHEN COUNT(*)>{SEARCH_WINDOW} THEN MIN(bytes) ELSE 0 END FROM head)
+                   AND {matches} ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
+            )
+        } else if !search.is_empty() && !separate {
+            format!(
+                "SELECT {fields} FROM {schema}.file f {scan} {join}
+                 WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2 AND {matches}
+                 ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
+            )
+        } else {
+            let (index, filter) = if !search.is_empty() {
+                // SQLite 内置 LIKE 与 lower 一样只折叠 ASCII。通配符和超长词仍按字面匹配。
+                let name = if search.len() <= 255 && !search.contains(['%', '_', '\0']) {
+                    "f.name LIKE '%' || ?3 || '%'"
+                } else {
+                    "instr(lower(f.name),?3)>0"
+                };
+                // 同一父路径只匹配一次，文件名已命中时可以省去目录查找。
+                (
+                    scan,
+                    format!(
+                        "AND ({name} OR f.parent_id IN (
+                            SELECT id FROM {schema}.directory
+                            WHERE snapshot=?1 AND instr(search,?3)>0))"
+                    ),
+                )
+            } else if index.is_empty() {
+                (scan, String::new())
             } else {
-                "AND f.bytes>=1048576"
+                (index, "AND f.bytes>=1048576".to_owned())
             };
             format!("WITH hit AS MATERIALIZED (
                  SELECT f.rowid AS fid FROM {schema}.file f {index} WHERE f.snapshot=?1 AND f.modified>=1 AND f.modified<=?2 {filter}
                  ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6)
                  SELECT {fields} FROM hit CROSS JOIN {schema}.file f ON f.rowid=hit.fid {join}
                  ORDER BY {order},f.rowid")
-        } else {
-            format!(
-                "SELECT {fields} FROM {schema}.file f {join}
-                 WHERE f.snapshot=?1 AND f.modified BETWEEN 1 AND ?2
-                 AND instr(coalesce(d.search || '\\',?4) || lower(f.name),?3)>0
-                 ORDER BY {order},f.rowid LIMIT ?5 OFFSET ?6"
-            )
         };
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params![
@@ -1581,11 +1657,16 @@ pub(crate) fn aged_files(
         Ok(out)
     };
     // 只有整页都落在大文件索引内，才能直接沿用原始偏移和同大小文件的 rowid 顺序。
-    if view.sort == Sort::Largest && search.is_empty() {
+    if view.sort == Sort::Largest
+        && (search.is_empty() || offset.saturating_add(limit) <= SEARCH_WINDOW)
+    {
         // 旧快照的大小索引没有修改时间，深页逐行随机读取比顺序扫描昂贵。
         let index = if has_schema_index(conn, &schema, "file_aged")? {
             "INDEXED BY file_aged"
-        } else if offset < SEARCH_WINDOW && has_schema_index(conn, &schema, "file_large")? {
+        } else if search.is_empty()
+            && offset < SEARCH_WINDOW
+            && has_schema_index(conn, &schema, "file_large")?
+        {
             "INDEXED BY file_large"
         } else {
             return query("");
@@ -1606,74 +1687,84 @@ pub fn direct_files(
     offset: u32,
     limit: u32,
 ) -> Result<(String, u32, Vec<NativeRow>)> {
-    files::bind(conn, id)?;
+    let schema = files::bind(conn, id)?;
     let (_, dir_path) = directory_path(conn, id, parent_id)?;
     let order = match sort {
-        FileSort::SizeDesc => "(bytes IS NULL),bytes DESC,name COLLATE NOCASE",
-        FileSort::SizeAsc => "(bytes IS NULL),bytes ASC,name COLLATE NOCASE",
-        FileSort::NameAsc => "name COLLATE NOCASE ASC",
-        FileSort::NameDesc => "name COLLATE NOCASE DESC",
-        FileSort::DateModifiedDesc => "(modified IS NULL),modified DESC,name COLLATE NOCASE",
-        FileSort::DateModifiedAsc => "(modified IS NULL),modified ASC,name COLLATE NOCASE",
+        // NULLS LAST 保留未知大小在末尾，同时允许按大小索引从更近的一端读。
+        FileSort::SizeDesc => (
+            "bytes DESC,name COLLATE NOCASE,rowid",
+            Some("bytes ASC,name COLLATE NOCASE DESC,rowid DESC"),
+        ),
+        FileSort::SizeAsc => (
+            "bytes ASC NULLS LAST,name COLLATE NOCASE,rowid",
+            Some("bytes DESC NULLS FIRST,name COLLATE NOCASE DESC,rowid DESC"),
+        ),
+        FileSort::NameAsc => ("name COLLATE NOCASE ASC", None),
+        FileSort::NameDesc => ("name COLLATE NOCASE DESC", None),
+        FileSort::DateModifiedDesc => {
+            ("(modified IS NULL),modified DESC,name COLLATE NOCASE", None)
+        }
+        FileSort::DateModifiedAsc => ("(modified IS NULL),modified ASC,name COLLATE NOCASE", None),
     };
-    let (total, rows) = if let Some(pid) = parent_id {
-        let total: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM file WHERE snapshot=?1 AND parent_id=?2",
-            params![id, pid],
-            |r| r.get(0),
-        )?;
-        let sql = format!(
-            "SELECT name,bytes,modified,attrs FROM file
-             WHERE snapshot=?1 AND parent_id=?2
-             ORDER BY {order}
-             LIMIT ?3 OFFSET ?4"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![id, pid, limit, offset], |row| {
-                let name: String = row.get(0)?;
-                let bytes: Option<i64> = row.get(1)?;
-                let modified: Option<i64> = row.get(2)?;
-                let attrs: Option<i64> = row.get(3)?;
-                Ok(NativeRow {
-                    path: dir_path.join(name),
-                    bytes,
-                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                    modified,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        (total, rows)
-    } else {
-        let total: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM file WHERE snapshot=?1 AND parent_id IS NULL",
-            [id],
-            |r| r.get(0),
-        )?;
-        let sql = format!(
-            "SELECT name,bytes,modified,attrs FROM file
-             WHERE snapshot=?1 AND parent_id IS NULL
-             ORDER BY {order}
-             LIMIT ?2 OFFSET ?3"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![id, limit, offset], |row| {
-                let name: String = row.get(0)?;
-                let bytes: Option<i64> = row.get(1)?;
-                let modified: Option<i64> = row.get(2)?;
-                let attrs: Option<i64> = row.get(3)?;
-                Ok(NativeRow {
-                    path: dir_path.join(name),
-                    bytes,
-                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                    modified,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        (total, rows)
-    };
+    let (total, rows) = direct_page(
+        conn,
+        &schema,
+        id,
+        &dir_path,
+        parent_id,
+        order,
+        (offset, limit),
+    )?;
     Ok((dir_path.to_string_lossy().into_owned(), total, rows))
+}
+
+fn file_row(row: &Row<'_>, path: PathBuf) -> rusqlite::Result<NativeRow> {
+    let attrs: Option<i64> = row.get(3)?;
+    Ok(NativeRow {
+        path,
+        bytes: row.get(1)?,
+        modified: row.get(2)?,
+        attributes: attrs.and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
+fn direct_page(
+    conn: &Connection,
+    schema: &str,
+    id: i64,
+    dir: &Path,
+    parent: Option<i64>,
+    (forward, backward): (&str, Option<&str>),
+    (offset, limit): (u32, u32),
+) -> Result<(u32, Vec<NativeRow>)> {
+    let total: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM file WHERE snapshot=?1 AND parent_id IS ?2",
+        params![id, parent],
+        |r| r.get(0),
+    )?;
+    let take = limit.min(total.saturating_sub(offset));
+    if take == 0 {
+        return Ok((total, Vec::new()));
+    }
+    let tail = total - offset - take;
+    let (order, skip) = match backward {
+        Some(backward) if tail < offset => (backward, tail),
+        _ => (forward, offset),
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT name,bytes,modified,attrs FROM {schema}.file
+         WHERE snapshot=?1 AND parent_id IS ?2
+         ORDER BY {order} LIMIT ?3 OFFSET ?4"
+    ))?;
+    let mut rows = stmt
+        .query_map(params![id, parent, take, skip], |row| {
+            file_row(row, dir.join(row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if skip != offset {
+        rows.reverse();
+    }
+    Ok((total, rows))
 }
 
 fn is_scope_root(dir: &Path, scope: &str) -> bool {
@@ -1704,63 +1795,22 @@ pub fn direct_files_ext(
     };
     let dot_ext = format!(".{}", ext.to_ascii_lowercase());
     let suffix_len = dot_ext.len() as i64;
-    let (total, rows) = if let Some(pid) = parent_id {
-        let total: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM file
-             WHERE snapshot=?1 AND parent_id=?2 AND lower(substr(name,-?3))=?4",
-            params![id, pid, suffix_len, dot_ext],
-            |r| r.get(0),
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT name,bytes,modified,attrs FROM file
-             WHERE snapshot=?1 AND parent_id=?2 AND lower(substr(name,-?3))=?4
-             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE
-             LIMIT ?5",
-        )?;
-        let rows = stmt
-            .query_map(params![id, pid, suffix_len, dot_ext, max], |row| {
-                let name: String = row.get(0)?;
-                let bytes: Option<i64> = row.get(1)?;
-                let modified: Option<i64> = row.get(2)?;
-                let attrs: Option<i64> = row.get(3)?;
-                Ok(NativeRow {
-                    path: dir.join(name),
-                    bytes,
-                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                    modified,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        (total, rows)
-    } else {
-        let total: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM file
-             WHERE snapshot=?1 AND parent_id IS NULL AND lower(substr(name,-?2))=?3",
-            params![id, suffix_len, dot_ext],
-            |r| r.get(0),
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT name,bytes,modified,attrs FROM file
-             WHERE snapshot=?1 AND parent_id IS NULL AND lower(substr(name,-?2))=?3
-             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE
-             LIMIT ?4",
-        )?;
-        let rows = stmt
-            .query_map(params![id, suffix_len, dot_ext, max], |row| {
-                let name: String = row.get(0)?;
-                let bytes: Option<i64> = row.get(1)?;
-                let modified: Option<i64> = row.get(2)?;
-                let attrs: Option<i64> = row.get(3)?;
-                Ok(NativeRow {
-                    path: dir.join(name),
-                    bytes,
-                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                    modified,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        (total, rows)
-    };
+    let total = conn.query_row(
+        "SELECT COUNT(*) FROM file
+         WHERE snapshot=?1 AND parent_id IS ?2 AND lower(substr(name,-?3))=?4",
+        params![id, parent_id, suffix_len, dot_ext],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT name,bytes,modified,attrs FROM file
+         WHERE snapshot=?1 AND parent_id IS ?2 AND lower(substr(name,-?3))=?4
+         ORDER BY bytes DESC,name COLLATE NOCASE LIMIT ?5",
+    )?;
+    let rows = stmt
+        .query_map(params![id, parent_id, suffix_len, dot_ext, max], |row| {
+            file_row(row, dir.join(row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     Ok((total, rows))
 }
 
@@ -1773,6 +1823,31 @@ pub fn subtree_files(
     subtree_files_page(conn, id, dir, 0, max)
 }
 
+const SUBTREE: &str = "WITH RECURSIVE sub(id) AS (
+    SELECT id FROM directory WHERE snapshot=?1 AND id=?2
+    UNION ALL
+    SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
+)";
+
+fn subtree_source(conn: &Connection, schema: &str) -> Result<String> {
+    // SQLite 有时只按 snapshot 创建临时索引，导致每个子目录都重读整卷清单。
+    if has_schema_index(conn, schema, "file_parent_size")? {
+        return Ok(format!(
+            "sub CROSS JOIN {schema}.file f INDEXED BY file_parent_size
+             WHERE f.parent_id=sub.id AND f.snapshot=?1"
+        ));
+    }
+    // 无父目录索引时只扫一次文件表。更早的快照可能只有 bind 提供的空视图。
+    let table = if has_schema_table(conn, schema, "file")? {
+        format!("{schema}.file")
+    } else {
+        "file".to_owned()
+    };
+    Ok(format!(
+        "{table} f WHERE f.snapshot=?1 AND f.parent_id IN (SELECT id FROM sub)"
+    ))
+}
+
 pub fn subtree_files_page(
     conn: &Connection,
     id: i64,
@@ -1780,82 +1855,108 @@ pub fn subtree_files_page(
     offset: u32,
     max: u32,
 ) -> Result<(u32, Vec<NativeRow>)> {
-    files::bind(conn, id)?;
+    let schema = files::bind(conn, id)?;
     let info = snapshot(conn, id)?;
-    if is_scope_root(dir, &info.scope) {
+    // 以子树驱动两次查询，避免 SQLite 为每个待核对目录遍历整卷文件表。
+    let (root, tree, source, total, large) = if is_scope_root(dir, &info.scope) {
         let total: u32 =
             conn.query_row("SELECT COUNT(*) FROM file WHERE snapshot=?1", [id], |r| {
                 r.get(0)
             })?;
-        let mut stmt = conn.prepare(
-            "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
-             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-             WHERE f.snapshot=?1
-             ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name
-             LIMIT ?2 OFFSET ?3",
+        let source = format!("{schema}.file f WHERE f.snapshot=?1");
+        (None, "", source, total, 0)
+    } else {
+        let node = match locate_directory(conn, id, &dir.to_string_lossy(), true) {
+            Ok(found) => found,
+            Err(e) if matches!(e.code, "node_missing" | "ambiguous_path") => {
+                return Ok((0, Vec::new()));
+            }
+            Err(e) => return Err(e),
+        };
+        // 以真实父子关系确认叶目录，旧快照上的展开标记可能缺失。
+        if !conn
+            .prepare_cached("SELECT 1 FROM directory WHERE snapshot=?1 AND parent_id=?2")?
+            .exists(params![id, node.id])?
+        {
+            return direct_page(
+                conn,
+                &schema,
+                id,
+                Path::new(&node.path),
+                Some(node.id),
+                (
+                    "bytes DESC,name COLLATE NOCASE,name,rowid",
+                    Some("bytes ASC,name COLLATE NOCASE DESC,name DESC,rowid DESC"),
+                ),
+                (offset, max),
+            );
+        }
+        let source = subtree_source(conn, &schema)?;
+        // 顺便统计大文件数，整页都在这个范围时只对每个父目录的索引前段排序。
+        let (total, large) = conn.query_row(
+            &format!(
+                "{SUBTREE} SELECT COUNT(*),COUNT(*) FILTER (WHERE f.bytes>=1048576) FROM {source}"
+            ),
+            params![id, node.id],
+            |r| Ok((r.get(0)?, r.get::<_, u32>(1)?)),
         )?;
+        (Some(node.id), SUBTREE, source, total, large)
+    };
+    if offset >= total || max == 0 {
+        return Ok((total, Vec::new()));
+    }
+
+    // 只给当页文件关联父目录的原始路径，排序时不携带整条路径。
+    let needed = max.min(total - offset);
+    let query = |source: &str, count: u32| -> Result<Vec<NativeRow>> {
+        let order = "f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name,f.rowid";
+        // 末页从反方向选取，所有并列键一同反转，外层再按原顺序返回。
+        let tail = count - offset - needed;
+        let (pick, skip) = if tail < offset {
+            (
+                "f.bytes ASC,f.name COLLATE NOCASE DESC,f.parent_id DESC,f.name DESC,f.rowid DESC",
+                tail,
+            )
+        } else {
+            (order, offset)
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT f.name,f.bytes,f.modified,f.attrs,d.native
+             FROM ({tree} SELECT f.rowid AS fid
+                   FROM {source} ORDER BY {pick} LIMIT ?3 OFFSET ?4) hit
+             CROSS JOIN {schema}.file f ON f.rowid=hit.fid
+             LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             ORDER BY {order}"
+        ))?;
         let rows = stmt
-            .query_map(params![id, max, offset], |row| {
-                let native: Option<Vec<u8>> = row.get(0)?;
-                let name: String = row.get(1)?;
-                let bytes: Option<i64> = row.get(2)?;
-                let modified: Option<i64> = row.get(3)?;
-                let attrs: Option<i64> = row.get(4)?;
-                Ok(NativeRow {
-                    path: joined_file_path(&info.scope, native.as_deref(), &name),
-                    bytes,
-                    attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                    modified,
-                })
+            .query_map(params![id, root, needed, skip], |row| {
+                let native: Option<Vec<u8>> = row.get(4)?;
+                let name: String = row.get(0)?;
+                file_row(row, joined_file_path(&info.scope, native.as_deref(), &name))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        return Ok((total, rows));
-    }
-    let root_id = match locate_directory(conn, id, &dir.to_string_lossy(), true) {
-        Ok(found) => found.id,
-        Err(e) if matches!(e.code, "node_missing" | "ambiguous_path") => {
-            return Ok((0, Vec::new()));
-        }
-        Err(e) => return Err(e),
+        Ok(rows)
     };
-    // 以子树驱动两次查询，避免 SQLite 为每个待核对目录遍历整卷文件表。
-    let total: u32 = conn.query_row(
-        "WITH RECURSIVE sub(id) AS (
-             SELECT id FROM directory WHERE snapshot=?1 AND id=?2
-             UNION ALL
-             SELECT d.id FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
-         )
-         SELECT COUNT(*) FROM sub CROSS JOIN file f WHERE f.parent_id=sub.id AND f.snapshot=?1",
-        params![id, root_id],
-        |r| r.get(0),
-    )?;
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE sub(id,native) AS (
-             SELECT id,native FROM directory WHERE snapshot=?1 AND id=?2
-             UNION ALL
-             SELECT d.id,d.native FROM directory d JOIN sub ON d.parent_id=sub.id WHERE d.snapshot=?1
-         )
-         SELECT sub.native,f.name,f.bytes,f.modified,f.attrs
-         FROM sub CROSS JOIN file f
-         WHERE f.parent_id=sub.id AND f.snapshot=?1
-         ORDER BY (f.bytes IS NULL),f.bytes DESC,f.name COLLATE NOCASE,f.parent_id,f.name
-         LIMIT ?3 OFFSET ?4",
-    )?;
-    let rows = stmt
-        .query_map(params![id, root_id, max, offset], |row| {
-            let native: Vec<u8> = row.get(0)?;
-            let name: String = row.get(1)?;
-            let bytes: Option<i64> = row.get(2)?;
-            let modified: Option<i64> = row.get(3)?;
-            let attrs: Option<i64> = row.get(4)?;
-            Ok(NativeRow {
-                path: decode(&native).join(name),
-                bytes,
-                attributes: attrs.and_then(|v| u32::try_from(v).ok()),
-                modified,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    if large >= offset + needed
+        || (root.is_none()
+            && offset <= total - offset - needed
+            && has_schema_index(conn, &schema, "file_large")?)
+    {
+        // 卷根未统计大文件数，只从前端试取，少一条也要按完整范围重新查询。
+        let count = if root.is_none() { total } else { large };
+        let page = query(&format!("{source} AND f.bytes>=1048576"), count)?;
+        if page.len() == needed as usize {
+            return Ok((total, page));
+        }
+    }
+    let rows = if root.is_none() && schema != "main" {
+        query(
+            &format!("{schema}.file f NOT INDEXED WHERE f.snapshot=?1"),
+            total,
+        )?
+    } else {
+        query(&source, total)?
+    };
     Ok((total, rows))
 }
 
@@ -2179,6 +2280,7 @@ type FilterParams = Vec<(&'static str, rusqlite::types::Value)>;
 fn directory_filter(
     conn: &Connection,
     info: &Snapshot,
+    schema: &str,
     view: &View,
 ) -> Result<(String, FilterParams)> {
     if view.search.encode_utf16().count() > 256
@@ -2241,8 +2343,15 @@ fn directory_filter(
         }
     }
     if let Some(software) = &view.software {
-        prepare_owners(conn, info)?;
-        sql.push_str(" AND d.id IN (SELECT node FROM software_owner WHERE product=:software)");
+        if stored_owners(conn, schema)? {
+            sql.push_str(&format!(
+                " AND d.id IN (SELECT n.node FROM {schema}.owner_key k
+                 JOIN {schema}.owner_node n ON n.owner=k.id WHERE k.product=:software)"
+            ));
+        } else {
+            prepare_owners(conn, info)?;
+            sql.push_str(" AND d.id IN (SELECT node FROM software_owner WHERE product=:software)");
+        }
         args.push((":software", software.clone().into()));
     }
     if view.mode == Mode::Development && !view.development_artifacts() {
@@ -2276,18 +2385,28 @@ pub struct ProjectUsage {
     pub bytes: Option<String>,
 }
 
+// 汇总按 UTF-16LE 路径加分隔符排序。一次留足两个字节，避免每条路径追加时容量翻倍。
+fn summary_path(row: &Row<'_>, column: usize) -> Result<Vec<u8>> {
+    let native = row
+        .get_ref(column)?
+        .as_blob()
+        .map_err(|_| Error::new("database", "目录路径格式错误"))?;
+    let mut path = Vec::with_capacity(native.len() + 2);
+    path.extend_from_slice(native);
+    Ok(path)
+}
+
 fn compute_project_usage(conn: &Connection, id: i64, schema: &str) -> Result<Vec<ProjectUsage>> {
-    let hint = if schema == "main" && has_schema_index(conn, "main", "directory_purpose")? {
-        "INDEXED BY directory_purpose"
-    } else if schema != "main" && has_schema_index(conn, schema, "directory_purpose_size")? {
-        "INDEXED BY directory_purpose_size"
+    // 独立快照的用途索引已经包含行号。先取行号再顺序读长路径，避免按大小随机回表。
+    let filter = if schema == "main" {
+        "purpose IN ('dependency_store','build_output')".to_owned()
     } else {
-        "NOT INDEXED"
+        format!("id IN (SELECT id FROM {schema}.directory WHERE purpose IN ('dependency_store','build_output'))")
     };
     // 不在 SQLite 中 ORDER BY，拉取后在 Rust 内存中按附加结尾分隔符的 UTF-16LE 路径排序。
     let sql = format!(
-        "SELECT id,native,bytes,size_state FROM {schema}.directory {hint}
-         WHERE snapshot=?1 AND purpose IN ('dependency_store','build_output')"
+        "SELECT id,native,bytes,size_state FROM {schema}.directory
+         WHERE snapshot=?1 AND {filter}"
     );
     let mut entries = Vec::<(Vec<u8>, i64, Option<u64>, bool)>::new();
     {
@@ -2295,7 +2414,7 @@ fn compute_project_usage(conn: &Connection, id: i64, schema: &str) -> Result<Vec
         let mut rows = stmt.query([id])?;
         while let Some(row) = rows.next()? {
             let node: i64 = row.get(0)?;
-            let mut native: Vec<u8> = row.get(1)?;
+            let mut native = summary_path(row, 1)?;
             native.extend_from_slice(&[92, 0]);
             let bytes: Option<u64> = row.get(2)?;
             let partial = bytes.is_none() || row.get::<_, String>(3)? == "partial";
@@ -2434,15 +2553,32 @@ fn page_from(
             _ => "",
         }
     } else if schema != "main" {
-        let simple_sort = view.sort == Sort::Largest
-            && view.search.trim().is_empty()
+        let unfiltered = view.search.trim().is_empty()
             && view.software.is_none()
             && view.purpose.is_none()
             && view.system_scope.is_none()
             && view.deletability.is_none()
             && !view.system_only
             && !view.missing_size;
-        if (view.mode == Mode::All || view.development_artifacts())
+        let simple_sort = unfiltered && view.sort == Sort::Largest;
+        if view.missing_size && has_schema_index(conn, &schema, "directory_missing")? {
+            " INDEXED BY directory_missing"
+        } else if unfiltered
+            && view.mode == Mode::All
+            && view.junk_class.is_none()
+            && view.modified_through.is_none()
+        {
+            // 无额外筛选时只需按索引取一页，再为同值的目录按名称和 ID 排序。
+            match view.sort {
+                Sort::Largest | Sort::Smallest if info.missing_size_count < info.count
+                    && has_schema_index(conn, &schema, "directory_size")? => " INDEXED BY directory_size",
+                Sort::Newest | Sort::Oldest if has_schema_index(conn, &schema, "directory_modified")? =>
+                    " INDEXED BY directory_modified",
+                Sort::Name | Sort::NameDesc if has_schema_index(conn, &schema, "directory_name")? =>
+                    " INDEXED BY directory_name",
+                _ => "",
+            }
+        } else if (view.mode == Mode::All || view.development_artifacts())
             && view.purpose.is_some()
             && view.sort == Sort::Largest
             && view.search.trim().is_empty()
@@ -2489,7 +2625,7 @@ fn page_from(
     } else {
         ""
     };
-    let (filter, mut args) = directory_filter(conn, &info, &view)?;
+    let (filter, mut args) = directory_filter(conn, &info, &schema, &view)?;
     let search = view.search.trim().to_lowercase();
     let largest_search = !search.is_empty()
         && view.mode == Mode::All
@@ -2499,18 +2635,23 @@ fn page_from(
         && info.count > SEARCH_WINDOW;
     // The preordered blocks contain every directory. Applying another filter after
     // taking a page would drop matches and advance the cursor by the wrong amount.
-    let hits = if largest_search
-        && info.state == "complete"
-        && view.modified_through.is_none()
+    let search_only = view.modified_through.is_none()
         && view.purpose.is_none()
         && !view.missing_size
         && !view.system_only
         && view.system_scope.is_none()
         && view.junk_class.is_none()
-        && view.deletability.is_none()
-    {
+        && view.deletability.is_none();
+    let hits = if largest_search && info.state == "complete" {
         let started = std::time::Instant::now();
-        let ids = search_blocks::lookup(conn, &info, &search, offset, limit, position);
+        let ids = if search_only {
+            search_blocks::lookup(conn, &info, &search, offset, limit, position)
+        } else {
+            // 叠加筛选时必须拿到全部文本命中，再过滤和分页。超过 256 KiB 行号预算则回退原查询。
+            const MAX_HITS: u32 = 32_768;
+            search_blocks::lookup(conn, &info, &search, 0, MAX_HITS, &mut None)
+                .filter(|hits| hits.len() <= MAX_HITS as usize)
+        };
         elapsed("search_blocks_us", started);
         if let Some(ids) = &ids {
             metric("search_block_hits", ids.len() as u64);
@@ -2530,7 +2671,7 @@ fn page_from(
     };
     let order = match view.sort {
         Sort::Largest => " ORDER BY d.bytes DESC,d.name COLLATE NOCASE,d.id",
-        Sort::Smallest => " ORDER BY (d.bytes IS NULL),d.bytes ASC,d.name COLLATE NOCASE,d.id",
+        Sort::Smallest => " ORDER BY d.bytes ASC NULLS LAST,d.name COLLATE NOCASE,d.id",
         Sort::Name => " ORDER BY d.name COLLATE NOCASE ASC,d.id",
         Sort::NameDesc => " ORDER BY d.name COLLATE NOCASE DESC,d.id",
         Sort::Deletability => {
@@ -2538,10 +2679,10 @@ fn page_from(
             WHEN 'conditional_delete' THEN 1 WHEN 'official_tool_only' THEN 2
             WHEN 'do_not_delete' THEN 4 ELSE 3 END,d.bytes DESC,d.id"
         }
-        Sort::Newest => " ORDER BY (d.modified IS NULL),d.modified DESC,d.name COLLATE NOCASE,d.id",
-        Sort::Oldest => " ORDER BY (d.modified IS NULL),d.modified ASC,d.name COLLATE NOCASE,d.id",
+        Sort::Newest => " ORDER BY d.modified DESC,d.name COLLATE NOCASE,d.id",
+        Sort::Oldest => " ORDER BY d.modified ASC NULLS LAST,d.name COLLATE NOCASE,d.id",
     };
-    let sql_offset = if hits.is_some() { 0 } else { offset };
+    let sql_offset = if hits.is_some() && search_only { 0 } else { offset };
     args.extend([
         (":limit", (limit + 1).into()),
         (":offset", sql_offset.into()),
@@ -2577,17 +2718,31 @@ fn page_from(
         Ok((items, more))
     };
     let (items, more) = if hits.is_some() {
-        query(" NOT INDEXED", matching, false)?
-    } else if largest_search {
+        query(" NOT INDEXED", matching, !search_only)?
+    } else if largest_search
+        || (schema != "main"
+            && view.sort == Sort::Largest
+            && view.parent.is_none()
+            && view.software.is_none()
+            && !view.missing_size
+            && (view.mode == Mode::Development && !view.development_artifacts()
+                || view.mode == Mode::All && (view.system_only || view.modified_through.is_some()))
+            && has_schema_index(conn, &schema, "directory_size")?)
+    {
         // 只看大小索引头部。严格大于边界值，保证同大小的目录不会被切开。
         // 多找到一条才能确认当前页和游标，命中不足时从完整快照重新查询。
-        let leading = if offset < SEARCH_WINDOW && info.missing_size_count < info.count {
+        let window = if view.system_only || view.mode == Mode::Development {
+            4 * SEARCH_WINDOW
+        } else {
+            SEARCH_WINDOW
+        };
+        let leading = if offset < window && info.missing_size_count < info.count {
             Some(query(
                 " INDEXED BY directory_size",
                 &format!(
-                    " AND instr(d.search,:search)>0 AND d.bytes>coalesce((
+                    "{matching} AND d.bytes>coalesce((
                     SELECT bytes FROM {schema}.directory INDEXED BY directory_size
-                    WHERE snapshot=:id ORDER BY bytes DESC LIMIT 1 OFFSET {SEARCH_WINDOW}),-1)"
+                    WHERE snapshot=:id ORDER BY bytes DESC LIMIT 1 OFFSET {window}),-1)"
                 ),
                 false,
             )?)
@@ -3074,7 +3229,7 @@ fn software_group_bytes(
         let product: String = row.get(0)?;
         let title: String = row.get(1)?;
         let bytes: Option<u64> = row.get(2)?;
-        let native: Vec<u8> = row.get(3)?;
+        let native = summary_path(row, 3)?;
         let node: i64 = row.get(4)?;
         let purpose: String = row.get(5)?;
         agg.add(&product, &title, &purpose, node, bytes, native);
@@ -3170,6 +3325,17 @@ fn parse_candidate_scores(value: &str) -> Result<HashMap<String, u8>> {
     Ok(map)
 }
 
+pub(crate) fn stored_owners(conn: &Connection, schema: &str) -> Result<bool> {
+    // 局部更新会清除汇总。旧快照、旧算法或失效的映射必须走原有归属计算。
+    Ok(schema != "main"
+        && has_schema_table(conn, schema, "owner_node")?
+        && has_schema_table(conn, schema, "owner_key")?
+        && has_schema_table(conn, schema, "software_summary")?
+        && conn.prepare(&format!(
+            "SELECT 1 FROM {schema}.software_summary WHERE slot=1 AND version=?1"
+        ))?.exists([SOFTWARE_CACHE_VER])?)
+}
+
 pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
     struct EvidenceEntry {
         statics: Vec<(String, String, String)>,
@@ -3242,6 +3408,16 @@ pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
     let mut product_path_only: HashMap<String, bool> = HashMap::new();
     let mut combined: Vec<(String, String, String)> = Vec::new();
     {
+        // 同一归属常覆盖数万个目录。按产品和标题去重，筛选与历史对比共用汇总的裁决。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.owner_key(id INTEGER PRIMARY KEY,product TEXT NOT NULL,title TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS main.owner_node(node INTEGER PRIMARY KEY,owner INTEGER NOT NULL);
+             DELETE FROM main.owner_node;
+             DELETE FROM main.owner_key;",
+        )?;
+        let mut keys = HashMap::new();
+        let mut key = conn.prepare("INSERT INTO main.owner_key(product,title) VALUES(?1,?2)")?;
+        let mut link = conn.prepare("INSERT INTO main.owner_node VALUES(?1,?2)")?;
         let mut stmt = conn.prepare(
             "SELECT id,attribution,CASE WHEN size_state<>'partial' THEN bytes END,native,purpose,search
              FROM main.directory NOT INDEXED WHERE snapshot=?1",
@@ -3265,8 +3441,9 @@ pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
                         .or_insert(is_path);
                 }
             }
+            let scoped;
             let owner = if entry.scoped.is_empty() {
-                entry.resolved.clone()
+                entry.resolved.as_ref()
             } else {
                 let search: String = row.get(5)?;
                 combined.clear();
@@ -3282,15 +3459,27 @@ pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
                         combined.push((source.clone(), product, title));
                     }
                 }
-                resolve_owner_candidates(&combined, entry.scores.as_ref())
+                scoped = resolve_owner_candidates(&combined, entry.scores.as_ref());
+                scoped.as_ref()
             };
             let Some((product, title)) = owner else {
                 continue;
             };
+            let owner_id = match keys.entry((product.clone(), title.clone())) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    key.execute(params![product, title])?;
+                    *e.insert(conn.last_insert_rowid())
+                }
+            };
+            link.execute(params![node, owner_id])?;
             let bytes: Option<u64> = row.get(2)?;
-            let native: Vec<u8> = row.get(3)?;
-            let purpose: String = row.get(4)?;
-            agg.add(&product, &title, &purpose, node, bytes, native);
+            let native = summary_path(row, 3)?;
+            let purpose = row
+                .get_ref(4)?
+                .as_str()
+                .map_err(|_| Error::new("database", "目录用途格式错误"))?;
+            agg.add(product, title, purpose, node, bytes, native);
         }
     }
     let (group_bytes, software_purposes) = agg.finish();
@@ -3314,7 +3503,8 @@ pub(super) fn save_software_summary(conn: &Connection, id: i64) -> Result<()> {
         path_only,
     };
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS main.software_summary(
+        "CREATE INDEX IF NOT EXISTS main.owner_lookup ON owner_node(owner);
+         CREATE TABLE IF NOT EXISTS main.software_summary(
              slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL);",
     )?;
     conn.execute(
@@ -3412,6 +3602,7 @@ mod size_tests {
             r"C:\Local\Linked\EBWebView\Default\Cache".to_owned(),
             r"C:\Local\NVIDIA\DXCache".to_owned(),
             r"C:\Local\NVIDIA\DXCache\Nested".to_owned(),
+            r"C:\Local\NVIDIA\DXCache-old\个人资料".to_owned(),
             r"C:\Shared\Lenovo\devicecenter\logs".to_owned(),
             r"C:\Shared\Lenovo\Other\logs".to_owned(),
             r"C:\Local\JetBrains\IDE\index".to_owned(),
@@ -3449,6 +3640,7 @@ mod size_tests {
             "UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete'
              WHERE name='Nested'", [],
         ).unwrap();
+        conn.execute("UPDATE directory SET deletability='do_not_delete' WHERE name='个人资料'", []).unwrap();
         conn.execute(
             "UPDATE directory SET attribution=(SELECT attribution FROM directory WHERE name='Linked')
              WHERE name='logs'", [],
@@ -3461,6 +3653,16 @@ mod size_tests {
         let ids = |dirs: &[Directory]| dirs.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&indexed.protected), ids(&scan.protected));
         assert_eq!(ids(&indexed.candidates), ids(&scan.candidates));
+        // 两种路径索引和无索引全量检查必须给出相同结果，尤其不能遗漏同名前缀下的保护项。
+        conn.execute_batch(
+            "DROP INDEX directory_protected;
+             DROP INDEX directory_cleanup;
+             CREATE INDEX directory_full_path ON directory(search);",
+        )
+        .unwrap();
+        let full = cleanup_candidates(&conn, id, &rules).unwrap();
+        assert_eq!(ids(&full.protected), ids(&scan.protected));
+        assert_eq!(ids(&full.candidates), ids(&scan.candidates));
         let scan = scan.candidates;
         assert_eq!(scan.len(), 39);
         assert_eq!(scan.iter().filter(|d| d.path.contains(r"\WeGame\")).count(), 2);
@@ -3477,6 +3679,10 @@ mod size_tests {
         let log = scan.iter().find(|d| d.path == r"C:\Roaming\Tencent\xwechat\log").unwrap();
         assert_eq!(log.attribution.classification.deletability, Deletability::Unknown);
         assert!(scan.iter().any(|d| d.name == "DXCache"));
+        // 同名前缀的兄弟目录不阻止命中，重新分类后的受保护子项必须立即排除父项。
+        conn.execute("UPDATE directory SET deletability='do_not_delete' WHERE name='Nested'", []).unwrap();
+        let updated = cleanup_candidates(&conn, id, &rules).unwrap();
+        assert!(!updated.candidates.iter().any(|d| d.name == "DXCache"));
         let installer = find_directory(&conn, id, r"C:\Shared\Lenovo\LeAppStore\cicada").unwrap();
         let file = |name: &str| StoredFile {
             parent_id: Some(installer.id), name: name.into(), bytes: Some(100), modified: None, attrs: Some(32),
@@ -3602,7 +3808,10 @@ mod size_tests {
             name: name.into(), bytes: Some(10), modified: None, attrs: Some(attrs),
         };
         let files = [
-            file(installer, "InstallerABC.EXE", 32), file(installer, "other.exe", 32),
+            file(installer, "InstallerABC.EXE", 32),
+            file(installer, "other.exe", 32),
+            file(installer, "Installer中文.exe", 32),
+            file(installer, "Installer中文.zip", 32),
             file(installer, "myInstallerABC.exe", 32),
             file(installer, "Installer23.exe", 0x400), file(deeper, "Installer21.exe", 32),
             file(music, "个人资料.txt", 32),
@@ -3613,8 +3822,14 @@ mod size_tests {
         assert_eq!(scan.retained.len(), 1);
         let hit = &scan.retained[0];
         assert_eq!(hit.path, installer);
-        assert_eq!(scan.retained_files[installer], [("InstallerABC.EXE".to_owned(), 10)]);
-        assert_eq!(hit.bytes.as_deref(), Some("10"));
+        assert_eq!(
+            scan.retained_files[installer],
+            [
+                ("InstallerABC.EXE".to_owned(), 10),
+                ("Installer中文.exe".to_owned(), 10)
+            ]
+        );
+        assert_eq!(hit.bytes.as_deref(), Some("20"));
         assert_eq!(hit.attribution.classification.deletability, Deletability::DoNotDelete);
         assert!(hit.attribution.classification.summary.contains("目录和文件名匹配"));
     }
@@ -4403,7 +4618,8 @@ mod size_tests {
         };
         let original = first(view.clone());
         let filtered = first(missing.clone());
-        search_blocks::refresh(&home.0.join("db.sqlite3")).unwrap();
+        let worker = search_blocks::Worker::start(home.0.join("db.sqlite3"));
+        worker.request().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(first(view.clone()), original);
         assert_eq!(first(missing), filtered);
         // 全量搜索块不能先截取一页再按日期过滤，否则会漏掉后面的匹配项。
@@ -4965,6 +5181,10 @@ fn has_schema_index(conn: &Connection, schema: &str, name: &str) -> Result<bool>
 fn save_summaries(conn: &Connection, id: i64) -> Result<()> {
     save_software_summary(conn, id)?;
     save_project_summary(conn, id)?;
+    save_insight_summary(conn, id)
+}
+
+fn save_insight_summary(conn: &Connection, id: i64) -> Result<()> {
     let (payload, (count, bytes, missing)) = compute_insight_candidates(conn, id, "main")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS main.class_summary(
@@ -5139,7 +5359,7 @@ fn class_totals(conn: &Connection, id: i64, schema: &str) -> Result<ClassTotals>
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([id])?;
         while let Some(row) = rows.next()? {
-            let mut path: Vec<u8> = row.get(0)?;
+            let mut path = summary_path(row, 0)?;
             if !path.ends_with(&[92, 0]) {
                 path.extend_from_slice(&[92, 0]);
             }
@@ -5256,14 +5476,6 @@ impl InsightTier {
         self.bytes += u128::from(item.bytes.unwrap_or_default());
         self.keep(item);
     }
-    fn merge(&mut self, other: Self) {
-        self.count += other.count;
-        self.missing += other.missing;
-        self.bytes += other.bytes;
-        for m in other.top {
-            self.keep(m)
-        }
-    }
 }
 
 fn compute_insight_candidates(
@@ -5271,22 +5483,10 @@ fn compute_insight_candidates(
     id: i64,
     schema: &str,
 ) -> Result<([InsightTier; 2], ClassTotals)> {
-    struct Frame {
-        id: i64,
-        path: Vec<u8>,
-        text_path: String,
-        bytes: Option<u64>,
-        low_risk_cache: bool,
-        excluded: bool,
-        children: [InsightTier; 2],
-    }
     struct RawEntry {
         path: Vec<u8>,
-        is_prot: bool,
         is_junk: bool,
-        id: i64,
-        text_path: String,
-        bytes: Option<u64>,
+        item: InsightCandidateMeta,
         low_risk_cache: bool,
     }
     // 同名软件合并可替换候选 ID，快照里的内置规则作用域仍会保留。
@@ -5321,104 +5521,70 @@ fn compute_insight_candidates(
     };
     // 单次扫描 + Rust 内存排序，避免 UNION ALL 与落盘临时 B-tree 排序。
     let sql = format!(
-        "SELECT id, native, attribution,
-                deletability='do_not_delete' AS is_prot,
-                (purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable') AS maybe_low_risk,
-                CASE WHEN deletability<>'do_not_delete' AND size_state<>'partial' THEN bytes END AS bytes,
-                junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp') AS is_junk
+        "SELECT id,native,attribution,
+                purpose='cache' AND junk_class='rebuildable_cache' AND deletability='deletable',
+                CASE WHEN size_state<>'partial' THEN bytes END,
+                junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
          FROM {schema}.directory {index_hint}
-         WHERE snapshot=?1 AND (deletability='do_not_delete'
-           OR (system_scope<>'system_core'
-               AND deletability IN ('deletable','conditional_delete','official_tool_only')
-               AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
-                    OR purpose IN ('dependency_store','build_output'))))"
+         WHERE snapshot=?1 AND system_scope<>'system_core'
+           AND deletability IN ('deletable','conditional_delete','official_tool_only')
+           AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
+                OR purpose IN ('dependency_store','build_output'))"
     );
-    let mut entries = Vec::<RawEntry>::new();
-    {
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([id])?;
-        while let Some(row) = rows.next()? {
-            let node_id: i64 = row.get(0)?;
-            let mut path: Vec<u8> = row.get(1)?;
-            let is_prot = row.get::<_, i64>(3)? != 0;
-            let text_path = if is_prot {
-                String::new()
-            } else {
-                decode(&path).to_string_lossy().into_owned()
-            };
-            if !path.ends_with(&[92, 0]) {
-                path.extend_from_slice(&[92, 0]);
-            }
-            let attribution: i64 = row.get(2)?;
-            let maybe_low_risk = row.get::<_, i64>(4)? != 0;
-            let low_risk_cache =
-                !is_prot && maybe_low_risk && low_risk_evidences.contains(&attribution);
-            let bytes = row
-                .get::<_, Option<i64>>(5)?
-                .and_then(|v| u64::try_from(v).ok());
-            entries.push(RawEntry {
-                path,
-                is_prot,
-                is_junk: row.get(6)?,
-                id: node_id,
-                text_path,
-                bytes,
-                low_risk_cache,
-            });
+    // 只查候选的受保护子项。用原始 UTF-16LE 范围保留大小写，不能使用清理页折叠过的路径。
+    // 一元 + 避免 SQLite 选中仅能按 snapshot 定位的 directory_protected 部分索引。
+    let mut protected = conn.prepare(&format!(
+        "SELECT 1 FROM {schema}.directory WHERE snapshot=?1 AND native>?2 AND native<?3
+         AND +deletability='do_not_delete' LIMIT 1"
+    ))?;
+    let mut entries = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let mut path = summary_path(row, 1)?;
+        let len = path.len();
+        if !path.ends_with(&[92, 0]) {
+            path.extend_from_slice(&[92, 0]);
         }
+        let mut upper = path.clone();
+        *upper.last_mut().unwrap() = 1;
+        if protected.exists(params![id, &path, upper])? {
+            continue;
+        }
+        let attribution: i64 = row.get(2)?;
+        entries.push(RawEntry {
+            item: InsightCandidateMeta {
+                id: row.get(0)?,
+                path: decode(&path[..len]).to_string_lossy().into_owned(),
+                bytes: row
+                    .get::<_, Option<i64>>(4)?
+                    .and_then(|v| u64::try_from(v).ok()),
+            },
+            path,
+            is_junk: row.get(5)?,
+            low_risk_cache: row.get::<_, bool>(3)? && low_risk_evidences.contains(&attribution),
+        });
     }
-    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| b.is_prot.cmp(&a.is_prot)));
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     // 洞察还包含开发目录，分类统计只复用垃圾候选和受保护路径，不能让开发目录遮蔽子项。
     let totals = sorted_class_totals(
         entries
             .iter()
-            .filter(|e| e.is_prot || e.is_junk)
-            .map(|e| (e.path.as_slice(), e.is_prot, e.bytes)),
+            .filter(|e| e.is_junk)
+            .map(|e| (e.path.as_slice(), false, e.item.bytes)),
     );
-    let mut stack = Vec::<Frame>::new();
-    let mut out = Default::default();
-    let pop_frame = |frame: Frame, stack: &mut Vec<Frame>, out: &mut [InsightTier; 2]| {
-        let target = stack.last_mut().map(|p| &mut p.children).unwrap_or(out);
-        if frame.excluded {
-            for (tier, children) in target.iter_mut().zip(frame.children) {
-                tier.merge(children);
-            }
-        } else {
-            target[usize::from(!frame.low_risk_cache)].add(InsightCandidateMeta {
-                id: frame.id,
-                path: frame.text_path,
-                bytes: frame.bytes,
-            });
-        }
-    };
+    // 含保护项的祖先已逐一排除，余下只需保留每棵子树最外层的候选。
+    let mut out: [InsightTier; 2] = Default::default();
+    let mut covered = Vec::new();
     for entry in entries {
-        while stack.last().is_some_and(|frame| {
-            entry.path.len() <= frame.path.len() || !entry.path.starts_with(&frame.path)
-        }) {
-            let frame = stack.pop().unwrap();
-            pop_frame(frame, &mut stack, &mut out);
+        if !covered.is_empty()
+            && entry.path.len() > covered.len()
+            && entry.path.starts_with(&covered)
+        {
+            continue;
         }
-        if entry.is_prot {
-            for frame in stack.iter_mut().rev() {
-                if frame.excluded {
-                    break;
-                }
-                frame.excluded = true;
-            }
-        } else {
-            stack.push(Frame {
-                id: entry.id,
-                path: entry.path,
-                text_path: entry.text_path,
-                bytes: entry.bytes,
-                low_risk_cache: entry.low_risk_cache,
-                excluded: false,
-                children: Default::default(),
-            });
-        }
-    }
-    while let Some(frame) = stack.pop() {
-        pop_frame(frame, &mut stack, &mut out);
+        covered = entry.path;
+        out[usize::from(!entry.low_risk_cache)].add(entry.item);
     }
     Ok((out, totals))
 }
@@ -5707,6 +5873,15 @@ mod tests {
         assert_eq!(summary.top_candidate_bytes.as_deref(), Some("160"));
         assert_eq!(summary.top_candidate_count, 4);
         assert_eq!(summary.top_candidates_missing_size, 1);
+        // 保护项排除父目录，但它的兄弟仍可单独计入。缺少中间节点时也不能重复计数。
+        let (tiers, totals) = compute_insight_candidates(&conn, id, "main").unwrap();
+        assert_eq!(totals, class_totals(&conn, id, "main").unwrap());
+        assert_eq!(
+            (tiers[1].count, tiers[1].bytes, tiers[1].missing),
+            (4, 160, 1)
+        );
+        assert!(tiers[1].top.iter().any(|d| d.path == r"C:\Excluded\Sibling"));
+        assert!(!tiers[1].top.iter().any(|d| d.path == r"C:\Excluded"));
         let system = page(
             &conn,
             id,
@@ -6233,6 +6408,7 @@ mod tests {
                 modified: None,
                 attrs: None,
             }])?;
+            stage.prepare_directories()?;
             let root_file = |name: &str, bytes| StoredFile {
                 parent_id: None,
                 name: name.into(),
@@ -6385,6 +6561,12 @@ mod tests {
         assert_eq!(detail.rows.len(), 1);
         assert_eq!(detail.rows[0].name, "cache.bin");
         assert_eq!(detail.rows[0].delta_bytes.as_deref(), Some("20"));
+        // 配对视图与单卷视图在同一连接上交替使用，不能继承另一份快照的文件。
+        files::pair(&conn, id, second)?;
+        for (snap, expected) in [(id, 10), (second, 30), (id, 10)] {
+            let (n, files) = subtree_files(&conn, snap, Path::new(r"C:\keep"), 2)?;
+            assert_eq!((n, files[0].bytes), (1, Some(expected)));
+        }
         files::release(&conn)?;
         conn.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [second])?;
         assert!(matches!(
@@ -6649,17 +6831,132 @@ mod tests {
         };
         let large_plan = explain(&format!(
             "SELECT d.native,f.name,f.bytes,f.modified,f.attrs
-             FROM file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
-             WHERE f.snapshot={id} AND f.bytes>=1048576
-             ORDER BY f.bytes DESC,f.name COLLATE NOCASE LIMIT 100"
+             FROM main.file f LEFT JOIN directory d ON d.id=f.parent_id AND d.snapshot=f.snapshot
+             WHERE f.rowid IN (
+                 SELECT rowid FROM main.file WHERE snapshot={id} AND bytes>=1048576
+                 ORDER BY bytes DESC,name COLLATE NOCASE,rowid LIMIT 100)
+             ORDER BY f.bytes DESC,f.name COLLATE NOCASE,f.rowid"
         ));
         assert!(large_plan.contains("file_large"), "{large_plan}");
         let direct_plan = explain(&format!(
-            "SELECT name,bytes,modified,attrs FROM file
-             WHERE snapshot={id} AND parent_id={dl}
-             ORDER BY (bytes IS NULL),bytes DESC,name COLLATE NOCASE LIMIT 100"
+            "SELECT name,bytes,modified,attrs FROM main.file
+             WHERE snapshot={id} AND parent_id IS {dl}
+             ORDER BY bytes DESC,name COLLATE NOCASE,rowid LIMIT 100"
         ));
         assert!(direct_plan.contains("file_parent_size"), "{direct_plan}");
+        assert!(
+            !direct_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "{direct_plan}"
+        );
+
+        // 老库没有父目录索引时，仍按同一子树取数，不能混入卷根的文件。
+        conn.execute_batch("DROP INDEX file_parent_size").unwrap();
+        let (total, tail) =
+            subtree_files_page(&conn, id, Path::new(r"C:\Downloads"), 1, 10).unwrap();
+        assert_eq!((total, tail.len()), (2, 1));
+        assert_eq!(tail[0].path, second[0].path);
+    }
+
+    #[test]
+    fn file_pages_keep_ties_and_late_matches_across_batches() -> Result<()> {
+        let home = TestDir::new("file-pages");
+        let mut conn = initialize(&home.0.join("inventory.sqlite3"))?;
+        let scope = r"C:\";
+        let id = begin(&mut conn, scope, SOURCE, true, true, None)?;
+        let rules = Rules::load(&Catalog::default())?;
+        let dir = Path::new(r"C:\日志");
+        let row = NativeRow {
+            path: dir.into(),
+            bytes: Some(1 << 32),
+            attributes: Some(16),
+            modified: None,
+        };
+        let preview = insert(&mut conn, id, prepare(scope, vec![row], &rules, &[])?)?;
+        let parent = find_directory(&conn, id, dir.to_str().unwrap())?.id;
+        let mut cap = Capture::open(&home.0, id, preview)?;
+        let mut files: Vec<_> = (0..=SEARCH_WINDOW)
+            .map(|n| StoredFile {
+                parent_id: Some(parent),
+                name: format!("z-{n:04}.log"),
+                bytes: Some(1 << 20),
+                modified: Some(i64::from(SEARCH_WINDOW + 1 - n)),
+                attrs: Some(32),
+            })
+            .collect();
+        // 同名同大小的两行分处两个写入批次，修改时间与写入顺序相反。
+        files[63].name = "A.log".into();
+        files[64].name = "a.log".into();
+        files[64].parent_id = None;
+        files.last_mut().unwrap().name = "late.log".into();
+        // 未知大小排在末尾。同名时直属文件保持写入顺序，子树还要比较原始大小写。
+        for name in ["a.bin", "A.bin"] {
+            files.push(StoredFile {
+                parent_id: Some(parent),
+                name: name.to_owned(),
+                bytes: None,
+                modified: None,
+                attrs: Some(32),
+            });
+        }
+        assert_eq!(cap.append_files(&files)?, SEARCH_WINDOW + 3);
+        cap.mark_files_complete(true);
+        cap.publish("complete", 3, |_| Ok(()))?;
+        let top = large_files(&conn, id, 2)?;
+        assert_eq!(top[0].path, r"C:\日志\A.log");
+        assert_eq!(top[1].path, r"C:\a.log");
+        let (count, leaf) = subtree_files_page(&conn, id, Path::new("C:/日志/"), 0, 1)?;
+        assert_eq!(count, SEARCH_WINDOW + 2);
+        assert_eq!(leaf[0].path.as_os_str(), dir.join("A.log").as_os_str());
+        for sort in [FileSort::SizeDesc, FileSort::SizeAsc] {
+            let (_, total, tail) = direct_files(&conn, id, Some(parent), sort, count - 1, 5)?;
+            assert_eq!((total, tail.len()), (count, 1));
+            assert_eq!(tail[0].path, dir.join("A.bin"));
+        }
+        let (_, tail) = subtree_files_page(&conn, id, dir, count - 1, 5)?;
+        assert_eq!(tail[0].path, dir.join("a.bin"));
+        let (count, all) = subtree_files_page(&conn, id, Path::new(scope), 1, 1)?;
+        assert_eq!(count, SEARCH_WINDOW + 3);
+        assert_eq!(all[0].path, dir.join("A.log"));
+        let (_, tail) = subtree_files_page(&conn, id, Path::new(scope), count - 1, 5)?;
+        assert_eq!(tail[0].path, dir.join("a.bin"));
+
+        let search = |term: &str, offset| -> Result<Vec<String>> {
+            let view = View {
+                modified_through: Some(5000),
+                sort: Sort::Largest,
+                search: term.to_owned(),
+                ..Default::default()
+            };
+            Ok(aged_files(&conn, id, &view, offset, 2, &rules)?
+                .into_iter()
+                .map(|r| r.file.name)
+                .collect())
+        };
+        assert_eq!(search(".LOG", 63)?, ["A.log", "a.log"]);
+        assert_eq!(search(r"日志\z-", 0)?, ["z-0000.log", "z-0001.log"]);
+        assert_eq!(search("late", 0)?, ["late.log"]);
+        assert!(search("%", 0)?.is_empty());
+        assert!(search("z_0000", 0)?.is_empty());
+        assert_eq!(search("日志", SEARCH_WINDOW - 1)?, ["late.log"]);
+        assert_eq!(
+            search(".log", SEARCH_WINDOW - 1)?,
+            [
+                format!("z-{:04}.log", SEARCH_WINDOW - 1),
+                "late.log".to_owned()
+            ]
+        );
+        // 旧版只含排行索引。还要能恢复不完整的临时视图，不能误读管理库。
+        let schema = files::bind(&conn, id)?;
+        conn.execute_batch(&format!(
+            "DROP VIEW temp.file;
+             DROP INDEX {schema}.file_aged;
+             DROP INDEX {schema}.file_parent_size;
+             CREATE INDEX {schema}.file_parent_size ON file(parent_id,bytes DESC);"
+        ))?;
+        assert_eq!(subtree_files(&conn, id, dir, 1)?.0, SEARCH_WINDOW + 2);
+        assert_eq!(search("LaTe", 0)?, ["late.log"]);
+        assert_eq!(search(".log", 63)?, ["A.log", "a.log"]);
+        Ok(())
     }
 
     #[test]
@@ -6712,6 +7009,10 @@ mod tests {
         });
         cap.append_files(&files).unwrap();
         cap.mark_files_complete(true);
+        // 真实大卷的文件批次足以提前完成全部目录工作，发布不得重复建索引或漏掉汇总。
+        for _ in 0..15 {
+            cap.prepare_directories().unwrap();
+        }
         let published = cap.publish("complete", 3, |_| Ok(())).unwrap();
         files::release(&conn).unwrap();
 
@@ -6757,7 +7058,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
-        let filter = cleanup::cleanup_filter().unwrap();
+        let filter = cleanup::cleanup_filter(false).unwrap();
         let plan: String = conn.query_row(
             &format!("EXPLAIN QUERY PLAN SELECT id,search,deletability,attrs FROM {schema}.directory
                        WHERE snapshot=?1 AND {filter}"),
@@ -6872,8 +7173,18 @@ mod tests {
             .query_row("SELECT count(*) FROM owner_snapshot", [], |r| r.get(0))
             .unwrap();
         assert_eq!(owner_rows, 0, "persisted software_summary should bypass prepare_owners");
+        let schema = files::bind(&conn, id).unwrap();
+        assert!(stored_owners(&conn, &schema).unwrap());
 
         prepare_owners(&conn, &info).unwrap();
+        let owner_delta = format!(
+            "SELECT count(*) FROM (
+                SELECT node,product,title FROM software_owner
+                EXCEPT SELECT n.node,k.product,k.title FROM {schema}.owner_node n
+                       JOIN {schema}.owner_key k ON n.owner=k.id
+            )"
+        );
+        assert_eq!(conn.query_row(&owner_delta, [], |r| r.get::<_, u32>(0)).unwrap(), 0);
         let mut live_purposes = HashMap::new();
         let live_groups = software_group_bytes(&conn, id, &mut live_purposes).unwrap();
         let mut live_counts: Vec<_> = live_groups

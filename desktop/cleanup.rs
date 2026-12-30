@@ -111,7 +111,6 @@ struct Category {
 #[derive(Default)]
 pub struct Report {
     pub volumes: Vec<Snapshot>,
-    filter: usize,
     hidden: Vec<(&'static str, Group)>,
     histories: Vec<i64>,
     retained_files: HashMap<String, Vec<(String, u64)>>,
@@ -388,21 +387,15 @@ impl Report {
                 .zip(extra)
                 .filter(|(_, group)| !group.rows.is_empty()),
         );
-        report.apply_filter(0);
+        report.apply_filter(None);
         report
     }
 
-    pub fn selected_volume(&self) -> Option<&Snapshot> {
-        self.volumes.get(self.filter.checked_sub(1)?)
-    }
-
-    fn apply_filter(&mut self, filter: usize) {
-        self.filter = filter;
-        let selected = self.selected_volume();
-        let scope = selected.map(|v| v.scope.clone());
-        self.explorer_history = selected.map_or(!self.histories.is_empty(), |v| {
-            self.histories.contains(&v.id)
-        });
+    pub fn apply_filter(&mut self, scope: Option<&str>) {
+        self.explorer_history = self
+            .volumes
+            .iter()
+            .any(|v| scope.is_none_or(|root| root == v.scope) && self.histories.contains(&v.id));
         self.files = FileList::default();
         self.open_group = None;
         self.expanded = None;
@@ -430,10 +423,7 @@ impl Report {
                 ..Default::default()
             };
             for (row, choice) in group.rows {
-                if scope
-                    .as_ref()
-                    .is_none_or(|root| in_scope(root, Path::new(&row.path)))
-                {
+                if scope.is_none_or(|root| in_scope(root, Path::new(&row.path))) {
                     shown.push_choice(row, choice);
                 } else {
                     hidden.rows.push((row, choice));
@@ -479,43 +469,6 @@ impl Report {
         self.bytes = self.breakdown.iter().map(|c| c.bytes).sum();
         self.breakdown.sort_by_key(|c| Reverse(c.bytes));
     }
-
-    pub fn volume_picker(&mut self, ui: &mut Ui<'_>, wide: bool) {
-        if self.volumes.len() > 1 {
-            let mut choices = vec![(0, format!("全部 {} 个盘", self.volumes.len()))];
-            choices.extend(
-                self.volumes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| (i + 1, format!("{} 盘", &v.scope[..1]))),
-            );
-            let mut filter = self.filter;
-            if ui.select(&mut filter, &choices).w(126).changed() {
-                self.apply_filter(filter);
-            }
-        } else {
-            ui.text(format!("{} 盘", &self.volumes[0].scope[..1]))
-                .muted();
-        }
-        if wide {
-            if let Some(v) = self
-                .selected_volume()
-                .or_else(|| (self.volumes.len() == 1).then(|| &self.volumes[0]))
-            {
-                ui.text(format!("快照 {}", date(Some(v.started as i64))))
-                    .text_sm()
-                    .muted();
-            } else {
-                let list = self
-                    .volumes
-                    .iter()
-                    .map(|v| format!("{} 盘  {}", &v.scope[..1], date(Some(v.started as i64))))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ui.text("各盘快照时间").text_sm().muted().tooltip(&list);
-            }
-        }
-    }
 }
 
 const COLORS: [u32; 9] = [
@@ -557,10 +510,13 @@ impl Category {
         let title = self.title;
         let capacity = total(self.bytes, self.missing, self.directories, unit);
         let p = Palette::of(&ui.theme());
-        ui.row().w_fill().gap(12).children(|ui| {
+        ui.row().w_fill().pr(20).gap(0).children(|ui| {
             let (clicked, hit) = ui
                 .row()
                 .w_fill()
+                .h(56)
+                .pl(20)
+                .pr(12)
                 .gap(8)
                 .rounded(6)
                 .hover(|s| s.bg(p.hover_bg))
@@ -599,13 +555,24 @@ impl Category {
 }
 
 impl Lens {
+    pub fn cleanup_missing_snapshot(&self) -> bool {
+        match (&self.browse.cleanup_filter, &self.analysis.cleanup) {
+            (Some(scope), Some(report)) => !report.volumes.iter().any(|v| v.scope == *scope),
+            _ => false,
+        }
+    }
+
     pub fn cleanup_scope(&self) -> &str {
+        if let Some(scope) = &self.browse.cleanup_filter {
+            return scope;
+        }
         let Some(report) = &self.analysis.cleanup else {
             return &self.scope;
         };
         report
-            .selected_volume()
-            .or_else(|| report.volumes.iter().find(|s| s.scope == self.scope))
+            .volumes
+            .iter()
+            .find(|s| s.scope == self.scope)
             .unwrap_or(&report.volumes[0])
             .scope
             .as_str()
@@ -627,6 +594,10 @@ impl Lens {
                         ui.text(self.pending_label);
                     }
                 });
+                return;
+            }
+            if self.cleanup_missing_snapshot() {
+                self.first_snapshot(ui);
                 return;
             }
             let Some(report) = &mut self.analysis.cleanup else {
@@ -670,6 +641,11 @@ impl Lens {
 }
 
 impl Report {
+    #[cfg(test)]
+    pub fn collapsed_count(&self) -> usize {
+        self.breakdown.iter().filter(|c| c.collapsed).count()
+    }
+
     #[cfg(test)]
     pub fn loading_files(&self) -> bool {
         self.files.query.is_some()
@@ -753,6 +729,32 @@ impl Report {
                         ))
                         .font_medium();
                         ui.spacer();
+                        if self.breakdown.len() > 1 {
+                            for (collapse, label, icon) in [
+                                (false, "全部展开", Icon::ChevronDown),
+                                (true, "全部收起", Icon::ChevronUp),
+                            ] {
+                                let disabled =
+                                    self.breakdown.iter().all(|c| c.collapsed == collapse);
+                                let button = ui
+                                    .button(label)
+                                    .small()
+                                    .ghost()
+                                    .icon(icon)
+                                    .disabled(disabled);
+                                let button = if w < 900. && picked.files > 0 {
+                                    button.icon_only()
+                                } else {
+                                    button
+                                };
+                                if button.tooltip(label).clicked() {
+                                    for category in &mut self.breakdown {
+                                        category.collapsed = collapse;
+                                    }
+                                    ui.request_repaint();
+                                }
+                            }
+                        }
                         let groups = &mut self.groups[..self.candidates];
                         if !groups.is_empty() && groups.iter().all(|(_, g)| g.available == 0) {
                             ui.text("没有可勾选的文件，请检查快照索引")
@@ -837,9 +839,7 @@ impl Report {
                 ui.key(self.breakdown[i].title, |ui| {
                     ui.column()
                         .w_fill()
-                        .px(20)
-                        .py(16)
-                        .gap(12)
+                        .gap(0)
                         .bg(p.toolbar)
                         .bordered()
                         .rounded(10)
@@ -848,7 +848,9 @@ impl Report {
                             let range = category.groups.clone();
                             category.header(ui, &mut self.groups[range.clone()], unit);
                             if !category.collapsed {
-                                self.tiles(ui, range, unit, size);
+                                ui.column().w_fill().px(20).pb(16).children(|ui| {
+                                    self.tiles(ui, range, unit, size);
+                                });
                             }
                         });
                 });
@@ -1373,12 +1375,12 @@ fn cleanup_multiple_volumes_keep_file_counts_and_selection_separate() {
     assert_eq!((report.count, report.bytes), (2, 100));
     report.groups[0].1.set(true);
     assert_eq!(report.picked_files(), (2, 100));
-    report.apply_filter(2);
+    report.apply_filter(Some(r"D:\"));
     assert_eq!((report.count, report.bytes), (1, 60));
     assert_eq!(report.picked_files(), (1, 60));
     assert_eq!(report.groups[0].1.rows[0].0.path, r"D:\Cache");
     report.groups[0].1.set(false);
-    report.apply_filter(0);
+    report.apply_filter(None);
     assert_eq!(report.picked_files(), (1, 40));
     let wrong = FileQuery {
         snapshot: (report.volumes[0].id, report.volumes[0].revision),

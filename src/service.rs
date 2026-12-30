@@ -1,6 +1,7 @@
 use crate::{
     db::{self, Db},
     everything::{BATCH, Batch, Everything, FIRST_BATCH},
+    growth::{Comparison, HistorySearch, SnapshotRef},
     model::*,
     rules::{self, ExplanationRulesPayload, Rules},
     settings::Store,
@@ -85,6 +86,7 @@ pub struct Service {
     catalog_init: Arc<Mutex<()>>,
     rules_cache: Arc<Mutex<Option<CachedRules>>>,
     cleanup_cache: Arc<Mutex<HashMap<i64, CachedCleanup>>>,
+    history: Arc<Mutex<HistorySearch>>,
     approved_data_dir: Arc<Mutex<Option<PathBuf>>>,
     log_lock: Arc<Mutex<()>>,
     emitter: Option<JobEmitter>,
@@ -110,8 +112,10 @@ impl Service {
         fixture: bool,
         emitter: Option<JobEmitter>,
     ) -> Result<Self> {
+        let db = Db::open(storage.data_dir.join("analysis"))?;
         Ok(Self {
-            db: Db::open(storage.data_dir.join("analysis"))?,
+            history: Arc::new(Mutex::new(HistorySearch::new(&db.home))),
+            db,
             sdk: if fixture {
                 Everything::disconnected()
             } else {
@@ -367,7 +371,26 @@ impl Service {
                                 Ok(())
                             });
                         }
-                        svc.db.refresh_search();
+                        let search_ready = svc.db.refresh_search();
+                        if !svc.fixture {
+                            // 已发布的快照独立可读。可选缓存失败时，下一次查询仍按原流程核验并重算。
+                            let start = Instant::now();
+                            if let Ok(peers) = svc.cleanup_volumes()
+                                && let Some(current) = peers.iter().find(|s| s.id == snapshot_id)
+                            {
+                                // 启动时软件清单异步加载，提前准备仅用已保存位置的报告，不能借用登记证据。
+                                let _ = svc.scan_cleanup_volume(current, &peers, true);
+                                let _ = svc.scan_cleanup_volume(current, &peers, false);
+                            }
+                            db::elapsed("cleanup_ready_us", start);
+                            let start = Instant::now();
+                            let _ = svc.prepare_history(scope, snapshot_id);
+                            db::elapsed("history_ready_us", start);
+                            // 首份快照没有历史对比可与搜索建索引重叠。限时等待，慢盘仍可走完整查询。
+                            let start = Instant::now();
+                            let _ = search_ready.recv_timeout(Duration::from_secs(1));
+                            db::elapsed("search_wait_us", start);
+                        }
                         result
                     }
                     Ok(info) => {
@@ -669,19 +692,10 @@ impl Service {
         cancel: &Arc<AtomicBool>,
         staged: &mut Option<db::Capture>,
     ) -> Result<()> {
-        let mut sizes = if let Some(capture) = staged.as_ref() {
-            capture.rollup_targets()?
-        } else {
-            self.db
-                .read(move |conn| db::rollup_targets(conn, snapshot))?
-        };
         let inline_rollup = !self.fixture && !folder_size && file_size;
-        if inline_rollup {
-            sizes.build_parent_links();
-        }
         db::phase("files_start");
         // 两个零容量通道限制在途页数。去重和汇总保持单线程页序，写库失败优先于预取错误。
-        let complete = std::thread::scope(|threads| -> Result<bool> {
+        let (complete, mut sizes) = std::thread::scope(|threads| -> Result<_> {
             let (pages, receive) = std::sync::mpsc::sync_channel(0);
             threads.spawn(move || {
                 let mut end = 0u32;
@@ -718,6 +732,15 @@ impl Service {
                     end = n;
                 }
             });
+            // 第一页文件查询和本地目录映射互不依赖。映射失败时接收端随作用域退出。
+            let mut sizes = if let Some(capture) = staged.as_ref() {
+                capture.rollup_targets()?
+            } else {
+                self.db.read(move |conn| db::rollup_targets(conn, snapshot))?
+            };
+            if inline_rollup {
+                sizes.build_parent_links();
+            }
             let (send, files) = std::sync::mpsc::sync_channel::<Vec<db::StoredFile>>(0);
             let staged = &mut *staged;
             let writer = threads.spawn(move || -> Result<()> {
@@ -731,6 +754,13 @@ impl Service {
                         })?;
                     }
                     db::elapsed("file_write_us", start);
+                    // 利用等待下一页文件的时间分批建目录索引。需要补算大小时仍等回填后统一建。
+                    if folder_size
+                        && !cancel.load(Ordering::Acquire)
+                        && let Some(capture) = staged.as_mut()
+                    {
+                        capture.prepare_directories()?;
+                    }
                 }
                 Ok(())
             });
@@ -739,7 +769,7 @@ impl Service {
             writer
                 .join()
                 .map_err(|_| Error::new("job_failed", "文件写入线程已退出"))??;
-            prepared
+            Ok((prepared?, sizes))
         })?;
         db::phase("files_written");
         if let Some(capture) = staged.as_mut() {
@@ -759,6 +789,32 @@ impl Service {
         }
         Ok(())
     }
+    fn prepare_history(&self, scope: String, id: i64) -> Result<()> {
+        let snapshots = self.db.read(move |c| db::snapshots(c, &scope))?;
+        let Some(new) = snapshots.iter().find(|s| s.id == id && s.current) else {
+            return Ok(());
+        };
+        // 每盘保留 2 到 8 份，只新增与本次快照有关的组合。最后一组留在内存中。
+        for old in snapshots.iter().rev().filter(|s| {
+            s.id < id && s.state == "complete" && s.volume_id == new.volume_id && s.source == new.source
+        }) {
+            // 某份历史文件失效不能阻止其他可用组合。
+            let _ = self.compare(
+                SnapshotRef { id: old.id, revision: old.revision },
+                SnapshotRef { id, revision: new.revision },
+                "",
+            );
+        }
+        Ok(())
+    }
+
+    pub fn compare(&self, before: SnapshotRef, after: SnapshotRef, search: &str) -> Result<Comparison> {
+        let mut history = lock_or_recover(&self.history);
+        let result = history.search(before, after, search)?;
+        history.persist(&self.db);
+        Ok(result)
+    }
+
     pub fn snapshots(&self, scope: String) -> Result<Vec<Snapshot>> {
         let mounted = volume_id(&scope);
         self.db
@@ -933,7 +989,7 @@ impl Service {
         // 每个卷使用独立读事务和附件，避免多盘超过 SQLite 附加库数量上限。
         let mut scans = Vec::new();
         for info in &snapshots {
-            let scan = self.scan_cleanup_volume(info, &snapshots)?;
+            let scan = self.scan_cleanup_volume(info, &snapshots, false)?;
             scans.push((info.clone(), scan));
         }
         Ok(scans)
@@ -943,48 +999,67 @@ impl Service {
         let snapshots = self.cleanup_volumes()?;
         let info = snapshots.iter().find(|s| s.id == snapshot_id)
             .ok_or_else(|| Error::new("snapshot_stale", "当前卷快照已失效，请重新扫描。"))?;
-        self.scan_cleanup_volume(info, &snapshots)
+        self.scan_cleanup_volume(info, &snapshots, false)
     }
 
-    fn scan_cleanup_volume(&self, info: &Snapshot, snapshots: &[Snapshot]) -> Result<db::CleanupScan> {
+    fn scan_cleanup_volume(
+        &self, info: &Snapshot, snapshots: &[Snapshot], roots_only: bool,
+    ) -> Result<db::CleanupScan> {
         let snapshot_id = info.id;
         let info = info.clone();
         let peers = snapshots.to_vec();
         let svc = self.clone();
-        self.db.read(move |conn| {
+        let (scan, pending) = self.db.read(move |conn| {
             let inputs = db::cleanup_inputs(conn, &info, &peers)?;
             let version = svc.preferences.version();
             // 重新扫描不能触发软件清单采集。旧快照沿用启动时已经加载的位置。
             let catalog = lock_or_recover(&svc.catalog).clone();
-            if let Some(cached) = lock_or_recover(&svc.cleanup_cache).get(&snapshot_id)
+            if !roots_only && let Some(cached) = lock_or_recover(&svc.cleanup_cache).get(&snapshot_id)
                 && cached.version == version
                 && Arc::ptr_eq(&cached.catalog, &catalog)
                 && cached.inputs == inputs
             {
-                return Ok(cached.scan.clone());
+                return Ok((cached.scan.clone(), None));
             }
-            let rules = match &inputs.roots {
-                Some(roots) if catalog.roots != *roots => svc.rules(&Arc::new(Catalog {
-                    roots: roots.clone(), ..Default::default()
-                }))?,
-                _ => svc.rules(&catalog)?,
+            let source = if roots_only || inputs.roots.as_ref().is_some_and(|r| *r != catalog.roots) {
+                Arc::new(Catalog { roots: inputs.roots.clone().unwrap_or_default(), ..Default::default() })
+            } else {
+                catalog.clone()
             };
-            let scan = db::cleanup_with_peers(conn, snapshot_id, &rules, &peers)?;
+            let custom = svc.preferences.custom_rules()?;
+            let infer = svc.preferences.settings()?.path_software_inference;
+            let key = inputs.key(&source, &custom, infer);
+            let (scan, pending) = if let Some((mut scan, hints)) = key.as_ref()
+                .and_then(|k| k.load::<(db::CleanupScan, HashSet<i64>)>(conn))
+                .filter(|(scan, _)| scan.cacheable())
+            {
+                scan.restore_observations(&hints, source.observed);
+                (scan, None)
+            } else {
+                let rules = Rules::with_custom(source, custom, infer)?;
+                let mut hints = HashSet::new();
+                let scan = db::cleanup_with_hints(conn, snapshot_id, &rules, &peers, &mut hints)?;
+                (scan, key.map(|k| (k, hints)))
+            };
             if svc.preferences.version() != version || !Arc::ptr_eq(&lock_or_recover(&svc.catalog), &catalog) {
                 return Err(Error::new("snapshot_stale", "规则或软件清单已更新，请重新扫描。"));
             }
             // 大报告仍完整返回，避免为缓存长期持有第二份文件明细。
-            let rows = scan.candidates.len() + scan.files.len() + scan.protected.len()
-                + scan.references.len() + scan.retained.len()
-                + scan.retained_files.values().map(Vec::len).sum::<usize>();
-            let mut cache = lock_or_recover(&svc.cleanup_cache);
-            if rows <= 20_000 {
-                cache.insert(snapshot_id, CachedCleanup { inputs, catalog, version, scan: scan.clone() });
-            } else {
-                cache.remove(&snapshot_id);
+            if !scan.cacheable() {
+                lock_or_recover(&svc.cleanup_cache).remove(&snapshot_id);
+                return Ok((scan, None));
             }
-            Ok(scan)
-        })
+            if !roots_only {
+                lock_or_recover(&svc.cleanup_cache).insert(snapshot_id, CachedCleanup {
+                    inputs, catalog, version, scan: scan.clone(),
+                });
+            }
+            Ok((scan, pending))
+        })?;
+        if let Some((key, hints)) = pending {
+            key.save(&self.db, &(&scan, hints));
+        }
+        Ok(scan)
     }
 
     pub fn storage_insights(&self, snapshot_id: i64) -> Result<crate::insights::StorageInsights> {
@@ -1627,6 +1702,7 @@ impl Service {
         drop(queue);
         self.db.call(work)?;
         lock_or_recover(&self.cleanup_cache).clear();
+        *lock_or_recover(&self.history) = HistorySearch::new(&self.db.home);
         Ok(())
     }
     fn log(&self, job: &Job) {
@@ -2179,6 +2255,25 @@ mod tests {
         assert_eq!(first.files.len(), 1);
         first.files.clear();
         assert_eq!(svc.cleanup_snapshots()?[0].1.files.len(), 1);
+        // 丢弃内存结果，校验损坏的磁盘报告会完整重算，并修复供后续启动使用的副本。
+        svc.cleanup_cache.lock().unwrap().clear();
+        svc.db.call(move |conn| {
+            assert_eq!(conn.execute("UPDATE snapshot_result SET data=X'00' WHERE first=?1", [id])?, 1);
+            Ok(())
+        })?;
+        assert_eq!(svc.cleanup_candidates(id)?.files.len(), 1);
+        svc.db.read(move |conn| {
+            let s = db::snapshot(conn, id)?;
+            let inputs = db::cleanup_inputs(conn, &s, std::slice::from_ref(&s))?;
+            let mut cat = Catalog { roots: inputs.roots.clone().unwrap(), ..Default::default() };
+            let read = |cat: &Catalog, infer| inputs.key(cat, &[], infer).unwrap()
+                .load::<(db::CleanupScan, HashSet<i64>)>(conn);
+            assert_eq!(read(&cat, true).unwrap().0.files.len(), 1);
+            assert!(read(&cat, false).is_none());
+            cat.observed = 1;
+            assert!(read(&cat, true).is_none());
+            Ok(())
+        })?;
         svc.preferences.save_settings(Default::default())?;
         assert_eq!(svc.cleanup_candidates(id)?.files.len(), 1);
         assert_eq!(svc.cleanup_cache.lock().unwrap()[&id].version, svc.preferences.version());
@@ -2191,6 +2286,50 @@ mod tests {
         svc.clear()?;
         assert!(svc.cleanup_snapshots()?.is_empty());
         assert!(svc.cleanup_cache.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_history_keeps_non_adjacent_pairs_and_drops_removed_inputs() -> Result<()> {
+        let home = TestDir::new("history-cache");
+        let svc = Service::new(home.0.clone(), home.0.join("missing.dll"), true)?;
+        let mut snapshots = Vec::new();
+        for size in [10, 40, 30] {
+            let info = svc.db.call(move |conn| {
+                let id = db::begin(conn, r"C:\", "test", true, false, None)?;
+                let rows = vec![NativeRow {
+                    path: r"C:\Data".into(), bytes: Some(size), attributes: None, modified: None,
+                }];
+                let rules = Rules::load(&Catalog::default())?;
+                db::insert(conn, id, db::prepare(r"C:\", rows, &rules, &[])?)?;
+                db::finish(conn, id, "complete")
+            })?;
+            svc.prepare_history(info.scope.clone(), info.id)?;
+            snapshots.push(info);
+        }
+        let at = |i: usize| SnapshotRef { id: snapshots[i].id, revision: snapshots[i].revision };
+        let count = || svc.db.read(|conn| Ok(conn.query_row(
+            "SELECT count(*) FROM snapshot_result WHERE first<>last", [], |r| r.get::<_, u32>(0),
+        )?));
+        assert_eq!(count()?, 3);
+        let reader = db::open_readonly(&svc.db.home)?;
+        reader.execute_batch("CREATE TEMP VIEW directory AS SELECT * FROM main.directory WHERE 0")?;
+        let mixed = crate::growth::compare(&reader, at(0), at(2))?;
+        assert_eq!(mixed.directory_growth[0].delta_bytes.as_deref(), Some("20"));
+        drop(reader);
+        let mut reopened = HistorySearch::new(&svc.db.home);
+        for (a, b, delta) in [(0, 2, "20"), (1, 2, "-10"), (0, 1, "30")] {
+            let hidden = reopened.search(at(a), at(b), "no-match")?;
+            assert!(hidden.directory_growth.is_empty() && hidden.directory_decline.is_empty());
+            let full = reopened.search(at(a), at(b), "data")?;
+            assert_eq!(full.directory_net_bytes.as_deref(), Some(delta));
+            let row = full.directory_growth.first().or(full.directory_decline.first()).unwrap();
+            assert_eq!(row.delta_bytes.as_deref(), Some(delta));
+        }
+        svc.remove_snapshot(at(1).id, at(1).revision)?;
+        assert_eq!(count()?, 1);
+        assert!(matches!(reopened.search(at(0), at(1), ""), Err(e) if e.code == "snapshot_missing"));
+        assert_eq!(reopened.search(at(0), at(2), "")?.directory_net_bytes.as_deref(), Some("20"));
         Ok(())
     }
 

@@ -420,17 +420,27 @@ pub(crate) fn bind(conn: &Connection, id: i64) -> Result<String> {
     let schema = attach(conn, id)?;
     if schema == "main" {
         if conn
-            .prepare_cached("SELECT 1 FROM sqlite_temp_master WHERE name='directory'")?
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_temp_master WHERE type='view'
+                 AND name IN ('directory','explanation','evidence_candidate','file')",
+            )?
             .exists([])?
         {
             conn.execute_batch(RESET)?;
         }
     } else {
-        let has_file_table = conn
-            .prepare(&format!(
-                "SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name='file'"
-            ))?
-            .exists([])?;
+        // 配对查询会替换目录视图。核验附件后，四个视图都指向当前卷才可复用。
+        if conn
+            .prepare_cached(
+                "SELECT COUNT(*)=4 FROM sqlite_temp_master WHERE type='view'
+                 AND name IN ('directory','explanation','evidence_candidate','file')
+                 AND sql='CREATE VIEW '||name||' AS SELECT * FROM '||?1||'.'||name",
+            )?
+            .query_row([&schema], |row| row.get(0))?
+        {
+            return Ok(schema);
+        }
+        let has_file_table = super::has_schema_table(conn, &schema, "file")?;
         let file_view = if has_file_table {
             format!("CREATE TEMP VIEW file AS SELECT * FROM {schema}.file;")
         } else {
@@ -457,6 +467,9 @@ pub(crate) fn pair(conn: &Connection, old: i64, new: i64) -> Result<()> {
             CREATE TEMP VIEW directory AS SELECT * FROM {left}.directory WHERE snapshot={old}
              UNION ALL SELECT * FROM {right}.directory WHERE snapshot={new}"
         ))?;
+    } else {
+        // 两份旧快照都在管理库时，命中持久化结果会跳过逐份绑定，不能沿用上次的独立快照视图。
+        conn.execute_batch(RESET)?;
     }
     Ok(())
 }

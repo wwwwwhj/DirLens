@@ -341,8 +341,14 @@ pub fn scan(db: &Db, id: i64, minimum: u64, progress: &Progress) -> Result<Optio
     } else {
         ""
     };
+    // 全部非空文件需要读取文件名，独立库按父目录索引逐行回表比顺序读取更慢。
+    let scan = if large.is_empty() && schema != "main" {
+        "NOT INDEXED"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT f.bytes,f.name,d.native,f.parent_id FROM {schema}.file f
+        "SELECT f.bytes,f.name,d.native,f.parent_id FROM {schema}.file f {scan}
          LEFT JOIN {schema}.directory d ON d.snapshot=f.snapshot AND d.id=f.parent_id
          WHERE f.snapshot=?1 AND f.bytes>=?2 {large} AND f.bytes IN (
              SELECT f.bytes FROM {schema}.file f WHERE f.snapshot=?1 AND f.bytes>=?2 {large}

@@ -287,12 +287,14 @@ impl<'a> Resolver<'a> {
         {
             return Ok(Some("采集时安装登记"));
         }
-        for [key, expr, field] in &check.keys {
-            let pattern = (!expr.is_empty())
-                .then(|| directory_pattern(expr))
-                .transpose()?;
-            if self.collecting && software::cleanup::has_value(key, pattern.as_ref(), field) {
-                return Ok(Some("登记字段存在"));
+        if self.collecting {
+            for [key, expr, field] in &check.keys {
+                let pattern = (!expr.is_empty())
+                    .then(|| directory_pattern(expr))
+                    .transpose()?;
+                if software::cleanup::has_value(key, pattern.as_ref(), field) {
+                    return Ok(Some("登记字段存在"));
+                }
             }
         }
         // 部分检测项仅依赖目录或文件。它们只证明布局吻合，不能证明软件已安装。
@@ -533,10 +535,6 @@ impl<'a> Resolver<'a> {
                 }
                 continue;
             }
-            if !self.patterns.contains_key(part) {
-                self.patterns.insert(part.clone(), directory_pattern(part)?);
-            }
-            let expression = &self.patterns[part];
             let mut found = Vec::new();
             for path in paths {
                 let search = path.to_string_lossy().to_lowercase();
@@ -560,7 +558,16 @@ impl<'a> Resolver<'a> {
                     }
                     self.children.insert(path.clone(), names);
                 }
-                for name in &self.children[&path] {
+                let names = &self.children[&path];
+                // 多数内置位置不在当前快照中，没有子目录就不必编译表达式。
+                if names.is_empty() {
+                    continue;
+                }
+                if !self.patterns.contains_key(part) {
+                    self.patterns.insert(part.clone(), directory_pattern(part)?);
+                }
+                let expression = &self.patterns[part];
+                for name in names {
                     if valid_path_segment(name)
                         && expression.is_match(name) != part.starts_with('!')
                     {
@@ -1036,6 +1043,7 @@ pub(super) fn targets(
     resolve_roots(&mut resolver, os, &mut roots, None)?;
     let mut targets = Targets::new();
     let mut states = HashMap::new();
+    let mut shared = HashMap::new();
     let keys = roots.keys().cloned().collect::<Vec<_>>();
     let mut dirs = lookup.directories(&keys)?;
     if roots.contains_key(&info.scope.to_lowercase()) {
@@ -1082,6 +1090,13 @@ pub(super) fn targets(
             if protected && !rule.snapshot {
                 continue;
             }
+            // 同一规则可展开到多个目录；带文件名单或伴随组件的证据只属于当前目录。
+            if exact.is_none()
+                && let Some(filter) = shared.get(&index)
+            {
+                filters.push(Rc::clone(filter));
+                continue;
+            }
             let mut filter = Filter::new(rule)?;
             filter.exact = exact;
             if !rule.companion.is_empty() {
@@ -1108,7 +1123,11 @@ pub(super) fn targets(
                 // 检测失败时仍保留限制，避免整目录候选绕过检查。
                 filter.evidence = states[&rule.check].map(str::to_owned);
             }
-            filters.push(Rc::new(filter));
+            let filter = Rc::new(filter);
+            if filter.exact.is_none() {
+                shared.insert(index, Rc::clone(&filter));
+            }
+            filters.push(filter);
         }
         if filters.is_empty() {
             continue;

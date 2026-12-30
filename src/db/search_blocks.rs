@@ -12,21 +12,22 @@ use std::{
 const BLOCK_BYTES: usize = 19_500;
 
 pub(super) struct Worker {
-    tx: Option<mpsc::SyncSender<()>>,
+    tx: Option<mpsc::SyncSender<mpsc::Sender<()>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     pub(super) fn start(path: PathBuf) -> Arc<Self> {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel::<mpsc::Sender<()>>(1);
         let thread = std::thread::Builder::new()
             .name("directory-search-index".into())
             .spawn(move || {
-                while rx.recv().is_ok() {
+                while let Ok(done) = rx.recv() {
                     // 索引是可重建的。失败时仍能用原 SQL 查询已发布的快照。
                     if let Err(error) = refresh(&path) {
                         eprintln!("目录搜索索引暂不可用，继续使用原查询 ({:?})", error.code);
                     }
+                    let _ = done.send(());
                 }
             })
             .ok();
@@ -36,11 +37,13 @@ impl Worker {
         })
     }
 
-    pub(super) fn request(&self) {
+    pub(super) fn request(&self) -> mpsc::Receiver<()> {
+        let (done, ready) = mpsc::channel();
         // 连续发布只需保留一次通知，每次都从库中读取最新代次。
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(());
+            let _ = tx.try_send(done);
         }
+        ready
     }
 }
 

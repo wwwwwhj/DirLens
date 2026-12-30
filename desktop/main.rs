@@ -450,9 +450,12 @@ impl Lens {
                     report.accept_files(query, result);
                 }
             }
-            Event::Cleanup(Ok(report)) => {
+            Event::Cleanup(Ok(mut report)) => {
                 self.pending = false;
                 self.analysis.cleanup_error = None;
+                if let (Some(scan), Some(scope)) = (&mut report, &self.browse.cleanup_filter) {
+                    scan.apply_filter(Some(scope));
+                }
                 self.analysis.cleanup = report;
             }
             Event::Cleanup(Err(e)) => {
