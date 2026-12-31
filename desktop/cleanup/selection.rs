@@ -79,8 +79,8 @@ pub(super) struct Choice {
     pub total: Totals,
     pub picked: Totals,
     // 全选覆盖未加载的文件，只记录与默认状态不同的路径。
-    all: bool,
-    exceptions: HashSet<String>,
+    pub(super) all: bool,
+    pub(super) exceptions: HashSet<String>,
 }
 
 impl Choice {

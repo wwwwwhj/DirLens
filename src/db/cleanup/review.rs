@@ -271,7 +271,7 @@ const RULES: &[(&str, &str, Filter)] = &[
 
 pub(super) fn excluded(at: &Attribution) -> bool {
     at.classification.system_scope == SystemScope::SystemCore
-        || at.classification.deletability == Deletability::DoNotDelete
+        || matches!(at.classification.deletability, Deletability::DoNotDelete | Deletability::OfficialToolOnly)
         || !at.conflicts.is_empty()
         || at.evidence.iter().any(|e| e.kind == "custom_rule")
 }
@@ -363,7 +363,7 @@ impl<'a> ScanPaths<'a> {
     }
 
     // 哈希只用于缩小范围。完整路径与快照编号仍须相等，重名目录按节点编号升序返回。
-    fn ids(&self, search: &str) -> Result<Vec<i64>> {
+    pub(super) fn ids(&self, search: &str) -> Result<Vec<i64>> {
         let id = self.snapshot.id;
         if let Some(index) = &self.legacy {
             let key = path_hash(search);
@@ -612,13 +612,13 @@ pub(super) fn scan(
             } else {
                 std::borrow::Cow::Owned(name.to_lowercase())
             };
-            let attributes = row.get(3)?;
+            let attributes: Option<u32> = row.get(3)?;
             if bundled.is_some_and(|entries| entries.iter().any(|t| !t.permits(&lower, age_ms))) {
                 continue;
             }
             if protected {
                 if let Some(entries) = supplemental {
-                    retained.add(entries, &lower, name, age_ms, row.get(1)?, || {
+                    let _ = retained.match_file(entries, &lower, name, age_ms, row.get(1)?, || {
                         let path = parent.join(name);
                         personal_clue(&rules.explain_file(&path, attributes), &path, rules)
                     });
@@ -634,12 +634,13 @@ pub(super) fn scan(
                 bundled.and_then(|entries| entries.iter().find_map(|t| t.label(&lower, age_ms)))
             {
                 label
+            } else if let Some(entries) = supplemental
+                && let Some(label) = retained.match_file(entries, &lower, name, age_ms, row.get(1)?, || {
+                    !excluded(&rules.explain_file(&parent.join(name), attributes))
+                })
+            {
+                label
             } else {
-                if let Some(entries) = supplemental {
-                    retained.add(entries, &lower, name, age_ms, row.get(1)?, || {
-                        !excluded(&rules.explain_file(&parent.join(name), attributes))
-                    });
-                }
                 continue;
             };
             let path = parent.join(name);
@@ -647,17 +648,12 @@ pub(super) fn scan(
             if excluded(&attribution) {
                 continue;
             }
-            if report.files.len() >= 20_000 {
-                return Err(Error::new(
-                    "limits",
-                    "单组核对文件超过 2 万个，未生成完整报告。",
-                ));
-            }
             let c = &mut attribution.classification;
             c.summary = label;
-            c.deletability = Deletability::Unknown;
-            c.impact = "可能影响应用运行、问题排查或个人数据。请保留原文件。".into();
-            c.precondition = Some("仅按文件名和快照元数据匹配，不计入候选目录。".into());
+            c.deletability = Deletability::ConditionalDelete;
+            c.impact = "移入回收站后，应用将无法从原路径使用该文件。".into();
+            c.precondition = Some("只处理勾选的命中文件，不包含同目录的其他文件。".into());
+            attribution.strategy = Strategy::ManualReview;
             report.files.push(FileEntry {
                 name: name.to_owned(),
                 path: path.to_string_lossy().into_owned(),

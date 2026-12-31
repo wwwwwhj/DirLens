@@ -1,19 +1,36 @@
-//! 补充规则只生成保留项。动态映射仅来自编译时内置表，脚本不参与运行时扫描。
+//! 补充规则区分明确的文件命中与保留线索。动态映射仅来自编译时内置表，脚本不参与运行时扫描。
 use super::{CleanupScan, Connection, HashMap, HashSet, Path, Rules, review, under_link};
 use crate::{db, model::*, ownership, software};
 use regex::{Regex, RegexBuilder};
 use rusqlite::params;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::OnceLock};
+pub(super) mod diskacc;
 mod settings;
 
 #[derive(Deserialize)]
 struct Table {
-    selectors: HashMap<String, Selector>,
     products: HashMap<String, Product>,
-    checks: HashMap<String, SoftwareCheck>,
     #[serde(deserialize_with = "by_location")]
     rules: Vec<Rule>,
+}
+
+// 实时清理复用位置映射和检测条件，无需把旧快照的整张扩展规则表常驻内存。
+#[derive(Deserialize)]
+struct Lookups {
+    selectors: HashMap<String, Selector>,
+    checks: HashMap<String, SoftwareCheck>,
+}
+
+fn lookups() -> Result<&'static Lookups> {
+    static LOOKUPS: OnceLock<Result<Lookups>> = OnceLock::new();
+    LOOKUPS
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../../../rules/cleanup/retention.json"))
+                .map_err(|e| Error::new("rules", e.to_string()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 #[derive(Deserialize)]
 struct SoftwareCheck {
@@ -54,6 +71,7 @@ struct Rule {
     optional: bool,
     shallow: bool,
     older: Option<Older>,
+    platform_versions: bool,
     registered: Vec<String>,
     version_guard: Vec<String>,
     companion: String,
@@ -224,9 +242,33 @@ impl Filter {
     }
 }
 
+type Probe<'a> = dyn Fn(&Path, &Filter) -> Result<bool> + 'a;
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Stored(&'a review::ScanPaths<'a>),
+    Live(&'a diskacc::stream::Directories),
+}
+
+impl<'a> Source<'a> {
+    fn stored(self) -> Result<&'a review::ScanPaths<'a>> {
+        match self {
+            Self::Stored(lookup) => Ok(lookup),
+            Self::Live(_) => Err(Error::new("rules", "刷新规则需要完整快照，无法直接匹配")),
+        }
+    }
+
+    fn id(self, key: &str) -> Result<Option<i64>> {
+        match self {
+            Self::Stored(lookup) => Ok(lookup.ids(key)?.first().copied()),
+            Self::Live(dirs) => Ok(dirs.find(key).map(|i| i as i64)),
+        }
+    }
+}
+
 struct Resolver<'a> {
-    lookup: &'a review::ScanPaths<'a>,
-    conn: &'a Connection,
+    probe: Option<&'a Probe<'a>>,
+    source: Source<'a>,
     snapshot: &'a Snapshot,
     rules: &'a Rules,
     collecting: bool,
@@ -244,10 +286,26 @@ impl<'a> Resolver<'a> {
         links: &'a HashSet<String>,
         special: u32,
     ) -> Self {
+        Self::from_source(
+            Source::Stored(lookup),
+            lookup.snapshot,
+            rules,
+            links,
+            special,
+        )
+    }
+
+    fn from_source(
+        source: Source<'a>,
+        snapshot: &'a Snapshot,
+        rules: &'a Rules,
+        links: &'a HashSet<String>,
+        special: u32,
+    ) -> Self {
         Self {
-            lookup,
-            conn: lookup.conn,
-            snapshot: lookup.snapshot,
+            source,
+            probe: None,
+            snapshot,
             rules,
             links,
             special,
@@ -275,7 +333,7 @@ impl<'a> Resolver<'a> {
             "residue" if self.collecting => return Ok(Some("登记变化")),
             _ => {}
         }
-        let Some(check) = table()?.checks.get(key) else {
+        let Some(check) = lookups()?.checks.get(key) else {
             return Ok(None);
         };
         let catalog = self.rules.scan_catalog();
@@ -304,7 +362,22 @@ impl<'a> Resolver<'a> {
                 if under_link(&search, self.links) {
                     continue;
                 }
-                let mut dirs = self.conn.prepare_cached(
+                if let Source::Live(dirs) = self.source {
+                    if !dirs.allowed(&search, self.special) {
+                        continue;
+                    }
+                    if probe.mask.is_empty() {
+                        return Ok(Some("目录检测通过"));
+                    }
+                    if let Some(matches) = self.probe
+                        && matches(&path, &Filter::new(probe)?)?
+                    {
+                        return Ok(Some("文件检测通过"));
+                    }
+                    continue;
+                }
+                let conn = self.source.stored()?.conn;
+                let mut dirs = conn.prepare_cached(
                     "SELECT id FROM directory WHERE snapshot=?1 AND search=?2
                      AND substr(search,-16)=substr(?2,-16) AND attrs & ?3=0 LIMIT 1",
                 )?;
@@ -316,7 +389,7 @@ impl<'a> Resolver<'a> {
                     return Ok(Some("目录检测通过"));
                 }
                 let filter = Filter::new(probe)?;
-                let mut files = self.conn.prepare_cached(
+                let mut files = conn.prepare_cached(
                     "SELECT name FROM file WHERE snapshot=?1 AND parent_id=?2 AND attrs & ?3=0",
                 )?;
                 let mut hits = files.query(params![
@@ -343,7 +416,7 @@ impl<'a> Resolver<'a> {
         let info = self.snapshot;
         let catalog = self.rules.scan_catalog();
         let mut paths = Vec::new();
-        if let Some(s) = table()?.selectors.get(key) {
+        if let Some(s) = lookups()?.selectors.get(key) {
             if !self.collecting
                 || level > 8
                 || catalog.observed == 0
@@ -414,7 +487,7 @@ impl<'a> Resolver<'a> {
         if component {
             paths.retain(|p| p.to_str().is_some_and(valid_path_segment));
         } else {
-            let dump = table()?
+            let dump = lookups()?
                 .selectors
                 .get(key)
                 .is_some_and(|s| s.kind == "reg" && s.args[1] == "DumpFile");
@@ -442,7 +515,7 @@ impl<'a> Resolver<'a> {
         if under_link(&path.to_string_lossy().to_lowercase(), self.links) {
             return Ok(false);
         }
-        let mut query = self.conn.prepare_cached(
+        let mut query = self.source.stored()?.conn.prepare_cached(
             "SELECT 1 FROM directory d JOIN file f ON f.snapshot=d.snapshot AND f.parent_id=d.id
              WHERE d.snapshot=?1 AND d.search=?2 AND substr(d.search,-16)=substr(?2,-16)
              AND f.name=?3 COLLATE NOCASE LIMIT 1",
@@ -517,7 +590,7 @@ impl<'a> Resolver<'a> {
                 break;
             }
             if matches!(part.as_str(), "@username" | "@profile_file")
-                || table()?.selectors.contains_key(part)
+                || lookups()?.selectors.contains_key(part)
             {
                 let names = self.base(part, level + 1, true)?;
                 paths = paths
@@ -543,15 +616,17 @@ impl<'a> Resolver<'a> {
                 }
                 if !self.children.contains_key(&path) {
                     let mut names = Vec::new();
-                    if path.parent().is_none() {
-                        let mut stmt = self.conn.prepare_cached(
+                    if let Source::Live(dirs) = self.source {
+                        names = dirs.children(&search);
+                    } else if path.parent().is_none() {
+                        let mut stmt = self.source.stored()?.conn.prepare_cached(
                             "SELECT name FROM directory WHERE snapshot=?1 AND parent_id IS NULL AND search=?2||lower(name)")?;
                         let mut rows = stmt.query(params![self.snapshot.id, search])?;
                         while let Some(row) = rows.next()? {
                             names.push(row.get(0)?);
                         }
                     } else {
-                        self.lookup.each_child(&search, |name| {
+                        self.source.stored()?.each_child(&search, |name| {
                             names.push(name);
                             Ok(())
                         })?;
@@ -688,6 +763,12 @@ type Bindings = BTreeMap<String, Vec<(usize, Option<HashSet<String>>)>>;
 #[derive(Default, serde::Serialize, Deserialize)]
 struct Evidence {
     os: Option<String>,
+    #[serde(default)]
+    edge_core: Option<PathBuf>,
+    #[serde(default)]
+    wechat_install: Option<(PathBuf, String)>,
+    #[serde(default)]
+    chat: BTreeMap<String, PathBuf>,
     history: bool,
     bindings: Bindings,
     checks: HashMap<String, String>,
@@ -738,7 +819,7 @@ fn resolve_roots(
 ) -> Result<()> {
     let (info, rules) = (resolver.snapshot, resolver.rules);
     let missing = if resolver.collecting {
-        missing_products(resolver.conn, info, rules)?
+        missing_products(resolver.source.stored()?.conn, info, rules)?
     } else {
         HashSet::new()
     };
@@ -800,7 +881,11 @@ fn bind_rule(
         }
         paths = resolver.older(paths, spec)?;
     }
-    if table()?.selectors.get(&rule.base).is_some_and(|s| s.exact) {
+    if lookups()?
+        .selectors
+        .get(&rule.base)
+        .is_some_and(|s| s.exact)
+    {
         // 数据库只证明具体文件名。禁止把同目录下同后缀的其他文件一并纳入。
         let mut grouped = HashMap::<String, HashSet<String>>::new();
         for path in paths {
@@ -831,15 +916,20 @@ fn bind_rule(
     Ok(())
 }
 
+#[cfg(test)]
 fn indexed_bindings(resolver: &mut Resolver<'_>, mut roots: Bindings) -> Result<Bindings> {
-    let (info, conn, special) = (resolver.snapshot, resolver.conn, resolver.special);
+    let (info, conn, special) = (
+        resolver.snapshot,
+        resolver.source.stored()?.conn,
+        resolver.special,
+    );
     let mut bindings = Bindings::new();
     let table = table()?;
     let keys = roots.keys().cloned().collect::<Vec<_>>();
     let mut files = conn.prepare_cached(
         "SELECT name FROM file WHERE snapshot=?1 AND parent_id IS ?2 AND attrs & ?3=0 AND bytes>0",
     )?;
-    let mut dirs = resolver.lookup.directories(&keys)?;
+    let mut dirs = resolver.source.stored()?.directories(&keys)?;
     if roots.contains_key(&info.scope.to_lowercase()) {
         dirs.push(volume(info, resolver.rules));
     }
@@ -893,22 +983,23 @@ fn indexed_bindings(resolver: &mut Resolver<'_>, mut roots: Bindings) -> Result<
     Ok(bindings)
 }
 
-fn special_paths(conn: &Connection, id: i64) -> Result<HashSet<String>> {
+fn special_paths(conn: &Connection, id: i64, mask: u32) -> Result<HashSet<String>> {
     db::files::bind(conn, id)?;
     Ok(conn
         .prepare("SELECT search FROM directory WHERE snapshot=?1 AND attrs & ?2<>0")?
-        .query_map(params![id, super::SPECIAL], |r| r.get(0))?
+        .query_map(params![id, mask], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
+#[cfg(test)]
 fn linked_bindings(
     resolver: &Resolver<'_>,
     peer: &Snapshot,
     approved: &[usize],
     os: Option<&str>,
 ) -> Result<Bindings> {
-    let (conn, rules, table) = (resolver.conn, resolver.rules, table()?);
-    let links = special_paths(conn, peer.id)?;
+    let (conn, rules, table) = (resolver.source.stored()?.conn, resolver.rules, table()?);
+    let links = special_paths(conn, peer.id, super::SPECIAL)?;
     let lookup = review::ScanPaths::new(conn, peer)?;
     let mut target = Resolver::new(&lookup, rules, &links, super::SPECIAL);
     target.roots = resolver.roots.clone();
@@ -920,74 +1011,6 @@ fn linked_bindings(
         }
     }
     indexed_bindings(&mut target, roots)
-}
-
-pub(crate) fn capture_cleanup_evidence(
-    conn: &Connection,
-    info: &Snapshot,
-    rules: &Rules,
-    peers: &[Snapshot],
-) -> Result<()> {
-    info.require_current()?;
-    if !db::has_files(conn, info.id)? || rules.scan_catalog().observed == 0 {
-        return Ok(());
-    }
-    let links = special_paths(conn, info.id)?;
-    let lookup = review::ScanPaths::new(conn, info)?;
-    let mut resolver = Resolver::new(&lookup, rules, &links, super::SPECIAL);
-    resolver.collecting = true;
-    let mut data = Evidence {
-        os: software::cleanup::windows_version().map(str::to_owned),
-        history: rules
-            .scan_root("UserProfile")
-            .is_some_and(|p| in_scope(&info.scope, p))
-            && software::cleanup::search_history_present(),
-        ..Default::default()
-    };
-    let mut roots = Bindings::new();
-    let mut approved = Vec::new();
-    resolve_roots(
-        &mut resolver,
-        data.os.as_deref(),
-        &mut roots,
-        Some(&mut approved),
-    )?;
-    data.bindings = indexed_bindings(&mut resolver, roots)?;
-    let table = table()?;
-    for key in table.checks.keys().map(String::as_str).chain([
-        "windowsUpdate",
-        "DoSvc",
-        "camsvc",
-        "residue",
-    ]) {
-        if let Some(found) = resolver.check(key)? {
-            data.checks.insert(key.into(), found.into());
-        }
-    }
-    // 目标卷只重放本次已通过状态检查的位置。未采集的设置和其他卷的实文件都不补读。
-    resolver
-        .roots
-        .retain(|(key, component), _| *component || key.starts_with('@') || key == "Duba");
-    for peer in peers
-        .iter()
-        .filter(|s| s.id != info.id && s.require_current().is_ok())
-    {
-        db::files::release(conn)?;
-        if !db::has_files(conn, peer.id)? {
-            continue;
-        }
-        let bindings = linked_bindings(&resolver, peer, &approved, data.os.as_deref())?;
-        if !bindings.is_empty() {
-            data.linked.push(LinkedVolume {
-                id: peer.id,
-                revision: peer.revision,
-                volume_id: peer.volume_id.clone(),
-                bindings,
-            });
-        }
-    }
-    db::write_main_cache(conn, info, cache_key(), info.revision, &data);
-    Ok(())
 }
 
 pub(super) fn targets(
@@ -1032,7 +1055,7 @@ pub(super) fn targets(
         }
         // 跨盘的软件检测只提供正向安装证据，不继承卸载、更新和服务状态。
         for (key, state) in other.checks {
-            if table()?.checks.contains_key(&key) {
+            if lookups()?.checks.contains_key(&key) {
                 data.checks.entry(key).or_insert(state);
             }
         }
@@ -1073,7 +1096,10 @@ pub(super) fn targets(
             if !applicable(rule, os, &info.scope)
                 || (exact.is_none()
                     && (!rule.manifests.is_empty()
-                        || table.selectors.get(&rule.base).is_some_and(|s| s.exact)))
+                        || lookups()?
+                            .selectors
+                            .get(&rule.base)
+                            .is_some_and(|s| s.exact)))
             {
                 continue;
             }
@@ -1236,7 +1262,7 @@ impl Matches {
         Ok(())
     }
 
-    pub(super) fn add(
+    pub(super) fn match_file(
         &mut self,
         filters: &[Rc<Filter>],
         name: &str,
@@ -1244,7 +1270,7 @@ impl Matches {
         age: Option<u64>,
         bytes: u64,
         permitted: impl FnOnce() -> bool,
-    ) {
+    ) -> Option<String> {
         // 推断路径的证据较弱，不可以通过另一条规则重新纳入已明确排除的文件。
         let mut matches = filters
             .iter()
@@ -1264,10 +1290,22 @@ impl Matches {
             })
             .peekable();
         if matches.peek().is_none() || !permitted() {
-            return;
+            return None;
         }
         for filter in matches {
             let rule = filter.rule;
+            // 仅位置、下载记录和推断线索不能把整个目录变成可清理文件。
+            if !self.protected
+                && !rule.snapshot
+                && !rule.optional
+                && !rule.archive
+                && rule.hint.is_empty()
+                && rule.residue.is_empty()
+                && filter.exact.is_none()
+                && (filter.regular.is_some() || !matches!(rule.mask.as_str(), "*" | "*.*" | ""))
+            {
+                return Some(format!("命中内置文件规则（{}）", rule.mask));
+            }
             let reason = if !rule.residue.is_empty() {
                 "登记变化"
             } else if let Some(evidence) = filter.evidence.as_deref() {
@@ -1285,6 +1323,7 @@ impl Matches {
         }
         self.files.push((original.to_owned(), bytes));
         self.bytes = self.bytes.saturating_add(bytes);
+        None
     }
 
     pub(super) fn finish(mut self, mut dir: Directory, report: &mut CleanupScan) {
@@ -1318,10 +1357,11 @@ impl Matches {
 #[test]
 fn cleanup_all_bundled_matchers_compile() {
     let table = table().unwrap();
+    let lookup = lookups().unwrap();
     let mut masks_seen = HashSet::new();
     let mut segments = HashSet::new();
     let mut names = HashSet::new();
-    for check in table.checks.values() {
+    for check in lookup.checks.values() {
         for [_, pattern, _] in &check.keys {
             if !pattern.is_empty() {
                 segments.insert(pattern);
@@ -1329,7 +1369,7 @@ fn cleanup_all_bundled_matchers_compile() {
         }
     }
     for rule in table.rules.iter().filter(|r| !r.follow.is_empty()) {
-        assert!(table.selectors.get(&rule.base).is_some_and(|s| s.exact));
+        assert!(lookup.selectors.get(&rule.base).is_some_and(|s| s.exact));
         assert!(
             rule.follow
                 .iter()
@@ -1340,7 +1380,7 @@ fn cleanup_all_bundled_matchers_compile() {
         .rules
         .iter()
         .flat_map(|r| std::iter::once(r).chain(&r.follow))
-        .chain(table.checks.values().flat_map(|c| &c.probes))
+        .chain(lookup.checks.values().flat_map(|c| &c.probes))
     {
         for mask in [&r.mask, &r.exclude] {
             if !mask.is_empty() && masks_seen.insert(mask) {
@@ -1351,13 +1391,13 @@ fn cleanup_all_bundled_matchers_compile() {
             directory_pattern(&r.regular).unwrap();
         }
         segments.extend(&r.parts);
-        assert!(!r.base.starts_with('@') || table.selectors.contains_key(&r.base));
+        assert!(!r.base.starts_with('@') || lookup.selectors.contains_key(&r.base));
         assert!(r.residue.is_empty() || table.products.contains_key(&r.residue));
         assert!(
             matches!(
                 r.check.as_str(),
                 "" | "windowsUpdate" | "DoSvc" | "camsvc" | "residue"
-            ) || table.checks.contains_key(&r.check)
+            ) || lookup.checks.contains_key(&r.check)
         );
     }
     for product in table.products.values() {
@@ -1367,7 +1407,7 @@ fn cleanup_all_bundled_matchers_compile() {
             }
         }
     }
-    for s in table.selectors.values() {
+    for s in lookup.selectors.values() {
         segments.extend(&s.file);
         if s.kind == "reg" {
             segments.insert(&s.args[2]);
@@ -1400,7 +1440,7 @@ fn cleanup_all_bundled_matchers_compile() {
 }
 
 #[test]
-fn cleanup_snapshot_clues_are_scoped_and_never_promote_downloads() {
+fn cleanup_downloads_require_confirmation_and_exclude_shortcut_clues() {
     let downloads = r"C:\Profile\Downloads";
     let sibling = r"C:\Profile\Downloads\project";
     let shortcut = r"C:\Profile\Desktop";
@@ -1460,22 +1500,15 @@ fn cleanup_snapshot_clues_are_scoped_and_never_promote_downloads() {
     let rules = Rules::load(&catalog).unwrap();
     let scan = super::cleanup_candidates(&conn, id, &rules).unwrap();
     assert!(scan.candidates.is_empty() && scan.candidate_files.is_empty());
+    assert!(scan.retained.is_empty() && scan.retained_files.is_empty());
+    assert!(scan.files.iter().any(|f| f.name == "package.msi"));
     assert!(
-        scan.retained
+        scan.files
             .iter()
-            .all(|d| d.attribution.classification.deletability == Deletability::DoNotDelete)
+            .all(|f| CleanupScan::recommendation(f) == Some(false)
+                && !matches!(f.name.as_str(), "note.txt" | "unknown.exe" | "Project.ZIP"))
     );
-    assert_eq!(
-        scan.retained_files.get(downloads),
-        Some(&vec![
-            ("package.msi".into(), 7 * mb as u64),
-            ("Project.ZIP".into(), 100)
-        ])
-    );
-    assert_eq!(
-        scan.retained_files.get(shortcut),
-        Some(&vec![("聚划算.lnk".into(), 100)])
-    );
+    assert!(!scan.files.iter().any(|f| f.name.ends_with(".lnk")));
     let root = table()
         .unwrap()
         .rules
@@ -1529,7 +1562,8 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         .iter()
         .position(|r| {
             r.follow.iter().any(|f| f.archive)
-                && table
+                && lookups()
+                    .unwrap()
                     .selectors
                     .get(&r.base)
                     .is_some_and(|s| s.exact && s.file == ["Profiles", "TaskDb.dat"])
@@ -1544,7 +1578,7 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         vec![(index, Some(HashSet::from(["build.zip".into()])))],
     );
     db::write_main_cache(&conn, &info, cache_key(), info.revision, &data);
-    let scan = super::cleanup_candidates(&conn, id, &rules).unwrap();
+    let scan = super::directory_candidates(&conn, id, &rules).unwrap();
     assert!(scan.explorer_history && scan.candidates.is_empty());
     assert_eq!(scan.retained_files[path], [("build.zip".into(), 10)]);
     assert!(
@@ -1596,12 +1630,12 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         &Evidence::default(),
     );
     assert!(
-        super::cleanup_candidates(&conn, id, &rules)
+        super::directory_candidates(&conn, id, &rules)
             .unwrap()
             .retained_files
             .is_empty()
     );
-    let linked = super::cleanup_with_peers(&conn, id, &rules, &peers).unwrap();
+    let linked = super::directory_scan(&conn, id, &rules, &peers, &mut HashSet::new()).unwrap();
     assert_eq!(linked.retained_files[path], [("build.zip".into(), 10)]);
     assert!(linked.candidates.is_empty() && linked.files.is_empty());
     conn.execute(
@@ -1613,7 +1647,7 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
         matches!(super::cleanup_inputs(&conn, &info, &peers), Err(e) if e.code == "snapshot_stale")
     );
     assert!(
-        super::cleanup_with_peers(&conn, id, &rules, &peers)
+        super::directory_scan(&conn, id, &rules, &peers, &mut HashSet::new())
             .unwrap()
             .retained_files
             .is_empty()
@@ -1621,7 +1655,7 @@ fn cleanup_task_bindings_follow_snapshot_revision_and_exact_file() {
     db::write_main_cache(&conn, &info, cache_key(), info.revision, &data);
     conn.execute("UPDATE snapshot SET revision=revision+1 WHERE id=?1", [id])
         .unwrap();
-    let changed = super::cleanup_candidates(&conn, id, &rules).unwrap();
+    let changed = super::directory_candidates(&conn, id, &rules).unwrap();
     assert!(!changed.explorer_history && changed.retained_files.is_empty());
 }
 
@@ -1696,12 +1730,12 @@ fn cleanup_script_versions_and_downloads_are_retained_only() {
     )
     .unwrap();
     assert!(
-        super::cleanup_candidates(&old, first, &rules)
+        super::directory_candidates(&old, first, &rules)
             .unwrap()
             .retained_files
             .is_empty()
     );
-    let report = super::cleanup_candidates(&conn, id, &rules).unwrap();
+    let report = super::directory_candidates(&conn, id, &rules).unwrap();
     assert!(report.candidates.is_empty());
     assert_eq!(report.retained_files.len(), 1);
     assert_eq!(
@@ -1718,7 +1752,8 @@ fn cleanup_script_versions_and_downloads_are_retained_only() {
         .iter()
         .find(|r| {
             r.hint == "下载记录核对"
-                && table
+                && lookups()
+                    .unwrap()
                     .selectors
                     .get(&r.base)
                     .is_some_and(|s| s.file == ["Google", "Chrome", "User Data", "History"])
@@ -1795,6 +1830,7 @@ fn cleanup_probe_requires_indexed_file_and_limits_root_enumeration() {
 #[test]
 fn cleanup_state_checks_hold_unknowns_and_split_download_age() {
     let table = table().unwrap();
+    let lookup = lookups().unwrap();
     let rule = |recent: bool| {
         table
             .rules
@@ -1825,11 +1861,11 @@ fn cleanup_state_checks_hold_unknowns_and_split_download_age() {
         .rules
         .iter()
         .filter(|r| {
-            table.selectors.get(&r.base).is_some_and(|s| {
+            lookup.selectors.get(&r.base).is_some_and(|s| {
                 s.file == ["gamesettings.ini"] && s.args.last().is_some_and(|a| a == "InstallPath")
             })
         })
-        .map(|r| table.selectors[&r.base].args[0].as_str())
+        .map(|r| lookup.selectors[&r.base].args[0].as_str())
         .collect();
     assert!(game_sections.contains("100") && game_sections.contains("10"));
     let music = Filter::new(

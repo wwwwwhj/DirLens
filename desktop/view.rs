@@ -125,6 +125,7 @@ impl Lens {
                 (Tab::Software, "软件占用", Icon::Modules),
                 (Tab::History, "历史对比", Icon::Clock),
                 (Tab::Cleanup, "垃圾清理", Icon::Trash),
+                (Tab::Recycle, "回收站", Icon::Archive),
                 (Tab::Diagnostics, "系统检测", Icon::Monitor),
             ] {
                 if matches!(tab, Tab::Tree | Tab::Cleanup) {
@@ -176,7 +177,7 @@ impl Lens {
         let p = Palette::of(&ui.theme());
         let locked = self.busy();
         let height = match self.tab {
-            Tab::Diagnostics => 56.,
+            Tab::Diagnostics | Tab::Recycle => 56.,
             _ => crate::browse::DRIVE_HEADER,
         };
         ui.row().w_fill().h(height).px(16).gap(8).bg(p.header).children(|ui| {
@@ -186,29 +187,16 @@ impl Lens {
             {
                 ui.open_dialog("functions");
             }
-            if self.tab == Tab::Diagnostics {
+            if self.tab == Tab::Recycle {
+                self.recycle_header(ui);
+            } else if self.tab == Tab::Diagnostics {
                 ui.heading("系统检测");
                 ui.spacer();
                 if ui.button("重新检测").icon(Icon::Refresh).primary().disabled(locked).clicked() {
                     self.navigate(Tab::Diagnostics);
                 }
             } else if self.tab == Tab::Cleanup {
-                self.drive_strip(ui);
-                if self.job.is_none() && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
-                    if ui.button("重新扫描").icon(Icon::Refresh).primary().disabled(locked)
-                        .tooltip("复核所有已挂载盘的当前完整快照，跳过没有快照的盘").clicked()
-                    {
-                        self.notice.clear();
-                        self.send(Work::Cleanup);
-                    }
-                    let drive = &self.cleanup_scope()[..1];
-                    if !self.cleanup_missing_snapshot() && ui.button(format!("更新 {drive} 盘快照"))
-                        .disabled(!self.ready() || locked)
-                        .tooltip("通过 Everything 更新按钮所示盘的快照，只读核对应用设置、下载路径和系统状态，完成后复核所有快照").clicked()
-                    {
-                        self.task(Task::Inventory);
-                    }
-                }
+                self.cleanup_header(ui);
             } else {
                 if self.cleanup_return.is_some()
                     && ui.button("返回垃圾清理").icon(Icon::ArrowLeft).ghost()
@@ -240,6 +228,9 @@ impl Lens {
                 .disabled(matches!(j.state, "cancelling" | "publishing")).clicked()
             {
                 let _ = self.tx.send(Work::Cancel(j.id));
+                if let Some(batch) = &mut self.cleanup_refresh {
+                    batch.cancelled = true;
+                }
             }
             if self.tab == Tab::Tree && self.snap.is_some() {
                 let btn = ui
@@ -328,20 +319,20 @@ impl Lens {
             return;
         }
         let subtitle = match self.provider.as_ref().map(|p| p.state) {
-            Some("ready" | "fixture") if cleanup => "采集时只读核对应用设置、下载路径和系统状态，扫描不会删除文件",
+            Some("ready" | "fixture") if cleanup => "刷新所有盘，只保留命中清单，不写入历史对比。",
             Some("ready" | "fixture") => "使用 Everything 的现有索引，无需遍历磁盘",
             Some("unsupported") => "请退出当前实例，启动新版 Everything 完整版",
             Some("loading") => "Everything 正在准备文件索引",
-            Some("disconnected") if cleanup => "连接后可手动采集所选盘的快照",
+            Some("disconnected") if cleanup => "连接后可刷新所有可用盘的清理专用快照",
             Some("disconnected") => "启动 Everything 完整版的默认实例，即可采集目录和文件快照",
             _ => "请在「全局设置 → 连接与诊断」中检查 Everything 和 SDK",
         };
         ui.empty(if !self.ready() {
             "连接 Everything"
-        } else if cleanup && self.browse.cleanup_filter.is_some() {
-            "所选驱动器还没有完整快照"
+        } else if cleanup && self.cleanup_mode != dir_lens::db::CleanupMode::System {
+            "暂无可用的清理快照"
         } else if cleanup {
-            "已挂载的驱动器还没有完整快照"
+            "C 盘还没有清理快照"
         } else {
             "采集首份快照"
         })
@@ -357,8 +348,9 @@ impl Lens {
                         amount(d.total_bytes.as_deref(), &self.prefs.unit)
                     )).text_sm().tabular_nums(true).muted();
                 }
-                let label = if cleanup { format!("采集 {} 盘快照", &self.cleanup_scope()[..1]) } else { "采集快照".into() };
-                if ui.button(label).icon(Icon::Play).primary().disabled(self.busy()).clicked() {
+                if cleanup {
+                    self.cleanup_refresh_button(ui);
+                } else if ui.button("采集快照").icon(Icon::Play).primary().disabled(self.busy()).clicked() {
                     self.task(Task::Inventory);
                 }
             } else {
@@ -977,6 +969,7 @@ impl Lens {
                     ui.key(self.tab as u8, |ui| match self.tab {
                         Tab::Space => self.space_view(ui, w),
                         Tab::Cleanup => self.cleanup_view(ui, w),
+                        Tab::Recycle => self.recycle_view(ui),
                         Tab::History => self.history_view(ui, w),
                         Tab::Software => self.catalog_view(ui, w),
                         Tab::Diagnostics => self.diagnostics_view(ui),
@@ -1029,7 +1022,9 @@ impl Lens {
                 .children(|ui| {
                     let cleanup = self.admin.section.is_none() && self.tab == Tab::Cleanup;
                     if cleanup && self.job.as_ref().is_some_and(|j| j.kind == "inventory") {
-                        ui.text("通过 Everything 采集快照");
+                        ui.text("正在逐页匹配 · 只保存命中清单，不写入历史对比");
+                    } else if self.admin.section.is_none() && self.tab == Tab::Recycle {
+                        ui.text("目录镜回收站 · 同盘存储");
                     } else if self.admin.section.is_none() && self.tab == Tab::Diagnostics {
                         ui.text("Windows 本机数据 · 只读检测");
                     } else if let Some(pr) = &self.provider && !(cleanup && self.pending) {
@@ -1037,8 +1032,12 @@ impl Lens {
                         let waiting = pr.state == "loading" || self.client.starting_until.is_some();
                         let retry = !ready && !waiting && self.admin.section.is_none();
                         if cleanup && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
-                            ui.text("本地快照扫描 · 只读")
-                                .tooltip("重新扫描只复核已有快照。采集或更新快照时才查询 Everything 索引。");
+                            if self.cleanup_mode == dir_lens::db::CleanupMode::Duplicates {
+                                ui.text("仅供核对 · 未读取文件内容");
+                            } else {
+                                ui.text("仅统计本页 · 切换标签会重置勾选")
+                                    .tooltip("刷新只更新清理专用快照，不影响目录树和历史对比。");
+                            }
                         } else {
                             let color = if ready { t.success } else if waiting { t.warning } else { t.danger };
                             ui.row().gap(8).children(|ui| {

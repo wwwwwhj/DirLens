@@ -18,8 +18,9 @@ use std::{
 mod capture;
 mod cleanup;
 pub(crate) mod derived;
-pub use cleanup::{CleanupScan, cleanup_candidates};
-pub(crate) use cleanup::{CleanupInputs, capture_cleanup_evidence, cleanup_inputs, cleanup_with_hints};
+pub use cleanup::{CleanupMode, CleanupScan, cleanup_candidates, preview};
+pub(crate) use cleanup::{hits, scan_diskacc, stream};
+pub(crate) use cleanup::{CleanupInputs, cleanup_inputs, cleanup_with_hints};
 pub mod duplicates;
 pub(crate) mod files;
 mod refresh;
@@ -125,8 +126,19 @@ pub struct Db {
 }
 impl Db {
     pub fn open(home: PathBuf) -> Result<Self> {
+        Self::open_store(home, true)
+    }
+
+    pub(crate) fn open_cleanup(home: PathBuf) -> Result<Self> {
+        Self::open_store(home, false)
+    }
+
+    fn open_store(home: PathBuf, index_search: bool) -> Result<Self> {
         fs::create_dir_all(&home)?;
         let db = home.join("inventory.sqlite3");
+        if db.try_exists()? && crate::storage::is_reparse_point(&db)? {
+            return Err(Error::new("storage_path", "快照数据库不能是重解析点"));
+        }
         let (ready, result) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel::<Work>(8);
         std::thread::Builder::new()
@@ -152,7 +164,9 @@ impl Db {
             home,
             interactive: Default::default(),
         };
-        db.refresh_search();
+        if index_search {
+            db.refresh_search();
+        }
         Ok(db)
     }
     pub(crate) fn refresh_search(&self) -> mpsc::Receiver<()> {
@@ -1051,7 +1065,7 @@ fn finish_transaction(
             "DELETE FROM snapshot WHERE id IN (
                 SELECT id FROM snapshot WHERE scope=?1 AND volume_id=?3 AND state='complete'
                 ORDER BY current DESC, id DESC LIMIT -1 OFFSET ?2)",
-            params![info.scope, retain.clamp(2, 8), info.volume_id],
+            params![info.scope, retain.clamp(1, 8), info.volume_id],
         )?;
     }
     Ok((snapshot(tx, id)?, removed))
@@ -3622,6 +3636,8 @@ mod size_tests {
             r"C:\Shared\Lenovo\devicecenter\extends\cefcache\Cache".to_owned(),
             r"C:\Shared\Lenovo\devicecenter\extends\cefcache\Network".to_owned(),
             r"C:\Roaming\Tencent\WeMail\Cache".to_owned(),
+            r"C:\Local\pnpm\store".to_owned(),
+            r"C:\Local\pnpm\store\Cache".to_owned(),
         ];
         paths.extend((0..30).map(|i| format!(r"C:\Local\App{i}\EBWebView\Default\Cache")));
         let rows = paths.into_iter().map(|path| NativeRow {
@@ -3645,11 +3661,17 @@ mod size_tests {
             "UPDATE directory SET attribution=(SELECT attribution FROM directory WHERE name='Linked')
              WHERE name='logs'", [],
         ).unwrap();
-        let scan = cleanup_candidates(&conn, id, &rules).unwrap();
-        assert_eq!(scan.protected.len(), 2);
-        assert!(scan.protected.iter().all(|d| d.attribution.classification.deletability == Deletability::DoNotDelete));
+        conn.execute(
+            r"UPDATE directory SET junk_class='rebuildable_cache',deletability='conditional_delete'
+             WHERE search='c:\local\pnpm\store\cache'", [],
+        ).unwrap();
+        let scan = cleanup::directory_candidates(&conn, id, &rules).unwrap();
+        assert_eq!(scan.protected.len(), 3);
+        assert!(scan.protected.iter().any(|d| d.path == r"C:\Local\pnpm\store"
+            && d.attribution.classification.deletability == Deletability::OfficialToolOnly));
+        assert!(!scan.candidates.iter().any(|d| d.path.contains(r"\pnpm\")));
         cleanup::index_cleanup(&conn).unwrap();
-        let indexed = cleanup_candidates(&conn, id, &rules).unwrap();
+        let indexed = cleanup::directory_candidates(&conn, id, &rules).unwrap();
         let ids = |dirs: &[Directory]| dirs.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&indexed.protected), ids(&scan.protected));
         assert_eq!(ids(&indexed.candidates), ids(&scan.candidates));
@@ -3660,7 +3682,7 @@ mod size_tests {
              CREATE INDEX directory_full_path ON directory(search);",
         )
         .unwrap();
-        let full = cleanup_candidates(&conn, id, &rules).unwrap();
+        let full = cleanup::directory_candidates(&conn, id, &rules).unwrap();
         assert_eq!(ids(&full.protected), ids(&scan.protected));
         assert_eq!(ids(&full.candidates), ids(&scan.candidates));
         let scan = scan.candidates;
@@ -3681,18 +3703,25 @@ mod size_tests {
         assert!(scan.iter().any(|d| d.name == "DXCache"));
         // 同名前缀的兄弟目录不阻止命中，重新分类后的受保护子项必须立即排除父项。
         conn.execute("UPDATE directory SET deletability='do_not_delete' WHERE name='Nested'", []).unwrap();
-        let updated = cleanup_candidates(&conn, id, &rules).unwrap();
+        let updated = cleanup::directory_candidates(&conn, id, &rules).unwrap();
         assert!(!updated.candidates.iter().any(|d| d.name == "DXCache"));
         let installer = find_directory(&conn, id, r"C:\Shared\Lenovo\LeAppStore\cicada").unwrap();
         let file = |name: &str| StoredFile {
             parent_id: Some(installer.id), name: name.into(), bytes: Some(100), modified: None, attrs: Some(32),
         };
         insert_files(&mut conn, id, &[file("0123456789abcdef0123456789abcdef.exe")], true).unwrap();
-        let includes_package = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap()
-            .candidates.iter().any(|d| d.id == installer.id);
-        assert!(includes_package(&conn));
+        // 有完整文件索引后由原始安装包规则接管，目录候选不能重复计入。
+        let packages = |conn: &Connection| {
+            let report = cleanup_candidates(conn, id, &rules).unwrap();
+            assert!(report.candidates.is_empty() && report.protected.is_empty());
+            assert!(report.references.is_empty() && report.retained_files.is_empty());
+            assert!(report.files.iter().all(|f| CleanupScan::recommendation(f).is_some()));
+            report.files.iter().filter(|f| f.path.starts_with(&installer.path)
+                && CleanupScan::recommendation(f) == Some(true)).count()
+        };
+        assert_eq!(packages(&conn), 1);
         insert_files(&mut conn, id, &[file("user.txt")], true).unwrap();
-        assert!(!includes_package(&conn));
+        assert_eq!(packages(&conn), 2);
     }
 
     #[test]
@@ -3705,7 +3734,9 @@ mod size_tests {
         let logs = r"C:\Shared\Intel\GCC";
         let emoji = r"C:\Roaming\Tencent\QQTempSys";
         let other = r"C:\Shared\Intel\GCC\Other";
-        let dirs = [logs, emoji, other].into_iter().map(|path| NativeRow {
+        let nested = r"C:\Shared\Intel\GCC\Other\Nested";
+        let beyond = r"C:\Shared\Intel\GCC\Other\Nested\Outside";
+        let dirs = [logs, emoji, other, nested, beyond].into_iter().map(|path| NativeRow {
             path: path.into(), bytes: Some(100), attributes: Some(16), modified: None,
         }).collect();
         insert(&mut conn, id, prepare(r"C:\", dirs, &rules, &[]).unwrap()).unwrap();
@@ -3724,6 +3755,8 @@ mod size_tests {
             file(logs, "gcc_svc_log_2025-01-01.txt", None, 0x400),
             file(logs, "IGCCSvc.db", None, 32),
             file(other, log, None, 32),
+            file(nested, log, None, 32),
+            file(beyond, log, None, 32),
             file(emoji, picture, Some(cutoff), 32),
             file(emoji, "abcdefghijklmnopqrstuvw.png", Some(cutoff + 1), 32),
             file(emoji, "abcdefghijklmnopqrstuvw.gif", None, 32),
@@ -3731,15 +3764,21 @@ mod size_tests {
             file(emoji, "abcdefghijklmnopqrstuvw.exe", Some(cutoff), 32),
         ];
         let scan = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap().files
-            .into_iter().map(|f| f.name).collect::<Vec<_>>();
+            .into_iter().map(|f| PathBuf::from(f.path)).collect::<std::collections::BTreeSet<_>>();
         insert_files(&mut conn, id, &files, false).unwrap();
         assert!(scan(&conn).is_empty());
         insert_files(&mut conn, id, &[], true).unwrap();
-        let mut names = scan(&conn);
-        names.sort();
-        assert_eq!(names, [log, picture]);
+        // Intel GCC 扩展规则递归两层。同名日志按路径区分，根目录的重复命中只计一次。
+        let paths = scan(&conn);
+        // QQTempSys 这一行只写了 *.*，不能从组名推断出额外的时间或后缀限制。
+        let qq: std::collections::BTreeSet<_> = files[7..].iter()
+            .map(|f| Path::new(emoji).join(&f.name)).collect();
+        assert_eq!(paths, qq.iter().cloned().chain([
+            Path::new(logs).join(log), Path::new(other).join(log),
+            Path::new(logs).join("gcc_svc_log_2025-02-29.txt"), Path::new(nested).join(log),
+        ]).collect());
         conn.execute("UPDATE directory SET attrs=1024 WHERE search=?1", [logs.to_lowercase()]).unwrap();
-        assert_eq!(scan(&conn), [picture]);
+        assert_eq!(scan(&conn), qq);
     }
 
     #[test]
@@ -3777,18 +3816,22 @@ mod size_tests {
         insert_files(&mut conn, id, &[], true).unwrap();
         let report = scan(&conn);
         assert!(report.candidates.is_empty());
-        assert_eq!(report.references.len(), 1);
-        assert_eq!(report.references[0].path, mail);
-        assert_eq!(report.references[0].attribution.classification.deletability, Deletability::Unknown);
-        assert_eq!(report.files.len(), 2);
+        assert!(report.references.is_empty());
+        assert_eq!(report.files.len(), 3);
         assert!(report.retained.is_empty());
         assert!(report.files.iter().any(|f| f.name == "other.DMP"
-            && f.attribution.classification.summary.contains("崩溃转储")));
+            && f.attribution.classification.summary.contains("转储")));
+        assert!(report.files.iter().any(|f| f.name == "invoice.pdf"
+            && f.attribution.classification.summary == "企业邮箱缓存"));
         assert!(report.files.iter().any(|f| f.name == "old.tmp"));
         conn.execute("UPDATE file SET name='regular.dmp' WHERE name LIKE 'BocBankCore%'", []).unwrap();
         let report = scan(&conn);
-        assert!(report.candidates.iter().any(|d| d.path == dumps));
-        assert_eq!(report.files.len(), 1);
+        assert!(!report.candidates.iter().any(|d| d.path == dumps));
+        assert_eq!(report.files.len(), 4);
+        conn.execute("UPDATE file SET name='invoice.pdf' WHERE name='regular.dmp'", []).unwrap();
+        let report = scan(&conn);
+        assert!(!report.candidates.iter().any(|d| d.path == dumps));
+        assert!(report.files.iter().all(|f| f.path != format!(r"{dumps}\invoice.pdf")));
     }
 
     #[test]
@@ -3818,20 +3861,11 @@ mod size_tests {
         ];
         insert_files(&mut conn, id, &files, true).unwrap();
         let scan = cleanup_candidates(&conn, id, &rules).unwrap();
-        assert!(scan.candidates.is_empty() && scan.files.is_empty());
-        assert_eq!(scan.retained.len(), 1);
-        let hit = &scan.retained[0];
-        assert_eq!(hit.path, installer);
-        assert_eq!(
-            scan.retained_files[installer],
-            [
-                ("InstallerABC.EXE".to_owned(), 10),
-                ("Installer中文.exe".to_owned(), 10)
-            ]
-        );
-        assert_eq!(hit.bytes.as_deref(), Some("20"));
-        assert_eq!(hit.attribution.classification.deletability, Deletability::DoNotDelete);
-        assert!(hit.attribution.classification.summary.contains("目录和文件名匹配"));
+        assert!(scan.candidates.is_empty() && scan.retained.is_empty());
+        let mut names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["InstallerABC.EXE", "Installer中文.exe"]);
+        assert!(scan.files.iter().all(|f| CleanupScan::recommendation(f) == Some(true)));
     }
 
     #[test]
@@ -3848,7 +3882,7 @@ mod size_tests {
         insert(&mut conn, id, prepare(r"C:\", dirs, &rules, &[]).unwrap()).unwrap();
         let root_id = find_directory(&conn, id, root).unwrap().id;
         let pending_id = find_directory(&conn, id, pending).unwrap().id;
-        let scan = |conn: &Connection| cleanup_candidates(conn, id, &rules).unwrap()
+        let scan = |conn: &Connection| cleanup::directory_candidates(conn, id, &rules).unwrap()
             .candidates.into_iter().map(|d| d.id).collect::<Vec<_>>();
         let file = |parent, name: &str| StoredFile {
             parent_id: Some(parent), name: name.into(), bytes: Some(50), modified: None, attrs: Some(32),
@@ -3857,10 +3891,10 @@ mod size_tests {
         assert_eq!(scan(&conn), [pending_id]);
         insert_files(&mut conn, id, &[file(root_id, "installer.exe")], false).unwrap();
         assert_eq!(scan(&conn), [pending_id]);
-        assert!(cleanup_candidates(&conn, id, &rules).unwrap().candidate_files.is_empty());
+        assert!(cleanup::directory_candidates(&conn, id, &rules).unwrap().candidate_files.is_empty());
         insert_files(&mut conn, id, &[file(root_id, "current.blockmap")], true).unwrap();
         assert_eq!(scan(&conn), [root_id]);
-        let report = cleanup_candidates(&conn, id, &rules).unwrap();
+        let report = cleanup::directory_candidates(&conn, id, &rules).unwrap();
         let files = &report.candidate_files[&root_id];
         assert_eq!((files.known_files, files.unknown_files, files.known_sum), (3, 0, 150));
         insert_files(&mut conn, id, &[file(root_id, "notes.txt")], true).unwrap();

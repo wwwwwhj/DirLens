@@ -26,7 +26,6 @@ pub struct Browse {
     forward: Vec<(Filter, Option<String>)>,
     pub compact: bool,
     drive_view: (Option<usize>, f32),
-    pub cleanup_filter: Option<String>,
     pub address: bool,
     pub path: String,
 }
@@ -140,15 +139,15 @@ impl Lens {
     fn drive_card(
         &self,
         ui: &mut Ui<'_>,
-        drive: Option<&DriveInfo>,
+        d: &DriveInfo,
         width: Sizing,
         active: bool,
     ) -> cpui::Response {
         let t = ui.theme();
         let p = Palette::of(&t);
-        let ratio = drive.and_then(drive_usage);
+        let ratio = drive_usage(d);
         let prefix = if active { "当前选中 " } else { "" };
-        let (title, capacity, label) = if let Some(d) = drive {
+        let (title, capacity, label) = {
             let title = format!("{}:  {}", d.letter, d.label);
             let capacity = format!(
                 "可用 {} / 共 {}",
@@ -156,7 +155,7 @@ impl Lens {
                 amount(d.total_bytes.as_deref(), &self.prefs.unit)
             );
             let mut label = format!("{prefix}{title} · 检测时{capacity}");
-            if self.tab == Tab::Cleanup {
+            if self.tab == Tab::Cleanup && active {
                 let snapshot = self.analysis.cleanup.as_ref()
                     .and_then(|report| report.volumes.iter().find(|v| v.scope == d.scope));
                 if let Some(v) = snapshot {
@@ -166,11 +165,8 @@ impl Lens {
                 }
             }
             (title, capacity, label)
-        } else {
-            let n = self.analysis.cleanup.as_ref().map_or(0, |r| r.volumes.len());
-            ("全部".into(), format!("{n} 个盘有快照"), format!("{prefix}全部驱动器 · 汇总当前完整快照"))
         };
-        ui.key(drive.map(|d| &d.scope), |ui| {
+        ui.key(&d.scope, |ui| {
             ui.stack().w(width).h(CARD_HEIGHT).children(|ui| {
                 ui.column()
                     .fill()
@@ -182,7 +178,7 @@ impl Lens {
                     .gap(4)
                     .children(|ui| {
                         ui.row().w_fill().gap(6).children(|ui| {
-                            ui.icon(if drive.is_some() { Icon::HardDrive } else { Icon::Modules }).size(16)
+                            ui.icon(Icon::HardDrive).size(16)
                                 .text_color(if active { p.accent_fg } else { t.muted_foreground });
                             ui.text(&title).w_fill().truncate().font_medium()
                                 .text_color(if active { p.accent_fg } else { t.foreground });
@@ -202,7 +198,7 @@ impl Lens {
                 button.muted = t.foreground.alpha(0.06);
                 ui.with_theme(button, |ui| {
                     ui.button("").ghost().w_fill().aria_label(&label).tooltip(&label)
-                        .disabled(self.busy()).response()
+                        .disabled(self.busy() || self.tab == Tab::Cleanup).response()
                 })
             })
         })
@@ -210,33 +206,30 @@ impl Lens {
 
     pub fn drive_strip(&mut self, ui: &mut Ui<'_>) {
         let cleanup = self.tab == Tab::Cleanup;
-        let scope = if cleanup { self.browse.cleanup_filter.as_ref() } else { Some(&self.scope) };
-        // 「全部」没有盘符，只参与清理范围筛选，不能改变目录树的浏览盘。
-        let all = cleanup.then_some(None);
-        let cards = all.into_iter().chain(self.drives.iter().map(Some));
-        let current = cards.clone().position(|drive| drive.map(|d| &d.scope) == scope);
+        // C 盘清理页的磁盘卡只展示容量，不能改变目录树的浏览盘。
+        let scope = if cleanup { r"C:\" } else { &self.scope };
+        let current = self.drives.iter().position(|drive| drive.scope == scope);
         let mut selected = None;
         let mut target = None;
         let (_, area) = ui.scroll().flex_row().fill().pt(8).pb(12).gap(8)
             .scrollbar(cpui::Scrollbar::Auto)
             .children_with_response(|ui| {
                 // 刷新列表时卷可能已拔出，保留快照所属盘符，避免误认成其他盘。
-                if current.is_none() && let Some(scope) = scope {
+                if current.is_none() {
                     ui.row().h(CARD_HEIGHT).px(12).gap(8).children(|ui| {
                         ui.icon(Icon::HardDrive).size(16);
                         ui.text(format!("{scope}  未检测到")).muted();
                     });
                 }
-                for (i, drive) in cards.enumerate() {
-                    let width = if drive.is_some() { 208 } else { 108 };
-                    let card = self.drive_card(ui, drive, width.into(), Some(i) == current);
+                for (i, drive) in self.drives.iter().enumerate() {
+                    let card = self.drive_card(ui, drive, 208.into(), Some(i) == current);
                     if Some(i) == current {
                         selected = Some(card);
                     }
-                    if card.clicked() {
+                    if !cleanup && card.clicked() {
                         ui.scroll_into_view(&card);
                         if Some(i) != current {
-                            target = Some(drive.map(|d| d.scope.clone()));
+                            target = Some(drive.scope.clone());
                         }
                     }
                 }
@@ -245,16 +238,8 @@ impl Lens {
             return;
         }
         if let Some(scope) = target {
-            if cleanup {
-                if let Some(report) = &mut self.analysis.cleanup {
-                    report.apply_filter(scope.as_deref());
-                }
-                self.browse.cleanup_filter = scope;
-                ui.request_repaint();
-            } else if let Some(scope) = scope {
-                self.cleanup_return = None;
-                self.change_drive(scope, self.tab, None);
-            }
+            self.cleanup_return = None;
+            self.change_drive(scope, self.tab, None);
             return;
         }
         // 仅在切盘、重进页面或可视宽度变化时定位，不能打断用户主动滚动。
@@ -300,7 +285,7 @@ impl Lens {
                             ui.text("未检测到可用驱动器").text_sm().muted();
                         }
                         for d in &self.drives {
-                            if self.drive_card(ui, Some(d), Sizing::FILL, self.scope == d.scope).clicked() {
+                            if self.drive_card(ui, d, Sizing::FILL, self.scope == d.scope).clicked() {
                                 drive = Some(d.scope.clone());
                             }
                         }

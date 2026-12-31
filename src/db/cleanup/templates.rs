@@ -173,15 +173,17 @@ pub(super) fn check_candidates(
         let Some(entries) = roots.get(&dir.path.to_lowercase()) else {
             continue;
         };
-        if entries
-            .iter()
-            .any(|t| t.minutes.is_some() || !t.exclude.is_empty())
-        {
+        let file_only = entries.iter().all(|t| !t.broad && !t.kinds.is_empty());
+        if file_only || entries.iter().any(|t| t.minutes.is_some() || !t.exclude.is_empty()) {
             if !complete
-                || !review::subtree_permitted(conn, id, dir, special, |_, name, modified| {
-                    entries
-                        .iter()
-                        .all(|t| t.permits(name, review::age(finished, modified)))
+                || !review::subtree_permitted(conn, id, dir, special, |parent, name, modified| {
+                    let age = review::age(finished, modified);
+                    let Ok(relative) = parent.strip_prefix(&dir.path) else { return false };
+                    let depth = relative.components().count();
+                    entries.iter().all(|t| t.permits(name, age))
+                        && (!file_only || entries.iter().any(|t| {
+                            depth <= t.depth as usize && t.kinds.iter().any(|k| k.matches(name).is_some())
+                        }))
                 })?
             {
                 blocked.insert(dir.id);

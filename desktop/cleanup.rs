@@ -1,3 +1,4 @@
+mod preview;
 mod selection;
 use selection::{Choice, Totals};
 
@@ -9,23 +10,31 @@ use crate::{
 };
 use cpui::{Color, IconName as Icon, Rect, Sizing, Ui};
 use dir_lens::{
-    db,
+    db::{self, CleanupMode},
     model::*,
     service::Service,
     settings::{CleanupIconSize, Unit},
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::Sender},
 };
 
-pub fn scan(svc: &Service) -> Result<Option<Report>> {
-    let scans = svc.cleanup_snapshots()?;
-    Ok((!scans.is_empty()).then(|| Report::new(scans)))
+pub fn scan(svc: &Service, mode: CleanupMode) -> Result<Option<Report>> {
+    let scans = svc.cleanup_page(mode)?;
+    Ok((!scans.is_empty()).then(|| Report::page(scans, mode)))
 }
+
+const TABS: [(CleanupMode, &str); 5] = [
+    (CleanupMode::System, "C 盘清理"),
+    (CleanupMode::Wechat, "微信专清"),
+    (CleanupMode::Qq, "QQ 专清"),
+    (CleanupMode::Large, "大文件"),
+    (CleanupMode::Duplicates, "疑似重复"),
+];
 
 const BATCH: u32 = 128;
 
@@ -46,16 +55,16 @@ impl FileQuery {
         let (id, revision) = self.snapshot;
         let path = PathBuf::from(&self.path);
         let offset = self.offset;
-        svc.db.read(move |conn| {
+        svc.cleanup_db()?.read(move |conn| {
             let info = db::snapshot(conn, id)?;
             info.require_current()?;
             if info.revision != revision || !in_scope(&info.scope, &path) {
-                return Err(Error::new("snapshot_stale", "快照已更新，请重新扫描。"));
+                return Err(Error::new("snapshot_stale", "快照已更新，请刷新清理结果。"));
             }
             if !db::has_files(conn, id)? {
                 return Err(Error::new(
                     "file_index",
-                    "此快照没有完整的文件索引，请更新快照。",
+                    "此快照没有完整的文件索引，请点击「刷新」。",
                 ));
             }
             let (total, files) = db::subtree_files_page(conn, id, &path, offset, BATCH)?;
@@ -86,6 +95,7 @@ struct FileList {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Card {
     App(String),
+    Kind(String),
     Directory(String),
 }
 
@@ -106,13 +116,16 @@ struct Category {
     missing: usize,
     directories: usize,
     collapsed: bool,
+    show_all: bool,
 }
 
 #[derive(Default)]
 pub struct Report {
+    mode: CleanupMode,
+    duplicates: Vec<FileEntry>,
+    pub preview: Option<db::preview::Report>,
+    pub cancel_preview: Option<Arc<AtomicBool>>,
     pub volumes: Vec<Snapshot>,
-    hidden: Vec<(&'static str, Group)>,
-    histories: Vec<i64>,
     retained_files: HashMap<String, Vec<(String, u64)>>,
     files: FileList,
     groups: Vec<(&'static str, Group)>,
@@ -161,10 +174,16 @@ fn owner(at: &Attribution) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-const PROTECTED: &str = "保护项（不计入）";
+const RECOMMENDED: &str = "推荐清理项";
+const CONFIRM: &str = "需确认清理项";
+const PROTECTED: &str = "系统专项与保护项（不计入）";
 const DIRECTORIES: &str = "目录对照（不计入）";
 const RETAINED: &str = "扩展命中（保留）";
-const FILES: &str = "文件核对（不计入）";
+const FILES: &str = "其他可清理文件";
+fn file_group(title: &str) -> bool {
+    matches!(title, RECOMMENDED | CONFIRM | FILES)
+}
+const READ_ONLY: [&str; 3] = [RETAINED, DIRECTORIES, PROTECTED];
 
 impl Group {
     fn set(&mut self, checked: bool) {
@@ -184,14 +203,24 @@ impl Group {
 
     fn name<'a>(&'a self, title: &'a str) -> &'a str {
         match &self.card {
-            Some(Card::App(name) | Card::Directory(name)) => name,
+            Some(Card::App(name) | Card::Kind(name) | Card::Directory(name)) => name,
             None => title,
         }
     }
 
     fn icon(&self, ui: &mut Ui<'_>, title: &str, size: f32) {
-        if let Some(Card::App(app)) = &self.card {
-            icons::software(ui, app, size);
+        if let Some(Card::Kind(label)) = &self.card {
+            Self::category_icon(ui, label, size);
+        } else if let Some(Card::App(app)) = &self.card {
+            match app.as_str() {
+                "日志文件" | "临时文件" | "系统缓存" | "其他软件" | "下载目录" => {
+                    Self::category_icon(ui, app, size)
+                }
+                "NVIDIA缓存" => icons::software(ui, "NVIDIA", size),
+                "Edge浏览器" => icons::software(ui, "Microsoft Edge", size),
+                "系统文件" | "系统补丁" | "微软产品" => icons::software(ui, "Windows", size),
+                _ => icons::software(ui, app, size),
+            }
         } else {
             Self::category_icon(ui, title, size);
         }
@@ -200,18 +229,27 @@ impl Group {
     fn category_icon(ui: &mut Ui<'_>, title: &str, size: f32) {
         let p = Palette::of(&ui.theme());
         let (icon, (bg, fg)) = match title {
-            "日志与诊断" => (Icon::FileText, p.cache),
+            "日志与诊断" | "日志文件" => (Icon::FileText, p.cache),
             "临时文件" => (Icon::Hourglass, p.suspect),
             "安装与更新包" => (Icon::FilePackage, p.safe),
             "开发工具与构建" => (Icon::Code, p.system),
             "驱动与显卡缓存" => (Icon::Cpu, p.safe),
             "浏览器缓存" => (Icon::Globe, p.cache),
             "系统缓存" => (Icon::HardDrive, p.system),
-            "应用缓存" => (Icon::Modules, p.cache),
+            "应用缓存" | "其他软件" => (Icon::Modules, p.cache),
+            RECOMMENDED => (Icon::Check, p.safe),
+            CONFIRM => (Icon::FileSearch, p.suspect),
             FILES => (Icon::FileSearch, p.cache),
             RETAINED => (Icon::Archive, p.suspect),
             DIRECTORIES => (Icon::FileDiff, p.system),
             PROTECTED => (Icon::ShieldCheck, p.safe),
+            s if s.ends_with("视频") => (Icon::FileVideo, p.system),
+            s if s.ends_with("图片") || s == "表情缓存" => (Icon::FileImage, p.safe),
+            s if s.ends_with("音乐") || s.ends_with("语音") => (Icon::FileAudio, p.system),
+            s if s.ends_with("压缩包") => (Icon::FileArchive, p.suspect),
+            s if s.ends_with("文档") || s.ends_with("日志") => (Icon::FileText, p.cache),
+            s if s.ends_with("缓存") => (Icon::Database, p.safe),
+            "升级残留文件" => (Icon::FilePackage, p.suspect),
             _ => (Icon::Folders, p.neutral),
         };
         ui.row()
@@ -320,20 +358,22 @@ impl Group {
 }
 
 impl Report {
+    #[cfg(test)]
     pub fn new(scans: Vec<(Snapshot, db::CleanupScan)>) -> Self {
-        let mut report = Self::default();
+        Self::page(scans, CleanupMode::System)
+    }
+
+    fn page(scans: Vec<(Snapshot, db::CleanupScan)>, mode: CleanupMode) -> Self {
+        let mut report = Self { mode, ..Default::default() };
         let mut groups = BTreeMap::<_, Group>::new();
-        let mut extra = [
-            Group::default(),
-            Group::default(),
-            Group::default(),
-            Group::default(),
-        ];
+        let mut extra = [Group::default(), Group::default(), Group::default()];
         for (snapshot, scan) in scans {
-            if scan.explorer_history {
-                report.histories.push(snapshot.id);
-            }
+            report.explorer_history |= scan.explorer_history;
             report.volumes.push(snapshot);
+            if mode == CleanupMode::Duplicates {
+                report.duplicates.extend(scan.files);
+                continue;
+            }
             // 独立快照的目录编号会重复，必须在所属快照内取出文件统计再合并。
             for row in scan.candidates {
                 let at = &row.attribution;
@@ -357,117 +397,83 @@ impl Report {
             }
             for row in scan.files {
                 let files = Totals::file(size(&row));
-                extra[0].push_entry(row, files);
+                let card = if mode == CleanupMode::System {
+                    owner(&row.attribution).map(|name| Card::App(name.into()))
+                        .unwrap_or_else(|| Card::Directory(parent(&row.path).unwrap_or_default()))
+                } else {
+                    Card::Kind(row.attribution.classification.summary.clone())
+                };
+                let title = match db::CleanupScan::recommendation(&row) {
+                    Some(true) => RECOMMENDED,
+                    Some(false) => CONFIRM,
+                    None => FILES,
+                };
+                groups.entry((title, card)).or_default().push_entry(row, files);
             }
             for row in scan.retained {
-                let files = scan
-                    .retained_files
-                    .get(&row.path)
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, bytes)| Totals::file(Some(*bytes as u128)))
-                    .sum();
-                extra[1].push(row, files);
+                extra[0].push(row, Totals::default());
             }
             report.retained_files.extend(scan.retained_files);
             for row in scan.references {
-                extra[2].push(row, Totals::default());
+                extra[1].push(row, Totals::default());
             }
             for row in scan.protected {
-                extra[3].push(row, Totals::default());
+                extra[2].push(row, Totals::default());
             }
+        }
+        if mode == CleanupMode::Duplicates {
+            // 快照没有内容指纹。同名同大小仅供并排核对，不产生清理选择。
+            report.duplicates.sort_by_cached_key(|f| (Reverse(size(f)), f.name.clone()));
+            for group in report.duplicates.chunk_by_mut(|a, b| a.name == b.name && a.bytes == b.bytes) {
+                if group.len() == 1 {
+                    group[0].bytes = None;
+                }
+            }
+            report.duplicates.retain(|f| f.bytes.is_some());
+            return report;
         }
         for ((title, card), mut group) in groups {
             group.card = Some(card);
+            if title == RECOMMENDED {
+                group.set(true);
+            }
+            group.rows.sort_by_cached_key(|(row, _)| Reverse(size(row)));
+            report.count += group.rows.len();
+            report.missing += group.missing;
             report.groups.push((title, group));
-        }
-        report.groups.extend(
-            [FILES, RETAINED, DIRECTORIES, PROTECTED]
-                .into_iter()
-                .zip(extra)
-                .filter(|(_, group)| !group.rows.is_empty()),
-        );
-        report.apply_filter(None);
-        report
-    }
-
-    pub fn apply_filter(&mut self, scope: Option<&str>) {
-        self.explorer_history = self
-            .volumes
-            .iter()
-            .any(|v| scope.is_none_or(|root| root == v.scope) && self.histories.contains(&v.id));
-        self.files = FileList::default();
-        self.open_group = None;
-        self.expanded = None;
-        self.ascending = false;
-        // 移动行时带上勾选状态。筛选不重新查询快照，也不复制文件明细。
-        let mut groups = BTreeMap::<_, Group>::new();
-        for (title, group) in self.groups.drain(..).chain(self.hidden.drain(..)) {
-            groups
-                .entry((title, group.card))
-                .or_default()
-                .rows
-                .extend(group.rows);
-        }
-        self.breakdown.clear();
-        let mut extra = Vec::new();
-        self.count = 0;
-        self.missing = 0;
-        for ((title, card), group) in groups {
-            let mut shown = Group {
-                card: card.clone(),
-                ..Default::default()
-            };
-            let mut hidden = Group {
-                card,
-                ..Default::default()
-            };
-            for (row, choice) in group.rows {
-                if scope.is_none_or(|root| in_scope(root, Path::new(&row.path))) {
-                    shown.push_choice(row, choice);
-                } else {
-                    hidden.rows.push((row, choice));
-                }
-            }
-            if !hidden.rows.is_empty() {
-                self.hidden.push((title, hidden));
-            }
-            if shown.rows.is_empty() {
-                continue;
-            }
-            shown.recount();
-            shown.rows.sort_by_cached_key(|(row, _)| Reverse(size(row)));
-            if let Some(order) = [FILES, RETAINED, DIRECTORIES, PROTECTED]
-                .iter()
-                .position(|&t| title == t)
-            {
-                extra.push((order, title, shown));
-            } else {
-                self.count += shown.rows.len();
-                self.missing += shown.missing;
-                self.groups.push((title, shown));
-            }
         }
         // BTreeMap 已将同类卡片排在一起，折叠只隐藏卡片，不改变详情和勾选使用的下标。
         let mut start = 0;
-        for cards in self.groups.chunk_by_mut(|a, b| a.0 == b.0) {
+        for cards in report.groups.chunk_by_mut(|a, b| a.0 == b.0) {
             cards.sort_by_key(|(_, g)| Reverse(g.bytes));
-            self.breakdown.push(Category {
+            report.breakdown.push(Category {
                 title: cards[0].0,
                 groups: start..start + cards.len(),
                 bytes: cards.iter().map(|(_, g)| g.bytes).sum(),
                 missing: cards.iter().map(|(_, g)| g.missing).sum(),
                 directories: cards.iter().map(|(_, g)| g.rows.len()).sum(),
                 collapsed: false,
+                show_all: false,
             });
             start += cards.len();
         }
-        self.candidates = self.groups.len();
-        extra.sort_by_key(|(order, _, _)| *order);
-        self.groups
-            .extend(extra.into_iter().map(|(_, t, g)| (t, g)));
-        self.bytes = self.breakdown.iter().map(|c| c.bytes).sum();
-        self.breakdown.sort_by_key(|c| Reverse(c.bytes));
+        report.candidates = report.groups.len();
+        for (title, mut group) in READ_ONLY.into_iter().zip(extra) {
+            if !group.rows.is_empty() {
+                group.rows.sort_by_cached_key(|(row, _)| Reverse(size(row)));
+                report.groups.push((title, group));
+            }
+        }
+        report.bytes = report.breakdown.iter().map(|c| c.bytes).sum();
+        report.breakdown.sort_by_key(|c| {
+            let rank = match c.title {
+                RECOMMENDED => 0,
+                CONFIRM => 1,
+                _ => 2,
+            };
+            (rank, Reverse(c.bytes))
+        });
+        report
     }
 }
 
@@ -508,6 +514,7 @@ fn select_all(
 impl Category {
     fn header(&mut self, ui: &mut Ui<'_>, groups: &mut [(&str, Group)], unit: &Unit) {
         let title = self.title;
+        let picked: Totals = groups.iter().map(|(_, g)| g.picked).sum();
         let capacity = total(self.bytes, self.missing, self.directories, unit);
         let p = Palette::of(&ui.theme());
         ui.row().w_fill().pr(20).gap(0).children(|ui| {
@@ -538,7 +545,8 @@ impl Category {
                     ui.text(title).font_semibold();
                     ui.text(format!("{} 项", groups.len())).text_sm().muted();
                     ui.spacer();
-                    ui.text(capacity).font_medium().tabular_nums(true);
+                    let selected = total(picked.bytes, picked.missing, picked.files, unit);
+                    ui.text(format!("已选 {selected} / 共 {capacity}")).font_medium().tabular_nums(true);
                     toggle
                 });
             if hit.hovered() {
@@ -548,56 +556,171 @@ impl Category {
                 self.collapsed = !self.collapsed;
                 ui.request_repaint();
             }
-            let picked: Totals = groups.iter().map(|(_, g)| g.picked).sum();
             select_all(ui, groups, picked, "全选", &format!("全选{title}"));
         });
     }
 }
 
+#[derive(Default)]
+pub(super) struct Refresh {
+    remaining: VecDeque<String>,
+    total: usize,
+    updated: usize,
+    failed: Vec<String>,
+    pub cancelled: bool,
+}
+
 impl Lens {
-    pub fn cleanup_missing_snapshot(&self) -> bool {
-        match (&self.browse.cleanup_filter, &self.analysis.cleanup) {
-            (Some(scope), Some(report)) => !report.volumes.iter().any(|v| v.scope == *scope),
-            _ => false,
+    pub(super) fn cleanup_refresh_button(&mut self, ui: &mut Ui<'_>) {
+        let hint = if self.ready() {
+            "逐页匹配 Everything 中所有盘的文件，只保存命中清单并重置勾选，不写入历史对比"
+        } else {
+            "Everything 未连接，只能读取上次的清理清单"
+        };
+        if ui.button("刷新").icon(Icon::Refresh).primary().disabled(self.busy()).tooltip(hint).clicked() {
+            if self.ready() {
+                self.cleanup_refresh = Some(Refresh::default());
+                self.send(Work::Drives);
+            } else {
+                self.scan_cleanup();
+                self.toast(hint, cpui::Tone::Warning);
+            }
         }
     }
 
-    pub fn cleanup_scope(&self) -> &str {
-        if let Some(scope) = &self.browse.cleanup_filter {
-            return scope;
+    pub(super) fn start_cleanup_refresh(&mut self) {
+        let mut seen = HashSet::new();
+        // 保持原有的刷新顺序。微信、QQ 的跨盘设置由每卷单独核对。
+        let mut remaining = self.drives.iter()
+            .filter(|d| !d.volume_id.is_empty() && seen.insert(&d.volume_id))
+            .map(|d| d.scope.clone()).collect::<VecDeque<_>>();
+        remaining.make_contiguous().sort_by_key(|scope| scope == r"C:\");
+        if remaining.is_empty() {
+            self.cleanup_refresh = None;
+            self.notify("没有可核验的磁盘，未更新快照", cpui::Tone::Warning);
+            return;
         }
-        let Some(report) = &self.analysis.cleanup else {
-            return &self.scope;
-        };
-        report
-            .volumes
-            .iter()
-            .find(|s| s.scope == self.scope)
-            .unwrap_or(&report.volumes[0])
-            .scope
-            .as_str()
+        self.cleanup_refresh = Some(Refresh { total: remaining.len(), remaining, ..Default::default() });
+        self.next_cleanup_drive();
+    }
+
+    fn next_cleanup_drive(&mut self) {
+        let Some(mut batch) = self.cleanup_refresh.take() else { return };
+        if !batch.cancelled && let Some(scope) = batch.remaining.pop_front() {
+            self.cleanup_refresh = Some(batch);
+            self.send(Work::Start(crate::Task::CleanupInventory, scope));
+            return;
+        }
+        let updated = batch.updated;
+        if updated > 0 {
+            self.send(Work::FinishCleanup(self.cleanup_mode));
+        }
+        if batch.cancelled {
+            self.notify("刷新已取消，已完成的磁盘保留新清理快照", cpui::Tone::Warning);
+        } else if !batch.failed.is_empty() {
+            self.notify(format!("已更新 {updated} 个盘，{} 刷新失败", batch.failed.join("、")), cpui::Tone::Warning);
+        } else {
+            self.notice.clear();
+        }
+    }
+
+    pub(super) fn finish_cleanup_drive(&mut self, job: crate::Job) {
+        self.job = None;
+        let Some(batch) = self.cleanup_refresh.as_mut() else { return };
+        if job.state == "complete" {
+            self.analysis.cleanup = None;
+            batch.updated += 1;
+        } else if job.state == "cancelled" {
+            batch.cancelled = true;
+        } else {
+            let scope = job.scope.unwrap_or_default();
+            batch.failed.push(scope.clone());
+            if let Some(e) = job.error {
+                self.toast(format!("{scope} {e}"), cpui::Tone::Danger);
+            }
+        }
+        self.next_cleanup_drive();
+    }
+
+    pub fn scan_cleanup(&mut self) {
+        self.notice.clear();
+        self.send(Work::Cleanup(self.cleanup_mode));
+    }
+
+    pub fn cleanup_header(&mut self, ui: &mut Ui<'_>) {
+        let locked = self.busy();
+        let wide = ui.available_width() >= 970.;
+        let mut mode = self.cleanup_mode;
+        ui.column().gap(6).disabled(locked).children(|ui| {
+            ui.with_theme(theme::navigation(ui.theme()), |ui| {
+                ui.segmented(&mut mode).children(|g| {
+                    for (tab, label) in TABS {
+                        g.item(tab, label);
+                    }
+                });
+            });
+            if let Some(report) = &self.analysis.cleanup {
+                let dates = report.volumes.iter()
+                    .map(|s| format!("{}  清理快照 {}", s.scope, date(Some(s.started as i64))))
+                    .collect::<Vec<_>>().join("\n");
+                if mode == CleanupMode::System {
+                    ui.text(dates).text_sm().muted();
+                } else {
+                    let drives = report.volumes.iter().map(|s| s.scope.trim_end_matches('\\'))
+                        .collect::<Vec<_>>().join("、");
+                    ui.text(format!("清理专用快照 · {drives}")).w(300).truncate()
+                        .text_sm().muted().tooltip(dates);
+                }
+            } else {
+                ui.text(if mode == CleanupMode::System { "仅查看 C 盘清理快照" } else { "查看所有盘的清理快照" })
+                    .text_sm().muted();
+            }
+        });
+        if wide && mode == CleanupMode::System {
+            self.drive_strip(ui);
+        } else {
+            ui.spacer();
+        }
+        if !locked && mode != self.cleanup_mode {
+            self.cleanup_mode = mode;
+            // 切换清理范围时丢弃原选择和预览，即使新扫描失败也不能显示上一页的结果。
+            self.analysis.cleanup = None;
+            self.analysis.cleanup_error = None;
+            self.scroll = Default::default();
+            self.scan_cleanup();
+            return;
+        }
+        if self.job.is_none() && (self.analysis.cleanup.is_some() || self.analysis.cleanup_error.is_some()) {
+            self.cleanup_refresh_button(ui);
+        }
     }
 
     pub fn cleanup_view(&mut self, ui: &mut Ui<'_>, w: f32) {
         let mut target = None;
+        let mut preview = false;
+        let mut move_items = None;
         ui.column().fill().p(20).gap(16).children(|ui| {
             if self.pending || self.job.is_some() {
                 ui.row().fill().center().gap(10).children(|ui| {
                     ui.spinner();
                     if let Some(job) = &self.job {
+                        if let Some(batch) = &self.cleanup_refresh {
+                            ui.text(format!("刷新 {}/{}", batch.total - batch.remaining.len(), batch.total));
+                        }
                         ui.text(format!(
-                            "正在采集 {} 快照 · 已读取 {} 项",
+                            "正在匹配 {} 清理规则 · 已读取 {} 项",
                             job.scope.as_deref().unwrap_or(&self.scope),
                             count(job.downloaded)
                         ));
                     } else {
                         ui.text(self.pending_label);
+                        if let Some(cancel) = self.analysis.cleanup.as_ref().and_then(|r| r.cancel_preview.as_ref())
+                            && ui.button("取消预览").disabled(cancel.load(Ordering::Relaxed)).clicked()
+                        {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
-                return;
-            }
-            if self.cleanup_missing_snapshot() {
-                self.first_snapshot(ui);
                 return;
             }
             let Some(report) = &mut self.analysis.cleanup else {
@@ -609,12 +732,16 @@ impl Lens {
                 return;
             };
             let unit = &self.prefs.unit;
-            report.summary(ui, w, unit);
+            if report.mode == CleanupMode::Duplicates {
+                target = report.duplicate_list(ui, unit);
+                return;
+            }
+            preview = report.summary(ui, w, unit);
             if report.groups.is_empty() {
                 ui.empty("未发现匹配的清理候选")
                     .icon(Icon::Search)
                     .description(
-                        "本次扫描使用已采集的目录信息。磁盘内容变化后，请点击「更新快照」。",
+                        "仅列出本页规则命中的快照文件。磁盘内容变化后，请点击「刷新」。",
                     );
                 return;
             }
@@ -623,9 +750,15 @@ impl Lens {
                 CleanupIconSize::Medium => 32.,
                 CleanupIconSize::Large => 40.,
             };
-            report.categories(ui, unit, &mut self.scroll, size);
+            report.categories(ui, unit, &mut self.scroll, size, w);
             target = report.entries(ui, unit, size, &self.tx);
+            move_items = report.preview_dialog(ui, unit);
         });
+        if let Some(items) = move_items {
+            self.send(Work::Recycle(dir_lens::recycle::Action::Move(items)));
+        } else if preview {
+            self.preview_cleanup();
+        }
         if let Some(path) = target {
             self.cleanup_return = Some(self.scope.clone());
             let Some(scope) = path.get(..3).and_then(|s| checked_scope(s).ok()) else {
@@ -675,7 +808,7 @@ impl Report {
             self.files.query = None;
             match result {
                 Ok(page) if page.rows.is_empty() && query.offset < page.total => {
-                    self.files.error = Some("文件明细不完整，请更新快照。".into());
+                    self.files.error = Some("文件明细不完整，请点击「刷新」。".into());
                 }
                 Ok(page) => {
                     self.files.total = Some(page.total);
@@ -686,7 +819,39 @@ impl Report {
         }
     }
 
-    fn summary(&mut self, ui: &mut Ui<'_>, w: f32, unit: &Unit) {
+    fn duplicate_list(&self, ui: &mut Ui<'_>, unit: &Unit) -> Option<String> {
+        let mut target = None;
+        let files = &self.duplicates;
+        ui.text(format!("同名且大小相同的文件 · {} 个", count(files.len() as u32))).text_size(18).font_semibold();
+        ui.text("未比对文件内容，无法确认副本。需要验证时，请到「空间分析 → 重复文件」。")
+            .muted();
+        if files.is_empty() {
+            ui.empty("未发现符合规则的同名同大小文件").icon(Icon::Search);
+            return None;
+        }
+        let p = Palette::of(&ui.theme());
+        ui.list(files.len()).fill().row_height(68.).scroll_smooth().show(|ui, i| {
+            let file = &files[i];
+            let first = i == 0 || files[i-1].bytes != file.bytes || files[i-1].name != file.name;
+            ui.row().fill().px(14).gap(12).bg(if first { p.toolbar } else { p.card }).children(|ui| {
+                icons::file(ui);
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(&file.name).font_medium().w_fill().truncate().tooltip(&file.name);
+                    path_text(ui, &file.path, true);
+                });
+                ui.text(&file.attribution.classification.summary).muted();
+                ui.text(amount(file.bytes.as_deref(), unit)).tabular_nums(true);
+                copy_path(ui, &file.path);
+                if ui.button("查看").small().clicked() {
+                    target = Some(file.path.clone());
+                }
+            });
+        });
+        target
+    }
+
+    fn summary(&mut self, ui: &mut Ui<'_>, w: f32, unit: &Unit) -> bool {
+        let mut preview = false;
         let p = Palette::of(&ui.theme());
         let wide = w >= 1080.;
         ui.row()
@@ -703,9 +868,9 @@ impl Report {
                         .text_size(if wide { 28 } else { 22 })
                         .font_semibold()
                         .tabular_nums(true);
-                    ui.text("候选目录逻辑占用")
+                    ui.text("本页候选逻辑大小")
                         .muted()
-                        .tooltip("逻辑占用不等于实际可释放空间");
+                        .tooltip("只统计原始清理规则命中的快照文件，不含应用卸载和系统操作。逻辑大小不等于实际可释放空间。");
                 });
                 ui.vertical_separator();
                 let picked = self.picked_candidates();
@@ -723,11 +888,14 @@ impl Report {
                 }
                 ui.column().w_fill().gap(8).children(|ui| {
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text(format!(
-                            "{} 个候选目录  ·  仅扫描，不删除",
-                            count(self.count as u32)
-                        ))
-                        .font_medium();
+                        if wide || picked.files == 0 {
+                            let files: usize = self.groups[..self.candidates].iter().map(|(_, g)| g.available).sum();
+                            ui.text(format!("{} 个文件", count(files as u32))).font_medium();
+                        }
+                        preview = ui.button("清理预览").primary().small()
+                            .disabled(picked.files == 0)
+                            .tooltip("按快照预览当前筛选范围内勾选的候选文件，确认后移入回收站")
+                            .clicked();
                         ui.spacer();
                         if self.breakdown.len() > 1 {
                             for (collapse, label, icon) in [
@@ -772,6 +940,11 @@ impl Report {
                                 "采集快照时只核对注册表字段是否存在，不读取搜索词，不计入容量。",
                             );
                     }
+                    if self.mode == CleanupMode::Large {
+                        ui.text("按类型筛选 2 MB 以上文件，请先核对用途和备份。")
+                            .text_sm().muted().w_fill().truncate();
+                        return;
+                    }
                     ui.canvas(Sizing::FILL, 12.).paint(|painter| {
                         let (width, h) = painter.size();
                         painter.rounded(Rect::new(0., 0., width, h), 6., p.track);
@@ -785,7 +958,7 @@ impl Report {
                                 painter.rounded(
                                     Rect::new(x, 0., part, h),
                                     [left, right, right, left],
-                                    Color::hex(COLORS[i]),
+                                    Color::hex(COLORS[i % COLORS.len()]),
                                 );
                             }
                             x += part;
@@ -810,7 +983,7 @@ impl Report {
                                 .enumerate()
                             {
                                 ui.row().gap(6).children(|ui| {
-                                    theme::swatch(ui, Color::hex(COLORS[i]), 9.);
+                                    theme::swatch(ui, Color::hex(COLORS[i % COLORS.len()]), 9.);
                                     ui.text(format!(
                                         "{} {:.1}%",
                                         category.title,
@@ -824,6 +997,7 @@ impl Report {
                     }
                 });
             });
+        preview
     }
 
     fn categories(
@@ -832,6 +1006,7 @@ impl Report {
         unit: &Unit,
         scroll: &mut WorkspaceScroll,
         size: f32,
+        width: f32,
     ) {
         let p = Palette::of(&ui.theme());
         let (_, area) = ui.scroll().fill().gap(16).children_with_response(|ui| {
@@ -845,11 +1020,30 @@ impl Report {
                         .rounded(10)
                         .children(|ui| {
                             let category = &mut self.breakdown[i];
-                            let range = category.groups.clone();
+                            let mut range = category.groups.clone();
                             category.header(ui, &mut self.groups[range.clone()], unit);
                             if !category.collapsed {
-                                ui.column().w_fill().px(20).pb(16).children(|ui| {
+                                // 默认展示容量最大的两行，给需确认项留出空间。全选始终作用于整组。
+                                let limit = 2 * (((width - 88.) / (96. + size)) as usize).max(1);
+                                let more = matches!(category.title, RECOMMENDED | CONFIRM)
+                                    && range.len() > limit;
+                                let show_all = category.show_all;
+                                if more && !show_all {
+                                    range.end = range.start + limit;
+                                }
+                                ui.column().w_fill().px(20).pb(16).gap(4).children(|ui| {
                                     self.tiles(ui, range, unit, size);
+                                    if more {
+                                        let label = if show_all {
+                                            "收起更多".into()
+                                        } else {
+                                            format!("查看其余 {} 项", self.breakdown[i].groups.len() - limit)
+                                        };
+                                        if ui.button(label).small().ghost().clicked() {
+                                            self.breakdown[i].show_all = !show_all;
+                                            ui.request_repaint();
+                                        }
+                                    }
                                 });
                             }
                         });
@@ -866,23 +1060,12 @@ impl Report {
                     .bordered()
                     .rounded(10)
                     .children(|ui| {
-                        let section = &mut self.groups[range.clone()];
-                        let picked: Totals = section.iter().map(|(_, g)| g.picked).sum();
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.icon(Icon::ShieldCheck).size(18).text_color(p.accent_fg);
                             ui.text("核对与保留").text_size(15).font_semibold();
                             ui.text(format!("{} 项", range.len())).text_sm().muted();
-                            if picked.files > 0 {
-                                ui.text(picked.label(unit))
-                                    .text_color(p.accent_fg)
-                                    .font_medium()
-                                    .tabular_nums(true);
-                            }
                             ui.spacer();
-                            if picked.files == 0 || ui.available_width() >= 800. {
-                                ui.text("不计入候选目录合计").text_sm().muted();
-                            }
-                            select_all(ui, section, picked, "全选核对文件", "全选核对文件");
+                            ui.text("仅供查看，不参与清理").text_sm().muted();
                         });
                         ui.separator();
                         self.tiles(ui, range, unit, size);
@@ -924,7 +1107,7 @@ impl Report {
             ui.open_dialog(ID);
         }
         let name = group.name(title).to_owned();
-        let file = *title == FILES;
+        let file = file_group(title);
         let (w, h) = ui.window_size();
         let height = if file && n <= 2 {
             268. + 64. * n as f32
@@ -1190,6 +1373,9 @@ fn entry(
                         .text_size(14)
                         .tooltip(&name);
                     let (label, color) = match c.deletability {
+                        _ if let Some(recommended) = db::CleanupScan::recommendation(row) => {
+                            if recommended { ("推荐清理", p.safe) } else { ("需确认", p.suspect) }
+                        }
                         Deletability::DoNotDelete => ("受保护", p.suspect),
                         Deletability::OfficialToolOnly => ("仅限官方工具", p.suspect),
                         Deletability::Unknown => ("仅供核对", p.cache),
@@ -1310,7 +1496,8 @@ fn compact_path(path: &str, fits: impl Fn(&str) -> bool) -> std::borrow::Cow<'_,
 #[test]
 fn cleanup_multiple_volumes_keep_file_counts_and_selection_separate() {
     let temp = crate::tests::TestDir::new("cleanup-multi");
-    let svc = crate::worker::prepare(temp.0.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
+    let mut svc = crate::worker::prepare(temp.0.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
+    svc.db = svc.cleanup_db().unwrap();
     svc.db
         .write_task(|conn| {
             // 一次提交全部合成快照，避免后台预热在测试布置到一半时抢写缓存。
@@ -1375,19 +1562,87 @@ fn cleanup_multiple_volumes_keep_file_counts_and_selection_separate() {
     assert_eq!((report.count, report.bytes), (2, 100));
     report.groups[0].1.set(true);
     assert_eq!(report.picked_files(), (2, 100));
-    report.apply_filter(Some(r"D:\"));
-    assert_eq!((report.count, report.bytes), (1, 60));
-    assert_eq!(report.picked_files(), (1, 60));
-    assert_eq!(report.groups[0].1.rows[0].0.path, r"D:\Cache");
-    report.groups[0].1.set(false);
-    report.apply_filter(None);
-    assert_eq!(report.picked_files(), (1, 40));
+    let selected = report.selections().unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1].directories[0].directory, r"D:\Cache");
+    let c = scan(&svc, CleanupMode::System).unwrap().unwrap();
+    assert_eq!(c.volumes.len(), 1);
+    assert_eq!(c.volumes[0].scope, r"C:\");
+    svc.db.write_task(|conn| {
+        conn.execute_batch(
+            r"INSERT INTO file(snapshot,name,bytes,attrs)
+             SELECT id,'shared.zip',2097152,32 FROM snapshot;
+             INSERT INTO file(snapshot,name,bytes,attrs)
+             SELECT id,'unique.zip',3145728,32 FROM snapshot WHERE scope='D:\';
+             INSERT INTO snapshot(scope,started,finished,source,state,current,volume_id,files_complete,size_indexed,attributes_indexed)
+             VALUES('G:\',1,2,'test','complete',1,'G:\',0,1,1);"
+        )?;
+        Ok(())
+    }).unwrap();
+    for mode in [CleanupMode::Wechat, CleanupMode::Qq, CleanupMode::Large, CleanupMode::Duplicates] {
+        let mut page = scan(&svc, mode).unwrap().unwrap();
+        assert_eq!(page.volumes.iter().map(|s| s.scope.as_str()).collect::<Vec<_>>(), [r"C:\", r"D:\"]);
+        assert!(page.selections().unwrap().is_empty());
+        if mode == CleanupMode::Duplicates {
+            assert_eq!(page.duplicates.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                [r"C:\shared.zip", r"D:\shared.zip"]);
+        }
+        if mode == CleanupMode::Large {
+            assert_eq!(page.count, 3);
+            page.groups[0].1.set(true);
+            let preview = db::preview::run(&svc.db, page.selections().unwrap(), Default::default()).unwrap();
+            assert_eq!(preview.scopes().collect::<Vec<_>>(), [r"C:\", r"D:\"]);
+            assert_eq!((preview.items.len(), preview.bytes), (3, 7 << 20));
+        }
+    }
+    // 同一软件可以在两个分组出现。预览只能展开勾选的文件，不能把它们当成目录。
+    let (snapshot, mut files) = svc.cleanup_c_drive().unwrap().unwrap();
+    for (name, policy) in [
+        ("cache.log", Deletability::Deletable),
+        ("backup.zip", Deletability::ConditionalDelete),
+    ] {
+        let mut attribution = Attribution {
+            owner_level: Level::Supported,
+            candidates: vec![Candidate {
+                id: "diskacc:1/2".into(), name: "示例软件".into(), level: Level::Supported,
+            }],
+            ..Default::default()
+        };
+        attribution.classification.deletability = policy;
+        files.files.push(FileEntry {
+            path: format!(r"C:\Cache\{name}"), name: name.into(), bytes: Some("10".into()),
+            size_state: "indexed", modified: None, attributes: Some(32), attribution,
+        });
+    }
+    let mut graded = Report::new(vec![(snapshot, files)]);
+    assert_eq!(graded.picked_files(), (1, 10));
+    let preview = graded.selections().unwrap();
+    assert!(preview[0].directories.is_empty());
+    assert_eq!(preview[0].files[0].path, r"C:\Cache\cache.log");
+    graded.groups.iter_mut().find(|(title, _)| *title == CONFIRM).unwrap().1.set(true);
+    assert_eq!(graded.selections().unwrap()[0].files.len(), 2);
     let wrong = FileQuery {
         snapshot: (report.volumes[0].id, report.volumes[0].revision),
         path: r"D:\Cache".into(),
         offset: 0,
     };
     assert!(wrong.read(&svc).is_err());
+    svc.finish_cleanup_refresh().unwrap();
+    let duplicates = scan(&svc, CleanupMode::Duplicates).unwrap().unwrap();
+    assert_eq!(duplicates.duplicates.len(), 2);
+    let mut large = scan(&svc, CleanupMode::Large).unwrap().unwrap();
+    assert_eq!(large.count, 3);
+    large.groups[0].1.set(true);
+    let preview = db::preview::run(&svc.db, large.selections().unwrap(), Default::default()).unwrap();
+    assert_eq!((preview.items.len(), preview.bytes), (3, 7 << 20));
+    svc.db.write_task(|conn| {
+        assert_eq!(conn.query_row("SELECT count(*) FROM file WHERE snapshot IN
+            (SELECT id FROM snapshot WHERE source='cleanup-hits-v1')", [], |r| r.get::<_, u32>(0))?, 0);
+        assert_eq!(conn.execute("DELETE FROM snapshot_result WHERE kind='hits-Large-1'", [])?, 2);
+        Ok(())
+    }).unwrap();
+    // 缺页时不能把残缺的结果当成一次成功的空扫描。
+    assert!(scan(&svc, CleanupMode::Large).is_err());
 }
 
 #[test]

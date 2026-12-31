@@ -34,8 +34,9 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const INVENTORY_OVERLAP: u32 = 32;
-const ROLLUP_OVERLAP: u32 = 64;
+pub(crate) const ROLLUP_OVERLAP: u32 = 64;
 const ROLLUP_MAX_PAGES: u32 = 4096;
+mod cleanup;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +87,8 @@ pub struct Service {
     catalog_init: Arc<Mutex<()>>,
     rules_cache: Arc<Mutex<Option<CachedRules>>>,
     cleanup_cache: Arc<Mutex<HashMap<i64, CachedCleanup>>>,
+    cleanup_db: Arc<Mutex<Option<Db>>>,
+    pending_cleanup: Arc<Mutex<Vec<db::stream::Report>>>,
     history: Arc<Mutex<HistorySearch>>,
     approved_data_dir: Arc<Mutex<Option<PathBuf>>>,
     log_lock: Arc<Mutex<()>>,
@@ -100,6 +103,13 @@ pub struct Service {
     migration_error: Option<String>,
 }
 impl Service {
+    pub fn recycle(&self, action: crate::recycle::Action) -> Result<crate::recycle::Report> {
+        if self.fixture && matches!(action, crate::recycle::Action::Move(_)) {
+            return Err(Error::new("fixture", "合成快照仅供预览，不移动本机文件。"));
+        }
+        crate::recycle::run(&self.config_dir, action)
+    }
+
     #[cfg(test)]
     pub fn new(root: PathBuf, dll: PathBuf, fixture: bool) -> Result<Self> {
         let storage = storage::initialize(root, &[], true, fixture)?;
@@ -128,6 +138,8 @@ impl Service {
             catalog_init: Default::default(),
             rules_cache: Default::default(),
             cleanup_cache: Default::default(),
+            cleanup_db: Default::default(),
+            pending_cleanup: Default::default(),
             approved_data_dir: Default::default(),
             log_lock: Default::default(),
             emitter,
@@ -297,13 +309,27 @@ impl Service {
         drop(queue);
         save()
     }
+    pub fn cleanup_db(&self) -> Result<Db> {
+        let mut slot = lock_or_recover(&self.cleanup_db);
+        if let Some(db) = slot.as_ref() {
+            return Ok(db.clone());
+        }
+        let home = self.data_dir.join(storage::CLEANUP_CACHE);
+        if storage::has_reparse_ancestor(&home) {
+            return Err(Error::new("storage_path", "清理快照目录包含重解析点"));
+        }
+        let db = Db::open_cleanup(home)?;
+        db.write_task(db::hits::discard_incomplete)?;
+        *slot = Some(db.clone());
+        Ok(db)
+    }
+
+    fn for_cleanup(&self) -> Result<Self> {
+        // 两个库的快照编号可重合。复用 SDK 和任务队列，隔离数据库及按编号缓存的报告。
+        Ok(Self { db: self.cleanup_db()?, cleanup_cache: Default::default(), ..self.clone() })
+    }
+
     pub fn start(&self, scope: &str) -> Result<u32> {
-        self.start_inventory(scope, false)
-    }
-    pub fn start_cleanup_snapshot(&self, scope: &str) -> Result<u32> {
-        self.start_inventory(scope, true)
-    }
-    fn start_inventory(&self, scope: &str, cleanup: bool) -> Result<u32> {
         let scope = checked_scope(scope)?;
         let (id, cancel) = self.reserve("inventory", Some(scope.clone()))?;
         let svc = self.clone();
@@ -356,18 +382,9 @@ impl Service {
                     Ok(info) if publish_state == "complete" => {
                         // 只有垃圾清理页主动采集时才核对应用设置。附加证据缺失不能使已发布的快照失效。
                         if !svc.fixture {
-                            let peers = if cleanup {
-                                svc.cleanup_volumes().unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
                             let catalog = lock_or_recover(&svc.catalog).clone();
-                            let rules = cleanup.then(|| svc.rules(&catalog)).transpose();
                             let _ = svc.db.write_task(move |conn| {
                                 db::write_main_cache(conn, &info, "cleanup_roots", 1, &catalog.roots);
-                                if let Some(rules) = rules? {
-                                    db::capture_cleanup_evidence(conn, &info, &rules, &peers)?;
-                                }
                                 Ok(())
                             });
                         }
@@ -970,10 +987,12 @@ impl Service {
             }
             // 来源卷也要能打开对应的快照文件，否则不能使用管理库里残留的位置证据。
             let id = info.id;
-            match self.db.read(move |conn| db::files::bind(conn, id)) {
-                Err(e) if e.code == "snapshot_file" => continue,
-                Err(e) => return Err(e),
-                Ok(_) => {}
+            if info.source != db::hits::SOURCE {
+                match self.db.read(move |conn| db::files::bind(conn, id)) {
+                    Err(e) if e.code == "snapshot_file" => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
             }
             scopes.insert(info.scope.clone());
             volumes.insert(info.volume_id.clone());
@@ -982,6 +1001,134 @@ impl Service {
         snapshots.sort_by(|a, b| a.scope.cmp(&b.scope));
         lock_or_recover(&self.cleanup_cache).retain(|id, _| snapshots.iter().any(|s| s.id == *id));
         Ok(snapshots)
+    }
+
+    pub fn cleanup_c_drive(&self) -> Result<Option<(Snapshot, db::CleanupScan)>> {
+        let peers = self.cleanup_volumes()?;
+        let Some(info) = peers.iter().find(|s| s.scope.eq_ignore_ascii_case(r"C:\")) else {
+            return Ok(None);
+        };
+        let scan = self.scan_cleanup_volume(info, &peers, false)?;
+        Ok(Some((info.clone(), scan)))
+    }
+
+    pub fn finish_cleanup_refresh(&self) -> Result<()> {
+        let store = self.for_cleanup()?;
+        let pending = std::mem::take(&mut *lock_or_recover(&self.pending_cleanup));
+        let ids: Vec<_> = pending.iter().map(|r| r.info.id).collect();
+        let result = store.publish_cleanup(pending);
+        if result.is_err() && !ids.is_empty() {
+            store.db.write_task(move |conn| {
+                for id in ids {
+                    conn.execute("DELETE FROM snapshot WHERE id=?1 AND state='collecting'", [id])?;
+                }
+                Ok(())
+            })?;
+        }
+        result
+    }
+
+    fn publish_cleanup(&self, pending: Vec<db::stream::Report>) -> Result<()> {
+        use db::CleanupMode::*;
+        let peers = if pending.is_empty() { self.cleanup_volumes()? } else { Vec::new() };
+        let custom = self.preferences.custom_rules()?;
+        let signature = db::hits::signature(&custom)?;
+        let mut reports = Vec::new();
+        let mut duplicate_files = Vec::new();
+        for report in pending {
+            if report.signature != signature {
+                return Err(Error::new("cleanup_cache", "刷新期间规则已变化，请重新刷新。"));
+            }
+            if !self.fixture {
+                verify_volume(&report.info)?;
+            }
+            reports.push((report.info, report.pages));
+            duplicate_files.push(report.duplicates);
+        }
+        for snapshot in peers.iter().filter(|s| s.source != db::hits::SOURCE) {
+            let info = snapshot.clone();
+            let peers = peers.clone();
+            let custom = custom.clone();
+            let signature = signature.clone();
+            let prepared = self.db.read(move |conn| {
+                if !db::has_files(conn, info.id)? {
+                    return Ok(None);
+                }
+                let inputs = db::cleanup_inputs(conn, &info, &peers)?;
+                let catalog = Catalog { roots: inputs.roots.unwrap_or_default(), ..Default::default() };
+                let rules = Rules::with_custom(Arc::new(catalog), custom, false)?;
+                let mut pages = Vec::new();
+                for mode in [System, Wechat, Qq, Large] {
+                    if mode == System && !info.scope.eq_ignore_ascii_case(r"C:\") {
+                        continue;
+                    }
+                    let scan = db::scan_diskacc(conn, &info, &rules, mode, &peers)?;
+                    pages.extend(db::hits::pack(&info, mode, scan.files, &signature)?);
+                }
+                let duplicates = db::scan_diskacc(conn, &info, &rules, Duplicates, &peers)?;
+                Ok(Some((pages, duplicates.files)))
+            })?;
+            if let Some((pages, duplicates)) = prepared {
+                reports.push((snapshot.clone(), pages));
+                duplicate_files.push(duplicates);
+            }
+        }
+        // 同名同大小的单项只有在合并各盘后才能排除。界面还会按当前挂载情况复核分组。
+        let mut counts = HashMap::new();
+        for f in duplicate_files.iter().flatten() {
+            *counts.entry((f.name.clone(), f.bytes.clone())).or_insert(0usize) += 1;
+        }
+        for ((info, pages), mut files) in reports.iter_mut().zip(duplicate_files) {
+            files.retain(|f| counts[&(f.name.clone(), f.bytes.clone())] > 1);
+            pages.extend(db::hits::pack(info, Duplicates, files, &signature)?);
+        }
+        self.db.write_task(move |conn| db::hits::publish(conn, reports))
+    }
+
+    pub fn cleanup_page(&self, mode: db::CleanupMode) -> Result<Vec<(Snapshot, db::CleanupScan)>> {
+        if !self.data_dir.join(storage::CLEANUP_CACHE).join("inventory.sqlite3").try_exists()? {
+            return Ok(Vec::new());
+        }
+        let store = self.for_cleanup()?;
+        let peers = store.cleanup_volumes()?;
+        let custom = self.preferences.custom_rules()?;
+        let signature = db::hits::signature(&custom)?;
+        let mut scans = Vec::new();
+        for info in &peers {
+            if mode == db::CleanupMode::System && !info.scope.eq_ignore_ascii_case(r"C:\") {
+                continue;
+            }
+            if info.source == db::hits::SOURCE {
+                let info = info.clone();
+                let signature = signature.clone();
+                scans.push(store.db.read(move |conn| {
+                    let scan = db::hits::load(conn, &info, mode, &signature)?;
+                    Ok((info, scan))
+                })?);
+                continue;
+            }
+            // 兼容旧版完整清理快照，下一次主动刷新时才改存命中清单。
+            if mode == db::CleanupMode::System {
+                scans.push((info.clone(), store.scan_cleanup_volume(info, &peers, false)?));
+                continue;
+            }
+            let info = info.clone();
+            let peers = peers.clone();
+            let custom = custom.clone();
+            let scan = store.db.read(move |conn| {
+                // 没有文件索引的旧卷不能阻止其他盘的专项扫描。
+                if !db::has_files(conn, info.id)? {
+                    return Ok(None);
+                }
+                let inputs = db::cleanup_inputs(conn, &info, &peers)?;
+                let catalog = Catalog { roots: inputs.roots.unwrap_or_default(), ..Default::default() };
+                let rules = Rules::with_custom(Arc::new(catalog), custom, false)?;
+                let scan = db::scan_diskacc(conn, &info, &rules, mode, &peers)?;
+                Ok(Some((info, scan)))
+            })?;
+            scans.extend(scan);
+        }
+        Ok(scans)
     }
 
     pub fn cleanup_snapshots(&self) -> Result<Vec<(Snapshot, db::CleanupScan)>> {
@@ -2054,7 +2201,7 @@ pub fn verify_volume(info: &Snapshot) -> Result<()> {
     verify_mount(&info.scope, &info.volume_id)
 }
 
-fn verify_mount(scope: &str, expected: &str) -> Result<()> {
+pub(crate) fn verify_mount(scope: &str, expected: &str) -> Result<()> {
     if expected.is_empty() || volume_id(scope) != expected {
         return Err(Error::new(
             "volume_changed",
@@ -2230,7 +2377,7 @@ mod tests {
         let svc = Service::new(home.0.clone(), home.0.join("missing.dll"), true)?;
         let id = svc.db.call(|conn| {
             let id = db::begin(conn, r"C:\", "test", true, true, None)?;
-            let dir = r"C:\Roaming\Tencent\QQTempSys";
+            let dir = r"C:\Roaming\2345SoftMgr\update";
             let rows = vec![NativeRow {
                 path: dir.into(), attributes: Some(16), bytes: Some(10), modified: None,
             }];
@@ -2238,7 +2385,7 @@ mod tests {
             db::insert(conn, id, db::prepare(r"C:\", rows, &rules, &[])?)?;
             let node = db::find_directory(conn, id, dir)?.id;
             db::insert_files(conn, id, &[db::StoredFile {
-                parent_id: Some(node), name: "abcdefghijklmnopqrstuvw.jpg".into(),
+                parent_id: Some(node), name: "package.exe".into(),
                 bytes: Some(10), modified: Some(1_800_000_000_000), attrs: Some(32),
             }], true)?;
             db::finish(conn, id, "complete")?;

@@ -1,6 +1,20 @@
 use super::{directories_by_ids, files};
+pub(crate) use extended::diskacc::scan as scan_diskacc;
+pub(crate) use extended::diskacc::stream;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupMode {
+    #[default]
+    System,
+    Wechat,
+    Qq,
+    Large,
+    Duplicates,
+}
 mod extended;
-pub(crate) use extended::capture_cleanup_evidence;
+pub(crate) mod hits;
+pub mod preview;
 const SPECIAL: u32 = inspect::ATTR_REPARSE_POINT
     | inspect::ATTR_OFFLINE
     | inspect::ATTR_RECALL_ON_OPEN
@@ -39,9 +53,10 @@ impl CleanupInputs {
             hash.update(include_bytes!("../../rules/builtin.json"));
             hash.update(include_bytes!("../../rules/cleanup/templates.json"));
             hash.update(include_bytes!("../../rules/cleanup/retention.json"));
+            hash.update(include_bytes!("../../rules/cleanup/diskacc.json"));
             hash.finish()
         });
-        let kind = if catalog.observed == 0 { "cleanup-roots-v1" } else { "cleanup-v1" };
+        let kind = if catalog.observed == 0 { "cleanup-roots-v3" } else { "cleanup-v3" };
         let locations: Vec<_> = catalog.records.iter().map(|r| &r.location).collect();
         super::derived::Key::new(&self.snapshot, &self.snapshot, kind, (
             self, rules.as_ref(), custom, infer, &catalog.roots, &catalog.records,
@@ -98,7 +113,7 @@ pub(crate) fn cleanup_inputs(
     })
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CleanupScan {
     pub candidates: Vec<Directory>,
     pub candidate_files: HashMap<i64, super::RollupSize>,
@@ -111,6 +126,13 @@ pub struct CleanupScan {
 }
 
 impl CleanupScan {
+    pub fn recommendation(file: &FileEntry) -> Option<bool> {
+        let at = &file.attribution;
+        at.candidates.first()?.id.starts_with("diskacc:").then_some(
+            at.classification.deletability == Deletability::Deletable
+        )
+    }
+
     pub(crate) fn cacheable(&self) -> bool {
         self.candidates.len() + self.files.len() + self.protected.len()
             + self.references.len() + self.retained.len()
@@ -341,9 +363,9 @@ pub(super) fn cleanup_filter(include_protected: bool) -> Result<String> {
         ""
     };
     Ok(format!(
-        "({protected}attrs & {SPECIAL} <> 0
+        "({protected}attrs & {SPECIAL} <> 0 OR deletability='official_tool_only'
            OR (system_scope<>'system_core' AND (bytes IS NULL OR bytes>0 OR size_state='partial')
-             AND ((deletability IN ('deletable','conditional_delete','official_tool_only')
+             AND ((deletability IN ('deletable','conditional_delete')
                AND (junk_class IN ('junk','suspected_junk','rebuildable_cache','log_temp')
                     OR purpose IN ('dependency_store','build_output')))
                OR (deletability='unknown' AND lower(name) IN ({names})))))"
@@ -380,6 +402,26 @@ pub(crate) fn cleanup_with_hints(
     peers: &[Snapshot],
     hinted: &mut HashSet<i64>,
 ) -> Result<CleanupScan> {
+    let info = super::snapshot(conn, id)?;
+    if info.scope.eq_ignore_ascii_case(r"C:\") {
+        // 只按原规则选文件，目录分析不能补入整棵子树或覆盖原表的排除条件。
+        return scan_diskacc(conn, &info, rules, CleanupMode::System, peers);
+    }
+    directory_scan(conn, id, rules, peers, hinted)
+}
+
+#[cfg(test)]
+pub(super) fn directory_candidates(conn: &Connection, id: i64, rules: &Rules) -> Result<CleanupScan> {
+    directory_scan(conn, id, rules, &[], &mut HashSet::new())
+}
+
+fn directory_scan(
+    conn: &Connection,
+    id: i64,
+    rules: &Rules,
+    peers: &[Snapshot],
+    hinted: &mut HashSet<i64>,
+) -> Result<CleanupScan> {
     let special = SPECIAL;
     let schema = files::bind(conn, id)?;
     let full = super::has_schema_index(conn, &schema, "directory_full_path")?;
@@ -396,20 +438,26 @@ pub(crate) fn cleanup_with_hints(
     let mut hints = HashMap::new();
     let references = rules.protected_scan_paths();
     let mut reference_ids = Vec::new();
+    let mut official = Vec::new();
     while let Some(row) = rows.next()? {
         let mut path: String = row.get(1)?;
         let policy: String = row.get(2)?;
         let attrs: Option<u32> = row.get(3)?;
         let special_path = attrs.is_some_and(|bits| bits & special != 0);
         let node: i64 = row.get(0)?;
-        if special_path {
+        let tool_only = policy == "official_tool_only";
+        if tool_only && !special_path {
+            official.push((path.clone(), node));
+        }
+        // 只读目录同时挡住父目录全选和子目录里的文件规则。
+        if special_path || tool_only {
             links.insert(path.clone());
         } else if policy == "do_not_delete" && references.contains_key(&path) {
             reference_ids.push(node);
         }
         // 路径末尾补分隔符，避免 Cache-old 排在 Cache 与它的子目录之间。
         path.push('\\');
-        if special_path || policy == "do_not_delete" {
+        if special_path || tool_only || policy == "do_not_delete" {
             protected.push((path, node));
             continue;
         }
@@ -417,6 +465,11 @@ pub(crate) fn cleanup_with_hints(
             let Some(hint) = rules.scan_hint(Path::new(&path), attrs) else {
                 continue;
             };
+            if hint.classification.deletability == Deletability::OfficialToolOnly {
+                links.insert(path.trim_end_matches('\\').to_owned());
+                protected.push((path, node));
+                continue;
+            }
             hints.insert(node, hint);
         }
         candidates.push((path, node));
@@ -546,15 +599,15 @@ pub(crate) fn cleanup_with_hints(
         c.precondition = Some("受保护，仅用于核对占用，不计入清理候选。".into());
         true
     });
+    let official: Vec<_> = official.into_iter().filter_map(|(path, node)| {
+        let parent = Path::new(&path).parent()?.to_str()?;
+        (!under_link(parent, &links)).then_some(node)
+    }).collect();
+    displayed.extend(directories_by_ids(conn, id, &official)?);
     let mut report = CleanupScan {
         candidates: rows,
-        candidate_files: HashMap::new(),
         protected: displayed,
-        references: Vec::new(),
-        retained: Vec::new(),
-        retained_files: HashMap::new(),
-        explorer_history: false,
-        files: Vec::new(),
+        ..Default::default()
     };
     review::scan(conn, id, rules, &mut report, &links, special, peers)?;
     if report.references.is_empty() {

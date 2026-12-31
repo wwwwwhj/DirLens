@@ -461,13 +461,17 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     if data.len() > MAX_JSON {
         return Err(Error::new("limits", "本地配置 JSON 超出大小上限"));
     }
+    write_atomic(path, &data)
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("{}-{}-{seq}.tmp", now(), std::process::id()));
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temp)?;
-    let result = file.write_all(&data).and_then(|()| file.sync_all());
+    let result = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
     let result = result.and_then(|()| {
         for attempt in 0..8 {

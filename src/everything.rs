@@ -358,6 +358,33 @@ fn path_search(prefix: &str, path: &Path) -> Vec<u16> {
         .collect()
 }
 
+pub(crate) fn cleanup_search(scope: &str, roots: &[PathBuf], minimum: i64) -> Vec<u16> {
+    let all = || path_search("file: path:", Path::new(scope));
+    // 根目录规则覆盖整盘，过多分支也会让 Everything 在每次翻页时重复做昂贵的路径匹配。
+    if roots.len() > 8 {
+        return all();
+    }
+    let mut query = format!(r#"file: path:"{scope}" <size:{minimum}..{}"#, i64::MAX);
+    for root in roots {
+        let Some(path) = root.to_str() else {
+            return all();
+        };
+        if root.parent().is_none()
+            || !crate::model::valid_absolute_path(path)
+            || !crate::model::in_scope(scope, root)
+            || path.contains('%')
+        {
+            return all();
+        }
+        query.push_str(&format!(r#"|path:"{path}\""#));
+    }
+    query.push('>');
+    if query.len() > 4096 {
+        return all();
+    }
+    query.encode_utf16().chain([0]).collect()
+}
+
 fn direct_file_search_with_prefix(prefix: &str, path: &Path) -> Vec<u16> {
     if !path
         .as_os_str()
@@ -557,6 +584,34 @@ impl Everything {
             cancel,
         )
     }
+    pub(crate) fn cleanup_children(
+        &self,
+        dir: &Path,
+        offset: u32,
+        modified: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        // 规则中的目录大小写可能与索引不同，且只请求已开启索引的字段。
+        // 先按路径前缀缩小范围，避免 parent: 在全索引逐项比较。调用方仍复核直接父目录。
+        let search = match dir.to_str() {
+            Some(path) if crate::model::valid_absolute_path(path) && !path.contains('%') => {
+                path_search("file: path:", &subtree_path_with_sep(dir))
+            }
+            _ => direct_file_search_with_prefix("file: ", dir),
+        };
+        self.request(
+            Query {
+                search,
+                offset,
+                max: ROLLUP_BATCH,
+                flags: FULL_PATH | SIZE | ATTRIBUTES | if modified { DATE_MODIFIED } else { 0 },
+                sort: PATH_ASC,
+                files: true,
+                require_size: false,
+            },
+            cancel,
+        )
+    }
     pub fn largest_files(
         &self,
         root: &Path,
@@ -652,31 +707,76 @@ impl Everything {
         date_modified: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Batch> {
-        let fetch = |max| {
-            self.request(
+        let flags = FULL_PATH
+            | if file_size { SIZE } else { 0 }
+            | if attributes { ATTRIBUTES } else { 0 }
+            | if date_modified { DATE_MODIFIED } else { 0 };
+        self.index_batch(
+            &path_search("file: path:", Path::new(scope)),
+            offset,
+            flags,
+            true,
+            4 * ROLLUP_BATCH,
+            cancel,
+        )
+    }
+
+    pub(crate) fn cleanup_directories(
+        &self,
+        scope: &str,
+        offset: u32,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        self.index_batch(
+            &path_search("folder: path:", Path::new(scope)),
+            offset,
+            FULL_PATH | ATTRIBUTES,
+            false,
+            ROLLUP_BATCH,
+            cancel,
+        )
+    }
+
+    pub(crate) fn cleanup_files(
+        &self,
+        search: &[u16],
+        offset: u32,
+        modified: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        let flags = FULL_PATH | SIZE | ATTRIBUTES | if modified { DATE_MODIFIED } else { 0 };
+        // 文件预筛会在每次翻页时重新执行。适当扩大文件页，同时给预取和匹配各留一页空间。
+        self.index_batch(search, offset, flags, true, 3 * BATCH, cancel)
+    }
+
+    fn index_batch(
+        &self,
+        search: &[u16],
+        offset: u32,
+        flags: u32,
+        files: bool,
+        mut max: u32,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Batch> {
+        // 减少整卷 IPC 往返。超长路径使回复超限时仅重取当前页，格式或内容校验失败仍直接报错。
+        loop {
+            let result = self.request(
                 Query {
-                    search: path_search("file: path:", Path::new(scope)),
+                    search: search.to_vec(),
                     offset,
                     max,
-                    flags: FULL_PATH
-                        | if file_size { SIZE } else { 0 }
-                        | if attributes { ATTRIBUTES } else { 0 }
-                        | if date_modified { DATE_MODIFIED } else { 0 },
+                    flags,
                     sort: PATH_ASC,
-                    files: true,
+                    files,
                     require_size: false,
                 },
                 cancel.clone(),
-            )
-        };
-        // 减少整卷 IPC 往返。超长路径使回复超限时仅重取当前页，格式或内容校验失败仍直接报错。
-        for max in [4 * ROLLUP_BATCH, 2 * ROLLUP_BATCH] {
-            match fetch(max) {
-                Err(e) if e.code == "sdk_reply_size" => continue,
+            );
+            match result {
+                Err(e) if e.code == "sdk_reply_size" && max > ROLLUP_BATCH => max /= 2,
                 result => return result,
             }
         }
-        fetch(ROLLUP_BATCH)
     }
 
     pub fn query_rollup(&self, scope: &str, offset: u32, cancel: Arc<AtomicBool>) -> Result<Batch> {
@@ -1123,6 +1223,21 @@ enum WaitResult {
 mod tests {
     use super::*;
     use crate::model::{TestDir, in_scope};
+
+    #[test]
+    fn cleanup_search_covers_large_files_and_all_target_subtrees() {
+        let query = |roots: &[PathBuf]| {
+            let encoded = cleanup_search(r"D:\", roots, 2097152);
+            String::from_utf16(&encoded[..encoded.len() - 1]).unwrap()
+        };
+        assert_eq!(
+            query(&[r"d:\chat files".into()]),
+            r#"file: path:"D:\" <size:2097152..9223372036854775807|path:"d:\chat files\">"#
+        );
+        for root in [r"D:\", r"C:\other", r"D:\%temp%", r"D:\bad|query"] {
+            assert_eq!(query(&[root.into()]), r#"file: path:"D:\""#);
+        }
+    }
 
     #[test]
     fn rejects_truncated_or_inconsistent_sdk_buffers() {

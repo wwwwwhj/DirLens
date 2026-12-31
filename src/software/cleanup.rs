@@ -22,14 +22,6 @@ pub(crate) fn has_value(key: &str, pattern: Option<&regex::Regex>, field: &str) 
     present
 }
 
-pub(crate) fn search_history_present() -> bool {
-    has_value(
-        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
-        None,
-        "0",
-    )
-}
-
 // 状态未知、启动中、暂停中均不能视为服务已停止。
 pub(crate) fn service_stopped(name: &str) -> bool {
     use windows::Win32::System::Services::*;
@@ -92,6 +84,113 @@ pub(crate) fn windows_version() -> Option<&'static str> {
         10240..22000 => Some("win10"),
         _ => None,
     }
+}
+
+fn file_version(path: &Path) -> Option<[u32; 4]> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
+        VerQueryValueW,
+    };
+    let path = HSTRING::from(path);
+    unsafe {
+        let len = GetFileVersionInfoSizeW(&path, None);
+        if !(1..=1024 * 1024).contains(&len) {
+            return None;
+        }
+        let mut info = vec![0u8; len as usize];
+        GetFileVersionInfoW(&path, None, len, info.as_mut_ptr().cast()).ok()?;
+        let mut ptr = std::ptr::null_mut();
+        let mut size = 0;
+        if !VerQueryValueW(info.as_ptr().cast(), w!("\\"), &mut ptr, &mut size).as_bool()
+            || ptr.is_null()
+            || (size as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let fixed = ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let (hi, lo) = (fixed.dwFileVersionMS, fixed.dwFileVersionLS);
+        (fixed.dwSignature == VS_FFI_SIGNATURE as u32).then_some([
+            hi >> 16,
+            hi & 0xffff,
+            lo >> 16,
+            lo & 0xffff,
+        ])
+    }
+}
+
+fn edge_version(display: &str, beacon: Option<&str>, exe: [u32; 4]) -> Option<String> {
+    // 更新期间三处版本可能不同，按原脚本保留其中最低版本及其后的所有版本。
+    let mut lowest = exe;
+    for raw in [Some(display), beacon].into_iter().flatten() {
+        let parts: Vec<u32> = raw
+            .split('.')
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()
+            .ok()?;
+        lowest = lowest.min(parts.try_into().ok()?);
+    }
+    let [a, b, c, d] = lowest;
+    Some(format!("{a}.{b}.{c}.{d}"))
+}
+
+fn uninstall_entry(catalog: &Catalog, subkey: PCWSTR) -> Option<(PathBuf, String)> {
+    let key = [KEY_WOW64_32KEY, KEY_WOW64_64KEY]
+        .into_iter()
+        .find_map(|view| Key::open(HKEY_LOCAL_MACHINE, subkey, view).ok())?;
+    let display = key.text(w!("DisplayVersion"))?;
+    let installer = registry_location(&key.text(w!("UninstallString"))?, false, &catalog.roots)?;
+    Some((installer, display))
+}
+
+pub(crate) fn wechat_install(catalog: &Catalog) -> Option<(PathBuf, String)> {
+    let (installer, version) = uninstall_entry(
+        catalog,
+        w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WeChat"),
+    )?;
+    let app = installer.parent()?.join("WeChat");
+    let windows = catalog.roots.get("Windows")?;
+    (in_scope(r"C:\", windows) && in_scope(r"C:\", &app)).then_some((app, version))
+}
+
+pub(crate) fn edge_core(catalog: &Catalog) -> Option<PathBuf> {
+    let (installer, display) = uninstall_entry(
+        catalog,
+        w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Microsoft Edge"),
+    )?;
+    let app = installer.parent()?.parent()?;
+    if !in_scope(r"C:\", app)
+        || !app
+            .to_str()?
+            .to_ascii_lowercase()
+            .ends_with(r"\edge\application")
+    {
+        return None;
+    }
+    let beacon = Key::open(
+        HKEY_CURRENT_USER,
+        w!("SOFTWARE\\Microsoft\\Edge\\BLBeacon"),
+        KEY_WOW64_32KEY,
+    )
+    .ok()
+    .and_then(|key| key.text(w!("version")));
+    let exe = file_version(&app.join("msedge.exe"))?;
+    let version = edge_version(&display, beacon.as_deref(), exe)?;
+    Some(app.parent()?.parent()?.join("EdgeCore").join(version))
+}
+
+#[test]
+fn edge_uses_lowest_complete_version() {
+    let pick = |display, beacon| edge_version(display, beacon, [157, 0, 1, 10]);
+    assert_eq!(
+        pick("157.0.1.11", Some("157.0.1.9")).as_deref(),
+        Some("157.0.1.9")
+    );
+    assert_eq!(pick("156.0.1.1", None).as_deref(), Some("156.0.1.1"));
+    assert_eq!(
+        pick("158.0.1.1", Some("159.0.1.1")).as_deref(),
+        Some("157.0.1.10")
+    );
+    assert!(pick("157.0.1", None).is_none());
 }
 
 // 仅内置的位置映射可以查询注册表。命令行参数不参与路径拼接。

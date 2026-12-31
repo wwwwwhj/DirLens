@@ -37,6 +37,7 @@ const LEGACY_LOCK_FILE: &str = "session.lock";
 const DATA_MARKER_FILE: &str = ".dir-lens-data";
 const DATA_MARKER: &[u8] = b"dir-lens-data\n";
 const DEFAULT_SUBDIR: &str = "DirLensData";
+pub(crate) const CLEANUP_CACHE: &str = "cleanup-cache";
 const DATABASE_FILES: [&str; 3] = [
     "inventory.sqlite3",
     "inventory.sqlite3-wal",
@@ -282,6 +283,25 @@ pub(crate) fn drive_free_bytes(path: &Path) -> Result<u64> {
     Ok(available)
 }
 
+// 持有各级目录句柄，不共享删除权限，避免检查后目录被替换为联接点。
+pub(crate) fn pin_directory(dir: &Path) -> Result<File> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    let flags = crate::inspect::decode_attributes(Some(meta.file_attributes()));
+    if !meta.is_dir() || flags.reparse_point || flags.offline || flags.cloud_placeholder || flags.cloud_partial {
+        return Err(Error::new("storage_path", "路径包含链接、离线或无效目录"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn is_reparse_point(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
@@ -312,7 +332,7 @@ fn directory_id(dir: &Path, config_dir: &Path) -> Result<String> {
     if !same_path(dir, config_dir) {
         verify_marker(dir)?;
     }
-    for name in ["analysis", "webview"] {
+    for name in ["analysis", CLEANUP_CACHE, "webview"] {
         let path = dir.join(name);
         if path.try_exists()? && (!path.is_dir() || is_reparse_point(&path)?) {
             return Err(Error::new("storage_path", "应用子目录不是普通目录"));
@@ -329,11 +349,16 @@ fn file_id(path: &Path) -> Result<String> {
     handle_id(&file)
 }
 
-fn handle_id(file: &File) -> Result<String> {
+pub(crate) fn handle_info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // 句柄在调用期间保持打开。卷序列号和文件索引共同标识当前目录。
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
         .map_err(|e| Error::new("storage_path", format!("无法核验数据目录身份 ({e})")))?;
+    Ok(info)
+}
+
+fn handle_id(file: &File) -> Result<String> {
+    let info = handle_info(file)?;
     Ok(format!(
         "{:08x}:{:08x}{:08x}",
         info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
@@ -351,8 +376,7 @@ pub(crate) fn payload_id(file: &File) -> Result<String> {
 // 先取得删除句柄，再核对该句柄指向的文件。名字在验证后变化也不会删到另一个文件。
 pub(crate) fn unlink_payload(path: &Path, expected: &str) -> Result<()> {
     use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FileDispositionInfo, SetFileInformationByHandle,
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     };
     let file = OpenOptions::new()
         .access_mode((FILE_READ_ATTRIBUTES | DELETE).0)
@@ -361,6 +385,15 @@ pub(crate) fn unlink_payload(path: &Path, expected: &str) -> Result<()> {
     if payload_id(&file)? != expected {
         return Err(Error::new("snapshot_file", "快照身份已改变，已保留文件"));
     }
+    unlink_handle(&file)
+        .map_err(|e| Error::new("snapshot_file", format!("暂时无法释放快照 ({e})")))?;
+    Ok(())
+}
+
+pub(crate) fn unlink_handle(file: &File) -> windows::core::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: 句柄保持打开，传入结构的大小和信息类完全匹配。
     unsafe {
@@ -371,8 +404,6 @@ pub(crate) fn unlink_payload(path: &Path, expected: &str) -> Result<()> {
             std::mem::size_of_val(&disposition) as u32,
         )
     }
-    .map_err(|e| Error::new("snapshot_file", format!("暂时无法释放快照 ({e})")))?;
-    Ok(())
 }
 
 fn verified_directory_id(dir: &Path, config_dir: &Path, expected: Option<&str>) -> Result<String> {
@@ -542,12 +573,12 @@ pub fn validate_target(
         } else {
             &target
         };
-        let dest_analysis = dest.join("analysis");
         for db_file in DATABASE_FILES
             .into_iter()
             .chain(["inventory.sqlite3-journal"])
         {
-            if dest_analysis.join(db_file).try_exists()? {
+            if dest.join("analysis").join(db_file).try_exists()?
+                || dest.join(CLEANUP_CACHE).join(db_file).try_exists()? {
                 return Err(Error::new(
                     "storage_path",
                     if returning_default {
@@ -841,8 +872,10 @@ fn cleanup_managed_data(dir: &Path, config_dir: &Path, expected: &str) -> bool {
     };
     let mut ok = true;
     // 只移除应用管理的文件，目录中若有其他数据则原样保留。
-    let analysis = dir.join("analysis");
-    if analysis.exists() {
+    for analysis in [dir.join("analysis"), dir.join(CLEANUP_CACHE)] {
+        if !analysis.exists() {
+            continue;
+        }
         if !matches!(is_reparse_point(&analysis), Ok(false)) {
             return false;
         }
@@ -971,12 +1004,12 @@ impl PendingFiles<'_> {
         let identity = copy_identity(temp)?;
         if let Some((dir, cfg)) = &mut self.plan {
             // 先记下临时文件身份，同卷重命名保持文件 ID。意外退出时只撤销本次已发布的副本。
+            let mut name = dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if dst.parent().is_some_and(|p| p.ends_with(CLEANUP_CACHE)) {
+                name = format!("{CLEANUP_CACHE}/{name}");
+            }
             cfg.published.push(PublishedFile {
-                name: dst
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
+                name,
                 identity: identity.clone(),
             });
             save_config(dir, cfg)?;
@@ -1005,7 +1038,12 @@ impl PendingFiles<'_> {
     }
 
     fn database(&mut self, src: &Path, dst: &Path, read_only: bool) -> Result<()> {
-        let analysis = dst.join("analysis");
+        let folder = if src.parent().is_some_and(|p| p.ends_with(CLEANUP_CACHE)) {
+            CLEANUP_CACHE
+        } else {
+            "analysis"
+        };
+        let analysis = dst.join(folder);
         if analysis.try_exists()? && is_reparse_point(&analysis)? {
             return Err(Error::new("storage_path", "目标数据库目录包含重解析点"));
         }
@@ -1057,8 +1095,15 @@ fn recover_copies(cfg: &mut StorageConfig, target: &Path) -> Result<()> {
             "settings.json" | "user-rules.json" | "activity.log" | "activity.previous.log" => {
                 target.join(&file.name)
             }
-            name if name == "inventory.sqlite3" || crate::db::files::valid_name(name) => {
-                let analysis = target.join("analysis");
+            path => {
+                let (folder, name) = match path.strip_prefix("cleanup-cache/") {
+                    Some(name) => (CLEANUP_CACHE, name),
+                    None => ("analysis", path),
+                };
+                if name != "inventory.sqlite3" && !crate::db::files::valid_name(name) {
+                    return Err(Error::new("storage_path", "迁移记录包含未知文件"));
+                }
+                let analysis = target.join(folder);
                 if analysis.try_exists()? && is_reparse_point(&analysis)? {
                     return Err(Error::new("storage_path", "目标数据库目录包含重解析点"));
                 }
@@ -1070,9 +1115,8 @@ fn recover_copies(cfg: &mut StorageConfig, target: &Path) -> Result<()> {
                         ));
                     }
                 }
-                analysis.join(&file.name)
+                analysis.join(name)
             }
-            _ => return Err(Error::new("storage_path", "迁移记录包含未知文件")),
         };
         if !path.try_exists()? {
             continue;
@@ -1244,6 +1288,10 @@ fn migrate(
     files.copy(source, target, &PREFERENCE_FILES)?;
     files.copy(source, target, &["activity.log", "activity.previous.log"])?;
     files.database(&db, target, false)?;
+    let cleanup = source.join(CLEANUP_CACHE).join("inventory.sqlite3");
+    if cleanup.try_exists()? {
+        files.database(&cleanup, target, false)?;
+    }
     if directory_id(source, config_dir)? != source_id
         || directory_id(target, config_dir)? != target_id
     {
@@ -1491,14 +1539,18 @@ pub fn managed_file_sizes(dir: &Path) -> Result<(u64, u64)> {
             _ => Err(Error::new("storage_path", "无法核验数据文件大小")),
         }
     };
-    let analysis = dir.join("analysis");
     let mut cache = 0u64;
-    for name in DATABASE_FILES {
-        cache = cache.saturating_add(size(analysis.join(name))?);
-    }
-    for name in crate::db::files::registered(&analysis.join("inventory.sqlite3"), false)? {
-        for suffix in ["", "-journal", "-shm", "-wal"] {
-            cache = cache.saturating_add(size(analysis.join(format!("{name}{suffix}")))?);
+    for analysis in [dir.join("analysis"), dir.join(CLEANUP_CACHE)] {
+        if analysis.try_exists()? && is_reparse_point(&analysis)? {
+            return Err(Error::new("storage_path", "数据库目录包含重解析点"));
+        }
+        for name in DATABASE_FILES {
+            cache = cache.saturating_add(size(analysis.join(name))?);
+        }
+        for name in crate::db::files::registered(&analysis.join("inventory.sqlite3"), false)? {
+            for suffix in ["", "-journal", "-shm", "-wal"] {
+                cache = cache.saturating_add(size(analysis.join(format!("{name}{suffix}")))?);
+            }
         }
     }
     let logs =
@@ -1557,10 +1609,15 @@ mod tests {
         fs::create_dir_all(config_dir.join("webview")).unwrap();
         fs::write(config_dir.join("webview").join("cache.bin"), b"wv").unwrap();
         fs::write(config_dir.join("activity.log"), b"log-line\n").unwrap();
+        let cleanup = config_dir.join(CLEANUP_CACHE);
+        fs::create_dir(&cleanup).unwrap();
+        let cleanup_db = cleanup.join("inventory.sqlite3");
+        Connection::open(&cleanup_db).unwrap().execute_batch("CREATE TABLE cleanup_only(id INTEGER);").unwrap();
         let database_bytes = fs::metadata(analysis.join("inventory.sqlite3"))
             .unwrap()
             .len()
-            + fs::metadata(analysis.join(payload)).unwrap().len();
+            + fs::metadata(analysis.join(payload)).unwrap().len()
+            + fs::metadata(&cleanup_db).unwrap().len();
         fs::write(analysis.join("unrelated.bin"), b"not part of the database").unwrap();
         assert_eq!(
             managed_file_sizes(&config_dir).unwrap(),
@@ -1609,6 +1666,9 @@ mod tests {
         assert!(!analysis.join("inventory.sqlite3").exists());
         assert!(!analysis.join(payload).exists());
         assert!(resolved.join("analysis").join(payload).is_file());
+        assert!(!cleanup_db.exists());
+        assert!(Connection::open(resolved.join(CLEANUP_CACHE).join("inventory.sqlite3")).unwrap()
+            .table_exists(None, "cleanup_only").unwrap());
         assert!(analysis.join("unrelated.bin").is_file());
         assert!(!config_dir.join("webview").exists());
         assert!(custom_parent.join("existing.txt").is_file());

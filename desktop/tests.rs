@@ -204,6 +204,36 @@ fn drive_cards_scroll_without_changing_the_workspace() {
 }
 
 #[test]
+fn recycle_without_snapshot_confirms_before_permanent_deletion() {
+    use dir_lens::recycle::State;
+    let temp = TestDir::new("recycle-ui");
+    let mut app = Lens::new(temp.0.clone(), true);
+    let mut step = driver();
+    step(&mut app, None, "");
+    app.navigate(Tab::Recycle);
+    step(&mut app, None, "");
+    assert!(app.snap.is_none() && app.recycle.entries.is_empty());
+    let mut ctx = Context::new(style(Theme::light()));
+    let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
+    click_at(&mut ctx, &mut surface, &mut app, (1340., 28.));
+    step(&mut app, None, "");
+    assert_eq!(app.recycle.entries.len(), 3, "{}", app.notice);
+    assert!(app.recycle.entries.iter().all(|e| e.state == State::Stored));
+    dpi(&mut app, 1400, 880, 1., "recycle");
+    dpi_dark(&mut app, 760, 580, 1., "recycle-small");
+    click_at(&mut ctx, &mut surface, &mut app, (1335., 87.));
+    assert!(matches!(&app.admin.confirm, Some(admin::Confirm::Purge(keys)) if keys.len() == 3));
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.admin.confirm.is_none());
+    // 恢复整批仍能取回全部文件，取消清空后没有后台删除。
+    let mut ctx = Context::new(style(Theme::light()));
+    click_at(&mut ctx, &mut surface, &mut app, (1320., 219.));
+    step(&mut app, None, "");
+    assert!(app.recycle.entries.iter().all(|e| e.state == State::Restored && e.original.is_file()));
+}
+
+#[test]
 fn virtual_memory_guidance_refreshes_without_snapshot() {
     use dir_lens::diagnostics::{PageFile, Policy, Pressure, SystemDrive};
 
@@ -256,17 +286,63 @@ fn virtual_memory_guidance_refreshes_without_snapshot() {
 }
 
 #[test]
+fn cleanup_refresh_runs_once_per_volume_and_stops_on_cancel() {
+    let temp = TestDir::new("cleanup-refresh");
+    let mut app = Lens::new(temp.0.clone(), true);
+    let (_, requests, _) = app.start.take().unwrap();
+    app.tab = Tab::Cleanup;
+    app.cleanup_mode = dir_lens::db::CleanupMode::Wechat;
+    add_sample_drives(&mut app);
+    let mut c = app.drives[0].clone();
+    c.scope = r"C:\".into();
+    c.volume_id = "system".into();
+    app.drives.insert(0, c);
+    app.drives[3].volume_id = app.drives[1].volume_id.clone();
+    app.drives[4].volume_id.clear();
+    let drives = app.drives[..5].to_vec();
+    for cancel in [false, true] {
+        app.pending = false;
+        app.cleanup_refresh = Some(Default::default());
+        app.receive(Event::Drives(drives.clone()));
+        for (scope, state) in [(r"D:\", "failed"), (r"E:\", if cancel { "cancelled" } else { "complete" }), (r"C:\", "complete")] {
+            assert!(matches!(requests.try_recv(), Ok(Work::Start(Task::CleanupInventory, s)) if s == scope));
+            let mut job = Job {
+                id: 1, kind: "inventory", state: "running", scope: Some(scope.into()),
+                started: 0, finished: None, snapshot_id: None, downloaded: 0,
+                listed_total: None, first_batch_ms: None, error: None,
+            };
+            app.receive(Event::Progress(job.clone()));
+            job.finished = Some(1);
+            job.state = state;
+            app.receive(Event::Progress(job));
+            if state == "cancelled" { break; }
+        }
+        assert!(app.cleanup_refresh.is_none());
+        if !cancel {
+            assert!(matches!(requests.try_recv(), Ok(Work::FinishCleanup(dir_lens::db::CleanupMode::Wechat))));
+        }
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
 fn mixed_pages_annotation_and_cancel() {
+    use dir_lens::db;
     let temp = TestDir::new("desktop-fixture");
+    let snapshots = |folder: &str| {
+        let conn = db::open_readonly(&temp.0.join(folder)).unwrap();
+        db::all_snapshots(&conn).unwrap()
+    };
     let home = temp.0.clone();
     let mut app = Lens::new(home, true);
     let mut step = driver();
     step(&mut app, None, "");
     app.tree.filter.sort = Sort::Name;
     app.navigate(Tab::Cleanup);
-    assert!(app.pending && app.pending_label == "正在扫描本地快照…");
+    assert!(app.pending && app.pending_label == "正在匹配清理规则…");
     step(&mut app, None, "");
     assert!(app.analysis.cleanup.is_none() && app.notice.is_empty());
+    assert!(!temp.0.join("cleanup-cache/inventory.sqlite3").exists());
     dpi(&mut app, 1400, 880, 1., "cleanup-first-run");
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
@@ -276,6 +352,14 @@ fn mixed_pages_annotation_and_cancel() {
     app.receive(Event::Cleanup(Err(Error::new("read_error", "无法读取快照"))));
     assert!(app.analysis.cleanup.is_some() && app.analysis.cleanup_error.is_none());
     app.navigate(Tab::Tree);
+    assert!(app.snap.is_none() && app.history.snapshots.is_empty());
+    assert!(snapshots("analysis").is_empty());
+    assert_eq!(snapshots("cleanup-cache").len(), 1);
+    let cache = temp.0.join("cleanup-cache");
+    assert!(!cache.read_dir().unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("snapshot-")));
+    assert_eq!(snapshots("cleanup-cache")[0].source, "cleanup-hits-v1");
+    app.task(Task::Inventory);
+    step(&mut app, None, "");
     assert_eq!(
         app.snap.as_ref().map(|s| s.count),
         Some(100_000),
@@ -555,14 +639,18 @@ fn mixed_pages_annotation_and_cancel() {
     app.navigate(Tab::Cleanup);
     step(&mut app, None, "");
     let before = app.analysis.cleanup.as_ref().unwrap().volumes[0].id;
-    click_at(&mut ctx, &mut surface, &mut app, (1230., 38.));
+    let tree = (app.tree_gen, app.snap.clone(), app.history.snapshots.clone());
+    let history = snapshots("analysis");
+    click_at(&mut ctx, &mut surface, &mut app, (1350., 38.));
     step(&mut app, None, "");
     assert!(app.tab == Tab::Cleanup);
-    assert_eq!(app.analysis.cleanup.as_ref().unwrap().volumes[0].id, before);
+    assert_ne!(app.analysis.cleanup.as_ref().unwrap().volumes[0].id, before);
+    assert_eq!((app.tree_gen, app.snap.clone(), app.history.snapshots.clone()), tree);
+    assert_eq!(snapshots("analysis"), history);
+    assert_eq!(snapshots("cleanup-cache"), app.analysis.cleanup.as_ref().unwrap().volumes);
+    app.navigate(Tab::Tree);
     app.task(Task::Inventory);
     step(&mut app, None, "");
-    assert_ne!(app.analysis.cleanup.as_ref().unwrap().volumes[0].id, before);
-    app.navigate(Tab::Tree);
     app.task(Task::Rollup);
     step(&mut app, None, "");
     app.navigate(Tab::History);
@@ -1222,18 +1310,23 @@ fn categories_rules_and_dpi() {
         location: Some(saved.pattern.clone().into()),
     });
     let old = Rules::with_custom(std::sync::Arc::new(catalog), vec![], true).unwrap();
-    for classifier in [&old, &rules] {
+    let mut directory_fixture = db::CleanupScan::default();
+    assert!(svc.cleanup_page(db::CleanupMode::System).unwrap().is_empty());
+    let cleanup_db = svc.cleanup_db().unwrap();
+    for (database, classifier) in [(&svc.db, &old), (&svc.db, &rules), (&cleanup_db, &rules)] {
         let prepared = db::prepare(r"C:\", rows.clone(), classifier, &[]).unwrap();
         let indexed: Vec<_> = rows.iter().filter(|r| !r.path.starts_with(r"C:\工作区数据"))
             .map(|r| (r.path.clone(), r.bytes.unwrap())).collect();
         let drive = drive.clone();
-        svc.db
+        directory_fixture = database
             .call(move |c| {
                 let id = db::begin(c, r"C:\", "fixture", true, false, Some(&drive))?;
                 db::insert(c, id, prepared)?;
                 db::finish(c, id, "complete")?;
+                let mut fixture = db::CleanupScan::default();
                 for (dir, bytes) in indexed {
-                    let parent = db::find_directory(c, id, &dir.to_string_lossy())?.id;
+                    let row = db::find_directory(c, id, &dir.to_string_lossy())?;
+                    let parent = row.id;
                     let n = if dir.ends_with("Visual Studio Code") { 160 } else { 8 };
                     let files: Vec<_> = (1..=n).map(|i| db::StoredFile {
                         parent_id: Some(parent),
@@ -1243,11 +1336,16 @@ fn categories_rules_and_dpi() {
                         attrs: Some(32),
                     }).collect();
                     db::insert_files(c, id, &files, true)?;
+                    fixture.candidates.push(row);
+                    fixture.candidate_files.insert(parent, db::RollupSize {
+                        node_id: parent, known_sum: bytes, known_files: n as u64, unknown_files: 0,
+                    });
                 }
-                Ok(())
+                Ok(fixture)
             })
             .unwrap();
     }
+    drop(cleanup_db);
     drop(svc);
     let mut app = Lens::new(home, true);
     let mut step = driver();
@@ -1467,6 +1565,11 @@ fn categories_rules_and_dpi() {
     step(&mut app, None, "");
     assert!(app.tab == Tab::Cleanup);
     assert_eq!(app.scope, r"D:\");
+    // 合成应用只有目录分类，C 盘原规则不应将它们列入清理。旧目录交互单独使用测试数据。
+    let scan = app.analysis.cleanup.as_ref().unwrap();
+    assert_eq!((scan.count, scan.bytes, scan.missing), (0, 0, 0));
+    let volume = scan.volumes[0].clone();
+    app.analysis.cleanup = Some(crate::cleanup::Report::new(vec![(volume, directory_fixture)]));
     let scan = app.analysis.cleanup.as_ref().unwrap();
     assert_eq!(scan.count, apps.len() + entries.len());
     assert_eq!(scan.bytes, 163_190_000_000);
@@ -1517,7 +1620,7 @@ fn categories_rules_and_dpi() {
         }],
     };
     let review_only = crate::cleanup::Report::new(vec![(volume.clone(), review.clone())]);
-    assert_eq!((review_only.count, review_only.bytes, review_only.missing), (0, 0, 0));
+    assert_eq!((review_only.count, review_only.bytes, review_only.missing), (1, 4096, 0));
     let original = app.analysis.cleanup.replace(review_only);
     dpi_dark(&mut app, 760, 580, 1., "cleanup-review-small");
     review.explorer_history = false;
@@ -1545,15 +1648,28 @@ fn categories_rules_and_dpi() {
     click_at(&mut ctx, &mut surface, &mut app, (288., 313.));
     assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (2, 20_971_520));
     click_at(&mut ctx, &mut surface, &mut app, (1288., 130.));
-    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (3, 31_457_280));
-    // 没有快照的盘可以单独采集，切回全部仍应保留之前的勾选。
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (4, 31_461_376));
+    let selected = app.analysis.cleanup.as_ref().unwrap().selections().unwrap();
+    assert_eq!(selected[0].files.len(), 1);
+    assert_eq!(selected[0].files[0].path, file.to_string_lossy());
+    assert_eq!(selected[0].directories.len(), 3);
+    // C 盘清理页只展示其他盘的容量，不能切换预览的来源盘。
     click_at(&mut ctx, &mut surface, &mut app, (820., 38.));
-    assert_eq!(app.cleanup_scope(), r"E:\");
     assert_eq!(app.scope, r"D:\");
-    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (0, 0));
-    dpi(&mut app, 1400, 880, 1., "cleanup-no-snapshot");
-    click_at(&mut ctx, &mut surface, &mut app, (230., 38.));
-    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (3, 31_457_280));
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().volumes[0].scope, r"C:\");
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (4, 31_461_376));
+    // 专项扫描范围包含所有已有快照，不能沿用 C 盘清理的勾选或目录树选中的 D 盘。
+    click_at(&mut ctx, &mut surface, &mut app, (296., 29.));
+    step(&mut app, None, "");
+    assert_eq!(app.cleanup_mode, db::CleanupMode::Wechat);
+    assert!(app.analysis.cleanup.as_ref().unwrap().selections().unwrap().is_empty());
+    assert_eq!(app.scope, r"D:\");
+    assert_eq!(app.analysis.cleanup.as_ref().unwrap().volumes[0].scope, r"C:\");
+    dpi_dark(&mut app, 760, 580, 1., "cleanup-all-small");
+    click_at(&mut ctx, &mut surface, &mut app, (218., 29.));
+    step(&mut app, None, "");
+    assert_eq!(app.cleanup_mode, db::CleanupMode::System);
+    assert_eq!(app.scope, r"D:\");
     app.analysis.cleanup = original;
     dpi(&mut app, 1400, 880, 1., "cleanup");
     app.prefs.cleanup_icon_size = dir_lens::settings::CleanupIconSize::Small;
@@ -1637,6 +1753,41 @@ fn categories_rules_and_dpi() {
     assert_eq!(app.scope, r"D:\");
     assert_eq!(app.analysis.cleanup.as_ref().unwrap().picked_files(), (159, 27_189_000_000));
     dpi(&mut app, 1400, 880, 1., "cleanup-picked");
+    click(&mut app, (680., 130.));
+    step(&mut app, None, "");
+    let preview = app.analysis.cleanup.as_ref().unwrap().preview.as_ref()
+        .unwrap_or_else(|| panic!("{}", app.notice));
+    assert_eq!((preview.items.len(), preview.bytes, preview.missing), (159, 27_189_000_000, 0));
+    assert!(preview.items.iter().all(|item| !item.path.ends_with("cache-001.bin")));
+    assert!(preview.items.iter().any(|item| item.path.ends_with("cache-160.bin")));
+    assert!(preview.items.iter().all(|item| item.bytes == Some(171_000_000)));
+    dpi(&mut app, 1400, 880, 1., "cleanup-preview");
+    dpi_dark(&mut app, 760, 580, 1., "cleanup-preview-small");
+    step(&mut app, Some(Key::Escape), "");
+    let scan = app.analysis.cleanup.as_ref().unwrap();
+    assert!(scan.preview.is_none());
+    assert_eq!(scan.picked_files(), (159, 27_189_000_000));
+    // 截获确认操作，合成快照中的路径不能交给本机文件系统。
+    click(&mut app, (680., 130.));
+    step(&mut app, None, "");
+    let (tx, rx) = mpsc::channel();
+    let worker = std::mem::replace(&mut app.tx, tx);
+    click(&mut app, (1145., 760.));
+    app.tx = worker;
+    let Work::Recycle(dir_lens::recycle::Action::Move(plan)) = rx.try_recv().unwrap() else {
+        panic!("确认清理没有提交预览清单");
+    };
+    let items = plan.items;
+    assert_eq!(items.len(), 159);
+    assert!(items.iter().all(|item| !item.path.ends_with("cache-001.bin")));
+    assert!(rx.try_recv().is_err());
+    app.receive(Event::Recycle(Ok(dir_lens::recycle::Report {
+        completed: items.len(),
+        ..Default::default()
+    }), true));
+    let scan = app.analysis.cleanup.as_ref().unwrap();
+    assert!(scan.preview.is_none());
+    assert_eq!(scan.picked_files(), (0, 0));
     app.change_drive(r"C:\".into(), Tab::Tree, None);
     step(&mut app, None, "");
     app.navigate(Tab::Software);

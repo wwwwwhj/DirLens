@@ -14,6 +14,7 @@ mod icons;
 mod inspector;
 mod maintenance;
 mod preferences;
+mod recycle;
 mod space;
 mod theme;
 mod update;
@@ -26,6 +27,7 @@ enum Tab {
     Tree,
     Space,
     Cleanup,
+    Recycle,
     Software,
     History,
     Diagnostics,
@@ -79,11 +81,14 @@ struct Lens {
     tab: Tab,
     nav_collapsed: bool,
     cleanup_return: Option<String>,
+    cleanup_mode: dir_lens::db::CleanupMode,
+    cleanup_refresh: Option<cleanup::Refresh>,
     scroll: view::WorkspaceScroll,
     browse: browse::Browse,
     drafts: Vec<maintenance::Draft>,
     admin: admin::Admin,
     analysis: analysis::Analysis,
+    recycle: recycle::Page,
     space: space::Space,
     history: history::History,
     memory: Option<windows::core::Result<dir_lens::diagnostics::VirtualMemory>>,
@@ -141,11 +146,14 @@ impl Lens {
             tab: Tab::Tree,
             nav_collapsed: false,
             cleanup_return: None,
+            cleanup_mode: Default::default(),
+            cleanup_refresh: None,
             scroll: Default::default(),
             browse: Default::default(),
             drafts: vec![],
             admin: Default::default(),
             analysis: Default::default(),
+            recycle: Default::default(),
             space: Default::default(),
             history: Default::default(),
             memory: None,
@@ -202,8 +210,13 @@ impl Lens {
     fn send(&mut self, work: Work) {
         // 清理页也能发起采集和连接检测，进度提示必须跟随请求。
         self.pending_label = match &work {
-            Work::Cleanup => "正在扫描本地快照…",
-            Work::Start(Task::CleanupInventory, _) => "正在准备采集快照…",
+            Work::Cleanup(..) => "正在匹配清理规则…",
+            Work::FinishCleanup(..) => "正在跨盘查重并保存清理清单…",
+            Work::PreviewCleanup(..) => "正在根据快照生成清理预览…",
+            Work::Recycle(dir_lens::recycle::Action::Move(_)) => "正在将所选文件移入回收站…",
+            Work::Recycle(_) => "正在处理回收站…",
+            Work::Start(Task::CleanupInventory, _) => "正在准备更新清理快照…",
+            Work::Drives if self.cleanup_refresh.is_some() => "正在检查可用磁盘…",
             Work::Diagnose => "正在检测 Everything 连接…",
             _ => "正在加载…",
         };
@@ -348,20 +361,18 @@ impl Lens {
         if self.busy() {
             return;
         }
-        let cleanup = self.tab == Tab::Cleanup && matches!(kind, Task::Inventory);
-        let scope = if cleanup { self.cleanup_scope().to_owned() } else { self.scope.clone() };
         if matches!(kind, Task::Inventory | Task::DirectoryUpdate(_))
-            && self.drafts.iter().any(|d| d.scope == scope)
+            && self.drafts.iter().any(|d| d.scope == self.scope)
         {
             self.show_maintenance();
             self.notice = "请先保存或放弃此卷的标注草稿，再采集或更新。".into();
             return;
         }
         self.notice.clear();
-        if !cleanup && !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
+        if !matches!(kind, Task::DirectoryUpdate(_) | Task::Catalog) {
             self.tab = Tab::Tree;
         }
-        self.send(Work::Start(if cleanup { Task::CleanupInventory } else { kind }, scope));
+        self.send(Work::Start(kind, self.scope.clone()));
     }
 
     fn receive(&mut self, event: Event) {
@@ -445,17 +456,29 @@ impl Lens {
                 self.pending = false;
                 self.space.accept_insights(r);
             }
+            Event::Recycle(result, moving) => {
+                self.pending = false;
+                self.accept_recycle(result, moving);
+            }
+            Event::CleanupPreview(result) => {
+                self.pending = false;
+                if let Some(report) = &mut self.analysis.cleanup {
+                    report.cancel_preview = None;
+                    match result {
+                        Ok(preview) => report.preview = Some(preview),
+                        Err(e) if e.code == "cancelled" => self.notice = e.detail,
+                        Err(e) => self.notify(e.detail, Tone::Danger),
+                    }
+                }
+            }
             Event::CleanupFiles(query, result) => {
                 if let Some(report) = &mut self.analysis.cleanup {
                     report.accept_files(query, result);
                 }
             }
-            Event::Cleanup(Ok(mut report)) => {
+            Event::Cleanup(Ok(report)) => {
                 self.pending = false;
                 self.analysis.cleanup_error = None;
-                if let (Some(scan), Some(scope)) = (&mut report, &self.browse.cleanup_filter) {
-                    scan.apply_filter(Some(scope));
-                }
                 self.analysis.cleanup = report;
             }
             Event::Cleanup(Err(e)) => {
@@ -501,6 +524,9 @@ impl Lens {
             Event::Drives(drives) => {
                 self.pending = false;
                 self.drives = drives;
+                if self.cleanup_refresh.is_some() {
+                    self.start_cleanup_refresh();
+                }
             }
             Event::Probe(p) => self.client_status(p),
             Event::ClientProgress(n) => self.client.progress(n),
@@ -582,6 +608,9 @@ impl Lens {
                     self.reveal = true;
                 }
             }
+            Event::Progress(job) if job.finished.is_some() && job.kind == "inventory" && self.cleanup_refresh.is_some() => {
+                self.finish_cleanup_drive(job);
+            }
             Event::Progress(job) => {
                 if job.finished.is_some() {
                     let (msg, tone) = if job.state == "cancelled" {
@@ -605,15 +634,6 @@ impl Lens {
                             // 刷新登记不改变快照，保留当前页面、筛选与目录树。
                             self.analysis.report = None;
                             self.send(Work::Software);
-                        }
-                    } else if self.tab == Tab::Cleanup && job.kind == "inventory" {
-                        if job.state == "complete" {
-                            self.analysis.cleanup = None;
-                            self.refresh_after_read = Some(if job.scope.as_ref() == Some(&self.scope) {
-                                job.kind
-                            } else {
-                                "cleanup_only"
-                            });
                         }
                     } else if job.kind != "directory_update" || job.state == "complete" {
                         self.refresh_after_read = Some(job.kind);
@@ -679,6 +699,9 @@ impl Lens {
                 self.notice.clear();
             }
             Event::Error(e) => {
+                if self.job.is_none() {
+                    self.cleanup_refresh = None;
+                }
                 self.space.duplicates.progress = None;
                 self.restore_open.clear();
                 self.restore_selection = None;
@@ -699,15 +722,10 @@ impl Lens {
             && self.expanding.is_empty()
             && !self.failed
         {
-            if self.tab == Tab::Cleanup && self.refresh_after_read == Some("cleanup_only") {
-                self.refresh_after_read = None;
-                self.navigate(Tab::Cleanup);
-            } else {
-                let cleanup = self.tab == Tab::Cleanup;
-                self.refresh(None);
-                if cleanup {
-                    self.tab = Tab::Cleanup;
-                }
+            let cleanup = self.tab == Tab::Cleanup;
+            self.refresh(None);
+            if cleanup {
+                self.tab = Tab::Cleanup;
             }
         }
     }

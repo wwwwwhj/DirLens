@@ -355,6 +355,7 @@ impl<'r> Matches<'r> {
 }
 
 pub struct Rules {
+    pub(crate) has_custom: bool,
     version: String,
     catalog: Arc<Catalog>,
     absolute: Trie,
@@ -369,21 +370,37 @@ impl Rules {
         Self::with_custom(Arc::new(catalog.clone()), Vec::new(), true)
     }
 
-    pub fn with_custom(
-        catalog: Arc<Catalog>,
-        custom: Vec<CustomRule>,
-        infer_software: bool,
-    ) -> Result<Self> {
-        let file = parse_rules()?;
-        let mut result = Self {
-            version: file.rule_version.clone(),
+    fn empty(catalog: Arc<Catalog>) -> Self {
+        Self {
+            has_custom: false,
+            version: String::new(),
             catalog,
             absolute: Trie::default(),
             drive: Trie::default(),
             names: HashMap::new(),
             normalized_names: HashMap::new(),
             segments: HashMap::new(),
-        };
+        }
+    }
+
+    pub(crate) fn for_cleanup(catalog: Arc<Catalog>, custom: Vec<CustomRule>) -> Result<Self> {
+        // 没有自定义排除项时，清理只需要目录位置和安装清单，无需构建目录分析的规则树。
+        if custom.iter().any(|r| r.enabled) {
+            Self::with_custom(catalog, custom, false)
+        } else {
+            Ok(Self::empty(catalog))
+        }
+    }
+
+    pub fn with_custom(
+        catalog: Arc<Catalog>,
+        custom: Vec<CustomRule>,
+        infer_software: bool,
+    ) -> Result<Self> {
+        let file = parse_rules()?;
+        let mut result = Self::empty(catalog);
+        result.has_custom = custom.iter().any(|r| r.enabled);
+        result.version = file.rule_version.clone();
         for rule in &file.rules {
             let mut node = if rule.root == "DriveRoot" {
                 &mut result.drive

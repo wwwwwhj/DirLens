@@ -9,7 +9,7 @@ impl Resolver<'_> {
         s: &Selector,
         component: bool,
     ) -> Result<Vec<PathBuf>> {
-        let mut paths = Vec::new();
+        let paths = Vec::new();
         let Some(parent) = file.parent().and_then(Path::to_str) else {
             return Ok(paths);
         };
@@ -23,7 +23,7 @@ impl Resolver<'_> {
         {
             return Ok(paths);
         }
-        let row:Option<(u64,u64)>=self.conn.prepare_cached(
+        let row:Option<(u64,u64)>=self.source.stored()?.conn.prepare_cached(
             "SELECT f.bytes,f.modified FROM directory d JOIN file f ON f.parent_id=d.id AND f.snapshot=d.snapshot
              WHERE d.snapshot=?1 AND d.search=?2 AND substr(d.search,-16)=substr(?2,-16)
              AND f.name=?3 COLLATE NOCASE AND f.bytes BETWEEN 1 AND 4194304 AND f.modified>0
@@ -32,27 +32,38 @@ impl Resolver<'_> {
         let Some((size, modified)) = row else {
             return Ok(paths);
         };
-        let Some(data) = db::duplicates::read_settings(file, size, modified) else {
-            return Ok(paths);
-        };
-        for value in values(&data, s) {
-            let value = value.trim().trim_matches('"');
-            if component {
-                if valid_path_segment(value) {
-                    paths.push(value.into());
-                }
-                continue;
-            }
-            // 配置文件本身仍限本卷。其指向的路径必须再通过目标卷快照核验。
-            if !valid_absolute_path(value) {
-                continue;
-            }
-            if let Some(path) = Path::new(value).ancestors().nth(s.up) {
-                paths.push(path.to_owned());
-            }
-        }
-        Ok(paths)
+        Ok(indexed_values(file, size, modified, s, component))
     }
+}
+
+pub(super) fn indexed_values(
+    file: &Path,
+    size: u64,
+    modified: u64,
+    s: &Selector,
+    component: bool,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Some(data) = db::duplicates::read_settings(file, size, modified) else {
+        return paths;
+    };
+    for value in values(&data, s) {
+        let value = value.trim().trim_matches('"');
+        if component {
+            if valid_path_segment(value) {
+                paths.push(value.into());
+            }
+            continue;
+        }
+        // 配置文件本身仍限本卷。其指向的路径必须再通过目标卷快照核验。
+        if !valid_absolute_path(value) {
+            continue;
+        }
+        if let Some(path) = Path::new(value).ancestors().nth(s.up) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
 }
 
 fn values(data: &[u8], s: &Selector) -> Vec<String> {
@@ -73,6 +84,17 @@ fn values(data: &[u8], s: &Selector) -> Vec<String> {
             .map(|t| t.trim_start_matches('\u{feff}').to_owned())
     };
     let Some(text) = text else { return vec![] };
+    if s.kind == "wechat" {
+        return text.lines().take(1).map(str::to_owned).collect();
+    }
+    if s.kind == "qq" {
+        return text
+            .lines()
+            .find_map(|l| l.strip_prefix("UserDataSavePath="))
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
     let [key, attr] = s.args.as_slice() else {
         return vec![];
     };
@@ -317,6 +339,11 @@ fn cleanup_settings_read_only_named_fields() {
         )
     };
     assert_eq!(read(b"[a]\nid=a\n[b]\nid=b", "ini", "*", "id"), ["a", "b"]);
+    assert_eq!(read(b"D:\\Chat\r\nother", "wechat", "", ""), [r"D:\Chat"]);
+    assert_eq!(
+        read(b"Other=x\nUserDataSavePath=E:\\QQ\r\n", "qq", "", ""),
+        [r"E:\QQ"]
+    );
     assert_eq!(
         read(
             br#"{"paths":{"cache":"C:\\Temp"}}"#,

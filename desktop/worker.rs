@@ -42,7 +42,10 @@ pub enum Work {
     Probe,
     Client(crate::client::Request),
     Insights,
-    Cleanup,
+    Cleanup(db::CleanupMode),
+    FinishCleanup(db::CleanupMode),
+    PreviewCleanup(Vec<db::preview::Selection>, Arc<std::sync::atomic::AtomicBool>),
+    Recycle(dir_lens::recycle::Action),
     CleanupFiles(crate::cleanup::FileQuery),
     Large,
     Duplicates(u64, Arc<db::duplicates::Progress>),
@@ -77,6 +80,8 @@ pub enum Event {
     Map(db::Page),
     Insights(Box<StorageInsights>),
     Cleanup(Result<Option<crate::cleanup::Report>>),
+    CleanupPreview(Result<db::preview::Report>),
+    Recycle(Result<dir_lens::recycle::Report>, bool),
     CleanupFiles(crate::cleanup::FileQuery, Result<crate::cleanup::FileRows>),
     Large(Vec<LargeFileItem>),
     Duplicates(Option<db::duplicates::Report>),
@@ -351,7 +356,17 @@ pub fn run(home: PathBuf, fixture: bool, rx: Receiver<Work>, tx: Sender<Event>, 
                     Event::PathTrend(path, points)
                 }
                 Work::Insights => Event::Insights(Box::new(svc.special_locations(current()?.id)?)),
-                Work::Cleanup => Event::Cleanup(crate::cleanup::scan(&svc)),
+                Work::Cleanup(mode) => Event::Cleanup(crate::cleanup::scan(&svc, mode)),
+                Work::FinishCleanup(mode) => Event::Cleanup(
+                    svc.finish_cleanup_refresh().and_then(|()| crate::cleanup::scan(&svc, mode))
+                ),
+                Work::PreviewCleanup(selections, cancel) => {
+                    Event::CleanupPreview(svc.cleanup_db().and_then(|db| db::preview::run(&db, selections, cancel)))
+                }
+                Work::Recycle(action) => {
+                    let moving = matches!(action, dir_lens::recycle::Action::Move(_));
+                    Event::Recycle(svc.recycle(action), moving)
+                }
                 Work::CleanupFiles(query) => {
                     let result = query.read(&svc);
                     Event::CleanupFiles(query, result)

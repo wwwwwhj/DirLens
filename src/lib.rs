@@ -8,6 +8,7 @@ pub mod insights;
 pub mod inspect;
 pub mod model;
 pub mod ownership;
+pub mod recycle;
 pub mod rules;
 pub mod service;
 pub mod settings;

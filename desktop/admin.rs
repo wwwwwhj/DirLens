@@ -51,6 +51,7 @@ pub struct RuleBook {
     custom: Vec<CustomRule>,
 }
 pub enum Confirm {
+    Purge(Vec<dir_lens::recycle::Key>),
     Remove(i64, u32, String),
     Clear,
     Discard(usize),
@@ -341,6 +342,15 @@ impl Lens {
             let mut confirmed = false;
             let mut cancelled = false;
             match c {
+                Confirm::Purge(keys) => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", format!("永久删除回收站中的 {} 个文件？", keys.len()))
+                        .description("删除后无法恢复。已恢复的文件和其他文件不受影响。")
+                        .cancel("取消")
+                        .confirm("确认永久删除")
+                        .danger()
+                        .confirmed();
+                }
                 Confirm::Remove(id, _, drive) => {
                     confirmed = ui
                         .alert_dialog("admin_confirm", format!("移除 {drive} 的快照 #{id}？"))
@@ -439,6 +449,10 @@ impl Lens {
                 ui.close_dialog("admin_confirm");
                 if let Some(c) = self.admin.confirm.take() {
                     let request = match c {
+                        Confirm::Purge(keys) => {
+                            self.send(Work::Recycle(dir_lens::recycle::Action::Purge(keys)));
+                            return;
+                        }
                         Confirm::Discard(i) => {
                             self.drafts.remove(i);
                             return;

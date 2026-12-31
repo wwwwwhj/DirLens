@@ -1,0 +1,1934 @@
+[
+  {
+    "suffixes": [
+      {
+        "id": "1",
+        "label": "压缩包",
+        "drive": 0,
+        "minimum": 2097152,
+        "include": [
+          "zip",
+          "rar",
+          "7z",
+          "fzip",
+          "rar4",
+          "gz",
+          "iso",
+          "img",
+          "nsz",
+          "nsp"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "2",
+        "label": "视频",
+        "drive": 1,
+        "minimum": 10485760,
+        "include": [
+          "mp4",
+          "mov",
+          "dv",
+          "avi",
+          "pgf",
+          "qsv",
+          "tqs",
+          "mkv",
+          "rmvb",
+          "qlv",
+          "tdl",
+          "tdi",
+          "tii",
+          "tpt",
+          "vob",
+          "wmv",
+          "flv",
+          "mpg",
+          "mts",
+          "ts",
+          "xltd",
+          "m4s",
+          "kux",
+          "rm",
+          "3gp1",
+          "mkv1",
+          "bdt",
+          "ybbk",
+          "vpt",
+          "m2t"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "3",
+        "label": "视频",
+        "drive": 2,
+        "minimum": 10485760,
+        "include": [
+          "mp4",
+          "mov",
+          "dv",
+          "avi",
+          "pgf",
+          "qsv",
+          "tqs",
+          "mkv",
+          "rmvb",
+          "qlv",
+          "tdl",
+          "tdi",
+          "tii",
+          "tpt",
+          "vob",
+          "wmv",
+          "flv",
+          "mpg",
+          "mts",
+          "ts",
+          "xltd",
+          "m4s",
+          "kux",
+          "rm",
+          "3gp1",
+          "mkv1",
+          "bdt",
+          "ybbk",
+          "vpt",
+          "m2t"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "4",
+        "label": "音乐",
+        "drive": 1,
+        "minimum": 2097152,
+        "include": [
+          "mp3",
+          "ape",
+          "wav",
+          "flac",
+          "aac",
+          "mflac",
+          "m4a",
+          "mod",
+          "mprx"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "5",
+        "label": "音乐",
+        "drive": 2,
+        "minimum": 2097152,
+        "include": [
+          "mp3",
+          "ape",
+          "wav",
+          "flac",
+          "aac",
+          "mflac",
+          "m4a",
+          "mod",
+          "mprx"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "6",
+        "label": "图片",
+        "drive": 1,
+        "minimum": 2097152,
+        "include": [
+          "jpg",
+          "png",
+          "psd",
+          "jpeg",
+          "tiff",
+          "swf",
+          "svg",
+          "bmp",
+          "gif",
+          "raw",
+          "nef"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "7",
+        "label": "图片",
+        "drive": 2,
+        "minimum": 2097152,
+        "include": [
+          "jpg",
+          "png",
+          "psd",
+          "jpeg",
+          "tiff",
+          "swf",
+          "svg",
+          "bmp",
+          "gif",
+          "raw",
+          "nef"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "8",
+        "label": "文档",
+        "drive": 0,
+        "minimum": 2097152,
+        "include": [
+          "txt",
+          "csv",
+          "ppt",
+          "doc",
+          "xls",
+          "docx",
+          "xlsx",
+          "pptx",
+          "odf",
+          "pdf",
+          "wps",
+          "wpt",
+          "dot",
+          "dotx",
+          "docm",
+          "dotm",
+          "xlsm",
+          "xltm",
+          "xltx",
+          "pot",
+          "potx",
+          "pat",
+          "dwg",
+          "dwt",
+          "dwf",
+          "rp",
+          "xmind",
+          "cdr",
+          "log",
+          "ai",
+          "prt",
+          "max",
+          "mdb",
+          "skp",
+          "xlsb"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "9",
+        "label": "其他",
+        "drive": 0,
+        "minimum": 52428800,
+        "include": [
+          "pkg",
+          "bak",
+          "tar",
+          "",
+          "kdat",
+          "vol",
+          "w3x",
+          "swm",
+          "q3q",
+          "index",
+          "fox",
+          "db3",
+          "115chrome_1_2",
+          "esd_",
+          "tq!",
+          "dzp",
+          "nsisbin",
+          "body",
+          "tulp",
+          "rar删除",
+          "saving",
+          "005_tmp",
+          "qbox",
+          "z08",
+          "ggh",
+          "nrg",
+          "sna",
+          "xci",
+          "pmf",
+          "002_tmp",
+          "svd",
+          "hsrdb",
+          "ige",
+          "ppkg",
+          "esd",
+          "ptp",
+          "tibx",
+          "aesp",
+          "udbx",
+          "bck",
+          "z05",
+          "001_tmp",
+          "bkp",
+          "ddp",
+          "ckpt",
+          "pml",
+          "sgy",
+          "rde",
+          "at",
+          "zip_tmp",
+          "lib4d",
+          "lsp_bak",
+          "pst",
+          "tkzlm",
+          "vhd",
+          "err",
+          "z09",
+          "dbx",
+          "ls11",
+          "ovr",
+          "enc4d",
+          "ova"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "901",
+        "label": "其他",
+        "drive": 0,
+        "minimum": 157286400,
+        "include": [
+          "exe"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "902",
+        "label": "其他",
+        "drive": 0,
+        "minimum": 10485760,
+        "include": [
+          "apk",
+          "downloading",
+          "enc",
+          "kgtemp",
+          "dmp",
+          "ipa",
+          "td",
+          "bc!",
+          "ipsw",
+          "audiodump"
+        ],
+        "exclude": [
+          ""
+        ]
+      }
+    ],
+    "folders": [
+      [
+        "LocalAppData",
+        "kdiskmgr_sogou\\"
+      ],
+      [
+        "LocalAppData",
+        "kzip_sogou\\"
+      ],
+      [
+        "LocalAppData",
+        "kfastpic_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kdiskmgr_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kzip_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kfastpic_sogou\\"
+      ],
+      [
+        "ProgramData",
+        ""
+      ],
+      [
+        "ProgramFiles",
+        ""
+      ],
+      [
+        "ProgramFilesX86",
+        ""
+      ],
+      [
+        "Windows",
+        ""
+      ],
+      [
+        "UserProfile",
+        "onedrive\\"
+      ],
+      [
+        "ProgramData",
+        "adobe\\"
+      ],
+      [
+        "ProgramData",
+        "apple\\"
+      ],
+      [
+        "ProgramData",
+        "apple computer\\"
+      ],
+      [
+        "ProgramData",
+        "hp\\"
+      ],
+      [
+        "ProgramData",
+        "kingsoft\\"
+      ],
+      [
+        "ProgramData",
+        "krshistory\\"
+      ],
+      [
+        "ProgramData",
+        "ksafe\\"
+      ],
+      [
+        "ProgramData",
+        "ksafecommon\\"
+      ],
+      [
+        "ProgramData",
+        "microsoft\\"
+      ],
+      [
+        "ProgramData",
+        "microsoft help\\"
+      ],
+      [
+        "ProgramData",
+        "microsoft onedrive\\"
+      ],
+      [
+        "ProgramData",
+        "packages\\"
+      ],
+      [
+        "RoamingAppData",
+        "adobe\\"
+      ],
+      [
+        "RoamingAppData",
+        "apple computer\\"
+      ],
+      [
+        "RoamingAppData",
+        "google\\"
+      ],
+      [
+        "RoamingAppData",
+        "kingsoft\\"
+      ],
+      [
+        "RoamingAppData",
+        "ksafe\\"
+      ],
+      [
+        "RoamingAppData",
+        "microsoft\\"
+      ],
+      [
+        "RoamingAppData",
+        "microsoft teams\\"
+      ],
+      [
+        "RoamingAppData",
+        "mozilla\\"
+      ],
+      [
+        "RoamingAppData",
+        "liebao\\"
+      ],
+      [
+        "LocalAppData",
+        "adobe\\"
+      ],
+      [
+        "LocalAppData",
+        "programs\\"
+      ],
+      [
+        "LocalAppData",
+        "apple\\"
+      ],
+      [
+        "LocalAppData",
+        "apple computer\\"
+      ],
+      [
+        "LocalAppData",
+        "google\\"
+      ],
+      [
+        "LocalAppData",
+        "hp\\"
+      ],
+      [
+        "LocalAppData",
+        "liebao\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoft\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoft help\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoftedge\\"
+      ],
+      [
+        "LocalAppData",
+        "onedrive\\"
+      ],
+      [
+        "LocalAppData",
+        "package cache\\"
+      ],
+      [
+        "LocalAppData",
+        "packages\\"
+      ],
+      [
+        "UserProfile",
+        "3d objects\\"
+      ],
+      [
+        "UserProfile",
+        "appdata\\flash player\\"
+      ],
+      [
+        "UserProfile",
+        "appdata\\locallow\\"
+      ],
+      [
+        "UserProfile",
+        "microsoftedgebackups\\"
+      ],
+      [
+        "UserProfile",
+        "onedrive\\"
+      ],
+      [
+        "UserProfile",
+        "saved games\\"
+      ],
+      [
+        "UserProfile",
+        "contacts\\"
+      ],
+      [
+        "UserProfile",
+        "links\\"
+      ],
+      [
+        "UserProfile",
+        "searches\\"
+      ],
+      [
+        "SystemDrive",
+        "intel\\"
+      ],
+      [
+        "SystemDrive",
+        "recovery\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\all users\\microsoft\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\all users\\「开始」菜单\\"
+      ],
+      [
+        "SystemDrive",
+        "「开始」菜单\\"
+      ],
+      [
+        "ProgramFiles",
+        ""
+      ],
+      [
+        "SystemDrive",
+        "python"
+      ],
+      [
+        "UserProfile",
+        "google 云端硬盘\\"
+      ],
+      [
+        "SystemDrive",
+        "windows.old\\"
+      ],
+      [
+        "SystemDrive",
+        "sysprep\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\adobe\\"
+      ],
+      [
+        "Public",
+        "documents\\adobe\\"
+      ],
+      [
+        "LocalAppData",
+        "feishu\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\feishu\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\studio one\\"
+      ],
+      [
+        "RoamingAppData",
+        "360safe\\gamemaster\\"
+      ],
+      [
+        "SystemDrive",
+        "setup\\offlinesoft\\"
+      ],
+      [
+        "LocalAppData",
+        "twinkstar\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\twinkstar\\"
+      ],
+      [
+        "RoamingAppData",
+        "360safe\\seewo\\"
+      ],
+      [
+        "LocalAppData",
+        "yuanfudao\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\yuanfudao\\"
+      ],
+      [
+        "RoamingAppData",
+        "tencent\\qq\\misc\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\adobe\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\apple\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\apple computer\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\google\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\hp\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\liebao\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoft\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoft help\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoftedge\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\onedrive\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\package cache\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\packages\\"
+      ],
+      [
+        "SystemDrive",
+        "$sysreset\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\programs\\"
+      ],
+      [
+        "SystemDrive",
+        "kuai8games\\games\\"
+      ],
+      [
+        "SystemDrive",
+        "autodesk\\"
+      ],
+      [
+        "SystemDrive",
+        "tangent\\"
+      ],
+      [
+        "SystemDrive",
+        "毒霸文件保护."
+      ],
+      [
+        "SystemDrive",
+        "mydrivers\\"
+      ],
+      [
+        "Public",
+        "documents\\edrawsoft\\"
+      ],
+      [
+        "Public",
+        "documents\\wondershare\\"
+      ],
+      [
+        "SystemDrive",
+        "drivers\\"
+      ],
+      [
+        "RoamingAppData",
+        "iqiyi video\\geeplayer\\plugin\\"
+      ],
+      [
+        "SystemDrive",
+        "amd\\"
+      ],
+      [
+        "LocalAppData",
+        "whatsapp\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\whatsapp\\"
+      ],
+      [
+        "SystemDrive",
+        "soft\\files\\"
+      ],
+      [
+        "SystemDrive",
+        "esupport\\edriver\\software\\"
+      ],
+      [
+        "SystemDrive",
+        "riot games\\valorant\\live\\shootergame\\"
+      ],
+      [
+        "SystemDrive",
+        "londip\\tdx\\"
+      ],
+      [
+        "LocalAppData",
+        "wemod\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\wemod\\"
+      ],
+      [
+        "SystemDrive",
+        "iupe\\peload\\"
+      ],
+      [
+        "LocalAppData",
+        "5eclient\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\5eclient\\"
+      ],
+      [
+        "RoamingAppData",
+        "com.shimo.desktop.main\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\dingd\\anaconda3\\scripts\\"
+      ],
+      [
+        "SystemDrive",
+        "itskhd\\"
+      ],
+      [
+        "LocalAppData",
+        "tencent\\qqguild\\"
+      ],
+      [
+        "RoamingAppData",
+        "tencent\\wechat\\xplugin\\plugins\\"
+      ],
+      [
+        "RoamingAppData",
+        "baidu\\baidunetdisk\\module\\browserengine\\"
+      ],
+      [
+        "RoamingAppData",
+        "tencent\\wxwork\\mailplugin\\wemail\\"
+      ],
+      [
+        "LocalAppData",
+        "postman\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\tencent files\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\wechat files"
+      ],
+      [
+        "SystemDrive",
+        "$windows.~ws\\"
+      ],
+      [
+        "SystemDrive",
+        "$winreagent\\"
+      ],
+      [
+        "RoamingAppData",
+        "baidu\\baidunetdisk\\"
+      ],
+      [
+        "RoamingAppData",
+        "namiai\\"
+      ]
+    ],
+    "patterns": "**\\$a*\\**;**\\$b*\\**;**\\$c*\\**;**\\$d*\\**;**\\$e*\\**;**\\$f*\\**;**\\$g*\\**;**\\$h*\\**;**\\$i*\\**;**\\$j*\\**;**\\$k*\\**;**\\$l*\\**;**\\$m*\\**;**\\$n*\\**;**\\$o*\\**;**\\$p*\\**;**\\$q*\\**;**\\$s*\\**;**\\$t*\\**;**\\$u*\\**;**\\$v*\\**;**\\$w*\\**;**\\$x*\\**;**\\$y*\\**;**\\$z*\\**;**\\.git\\**;**\\adobe photoshop*;**\\aida*extreme*\\*;**\\steamapps\\**;**\\wegameapps\\**;**\\wps云盘\\*;**\\wps企业云盘\\*;**\\wxwork\\*;**\\毒霸文件保护*;**khealtheye\\wallpaper\\*;**larkshell\\*;**mysql-*-winx64\\*;**program files (x86)\\*;**program files\\*;**system volume information\\*;**tencent files\\*;**vmware_win*\\*;**wechat files\\*;**搬家目录\\*微信*文件*\\*;**搬家目录\\*聊天*\\*;**搬家目录\\软件\\*;*\\qqlive\\wxminigame\\*",
+    "protected": [
+      "sys",
+      "lnk",
+      "msi",
+      "dat",
+      "ini",
+      "abf",
+      "aas",
+      "aam",
+      "abk",
+      "abs",
+      "ad",
+      "ace",
+      "acm",
+      "acp",
+      "act",
+      "add",
+      "adf",
+      "adi",
+      "adm",
+      "ani",
+      "ans",
+      "ant",
+      "api",
+      "apr",
+      "aps",
+      "asc",
+      "asm",
+      "asp",
+      "a3l",
+      "a4l",
+      "a5l",
+      "bat",
+      "bgl",
+      "bi",
+      "bif",
+      "biff",
+      "bin",
+      "bks",
+      "bmk",
+      "bmp",
+      "bsc",
+      "bsp",
+      "bs1",
+      "bs_",
+      "btm",
+      "c",
+      "cab",
+      "cb",
+      "cbi",
+      "ccb",
+      "ccm",
+      "cdf",
+      "cdi",
+      "cdm",
+      "cdx",
+      "cgi",
+      "cgm",
+      "ch",
+      "chk",
+      "chm",
+      "chr",
+      "cht",
+      "class",
+      "cmg",
+      "cnf",
+      "cnm",
+      "cnt",
+      "cod",
+      "com",
+      "cpd",
+      "cpd",
+      "cpe",
+      "cpi",
+      "cpl",
+      "cpo",
+      "cpp",
+      "crp",
+      "crt",
+      "csc",
+      "cst",
+      "cue",
+      "cur",
+      "cut",
+      "cv",
+      "cwk",
+      "cws",
+      "cxt",
+      "cxx",
+      "db",
+      "dbc",
+      "dcr",
+      "dct",
+      "dcu",
+      "dcx",
+      "defi",
+      "dic",
+      "dif",
+      "dll",
+      "drv",
+      "drw",
+      "dsf",
+      "dst",
+      "dsw",
+      "dta",
+      "dted",
+      "dtf",
+      "dun",
+      "ede",
+      "edk",
+      "edq",
+      "eds",
+      "edv",
+      "emd",
+      "emf",
+      "eml",
+      "evy",
+      "exc",
+      "fav",
+      "fbk",
+      "fcd",
+      "fdb",
+      "fng",
+      "fog",
+      "fon",
+      "fot",
+      "fpt",
+      "frm",
+      "fsm",
+      "fzb",
+      "fzf",
+      "fzv",
+      "gal",
+      "gho",
+      "gid",
+      "hel",
+      "hpj",
+      "hpp",
+      "igf",
+      "ima",
+      "imz",
+      "isp",
+      "isu",
+      "lin",
+      "mpd",
+      "vxt",
+      "dos",
+      "hlp",
+      "inf",
+      "rmi",
+      "dllail",
+      "vxd",
+      "tif",
+      "nls",
+      "win",
+      "drx",
+      "icm",
+      "idf",
+      "spd",
+      "wpf",
+      "kbd",
+      "tsk",
+      "vxp",
+      "msg",
+      "pdr",
+      "tlb",
+      "386",
+      "vmdk",
+      "vmem",
+      "pack",
+      "pak"
+    ]
+  },
+  {
+    "suffixes": [
+      {
+        "id": "1",
+        "label": "压缩包",
+        "drive": 0,
+        "minimum": 2097152,
+        "include": [
+          "zip",
+          "rar",
+          "7z",
+          "fzip",
+          "rar4",
+          "gz",
+          "iso",
+          "img",
+          "nsz",
+          "nsp"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "2",
+        "label": "视频",
+        "drive": 1,
+        "minimum": 10485760,
+        "include": [
+          "mp4",
+          "mov",
+          "dv",
+          "avi",
+          "pgf",
+          "qsv",
+          "tqs",
+          "mkv",
+          "rmvb",
+          "qlv",
+          "tdl",
+          "tdi",
+          "tii",
+          "tpt",
+          "vob",
+          "wmv",
+          "flv",
+          "mpg",
+          "mts",
+          "ts",
+          "xltd",
+          "m4s",
+          "kux",
+          "rm",
+          "3gp1",
+          "mkv1",
+          "bdt",
+          "ybbk",
+          "vpt",
+          "m2t"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "3",
+        "label": "视频",
+        "drive": 2,
+        "minimum": 10485760,
+        "include": [
+          "mp4",
+          "mov",
+          "dv",
+          "avi",
+          "pgf",
+          "qsv",
+          "tqs",
+          "mkv",
+          "rmvb",
+          "qlv",
+          "tdl",
+          "tdi",
+          "tii",
+          "tpt",
+          "vob",
+          "wmv",
+          "flv",
+          "mpg",
+          "mts",
+          "ts",
+          "xltd",
+          "m4s",
+          "kux",
+          "rm",
+          "3gp1",
+          "mkv1",
+          "bdt",
+          "ybbk",
+          "vpt",
+          "m2t"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "4",
+        "label": "音乐",
+        "drive": 1,
+        "minimum": 2097152,
+        "include": [
+          "mp3",
+          "ape",
+          "wav",
+          "flac",
+          "aac",
+          "mflac",
+          "m4a",
+          "mod",
+          "mprx"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "5",
+        "label": "音乐",
+        "drive": 2,
+        "minimum": 2097152,
+        "include": [
+          "mp3",
+          "ape",
+          "wav",
+          "flac",
+          "aac",
+          "mflac",
+          "m4a",
+          "mod",
+          "mprx"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "6",
+        "label": "图片",
+        "drive": 1,
+        "minimum": 2097152,
+        "include": [
+          "jpg",
+          "png",
+          "psd",
+          "jpeg",
+          "tiff",
+          "swf",
+          "svg",
+          "bmp",
+          "gif",
+          "raw",
+          "nef"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "7",
+        "label": "图片",
+        "drive": 2,
+        "minimum": 2097152,
+        "include": [
+          "jpg",
+          "png",
+          "psd",
+          "jpeg",
+          "tiff",
+          "swf",
+          "svg",
+          "bmp",
+          "gif",
+          "raw",
+          "nef"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "8",
+        "label": "文档",
+        "drive": 0,
+        "minimum": 2097152,
+        "include": [
+          "txt",
+          "csv",
+          "ppt",
+          "doc",
+          "xls",
+          "docx",
+          "xlsx",
+          "pptx",
+          "odf",
+          "pdf",
+          "wps",
+          "wpt",
+          "dot",
+          "dotx",
+          "docm",
+          "dotm",
+          "xlsm",
+          "xltm",
+          "xltx",
+          "pot",
+          "potx",
+          "pat",
+          "dwg",
+          "dwt",
+          "dwf",
+          "rp",
+          "xmind",
+          "cdr",
+          "log",
+          "ai",
+          "prt",
+          "max",
+          "mdb",
+          "skp",
+          "xlsb"
+        ],
+        "exclude": [
+          ""
+        ]
+      },
+      {
+        "id": "9",
+        "label": "其他",
+        "drive": 0,
+        "minimum": 52428800,
+        "include": [
+          "*"
+        ],
+        "exclude": [
+          "zip",
+          "rar",
+          "7z",
+          "fzip",
+          "rar4",
+          "gz",
+          "iso",
+          "img",
+          "nsz",
+          "nsp",
+          "mp4",
+          "mov",
+          "dv",
+          "avi",
+          "pgf",
+          "qsv",
+          "tqs",
+          "mkv",
+          "rmvb",
+          "qlv",
+          "tdl",
+          "tdi",
+          "tii",
+          "tpt",
+          "vob",
+          "wmv",
+          "flv",
+          "mpg",
+          "mts",
+          "ts",
+          "xltd",
+          "m4s",
+          "kux",
+          "rm",
+          "3gp1",
+          "mkv1",
+          "bdt",
+          "ybbk",
+          "vpt",
+          "m2t",
+          "mp3",
+          "ape",
+          "wav",
+          "flac",
+          "aac",
+          "mflac",
+          "m4a",
+          "mod",
+          "mprx",
+          "jpg",
+          "png",
+          "psd",
+          "jpeg",
+          "tiff",
+          "swf",
+          "svg",
+          "bmp",
+          "gif",
+          "raw",
+          "nef",
+          "txt",
+          "csv",
+          "ppt",
+          "doc",
+          "xls",
+          "docx",
+          "xlsx",
+          "pptx",
+          "odf",
+          "pdf",
+          "wps",
+          "wpt",
+          "dot",
+          "dotx",
+          "docm",
+          "dotm",
+          "xlsm",
+          "xltm",
+          "xltx",
+          "pot",
+          "potx",
+          "pat",
+          "dwg",
+          "dwt",
+          "dwf",
+          "rp",
+          "xmind",
+          "cdr",
+          "log",
+          "ai",
+          "prt",
+          "max",
+          "mdb",
+          "skp",
+          "xlsb",
+          "exe"
+        ]
+      },
+      {
+        "id": "901",
+        "label": "安装包",
+        "drive": 0,
+        "minimum": 157286400,
+        "include": [
+          "exe"
+        ],
+        "exclude": [
+          ""
+        ]
+      }
+    ],
+    "folders": [
+      [
+        "LocalAppData",
+        "kdiskmgr_sogou\\"
+      ],
+      [
+        "LocalAppData",
+        "kzip_sogou\\"
+      ],
+      [
+        "LocalAppData",
+        "kfastpic_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kdiskmgr_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kzip_sogou\\"
+      ],
+      [
+        "RoamingAppData",
+        "kfastpic_sogou\\"
+      ],
+      [
+        "ProgramData",
+        "sogouinput\\"
+      ],
+      [
+        "ProgramFiles",
+        ""
+      ],
+      [
+        "ProgramFilesX86",
+        ""
+      ],
+      [
+        "Windows",
+        ""
+      ],
+      [
+        "ProgramData",
+        "kingsoft\\"
+      ],
+      [
+        "ProgramData",
+        "krshistory\\"
+      ],
+      [
+        "ProgramData",
+        "ksafe\\"
+      ],
+      [
+        "ProgramData",
+        "ksafecommon\\"
+      ],
+      [
+        "ProgramData",
+        "microsoft\\"
+      ],
+      [
+        "ProgramData",
+        "microsoft help\\"
+      ],
+      [
+        "ProgramData",
+        "packages\\"
+      ],
+      [
+        "RoamingAppData",
+        "adobe\\"
+      ],
+      [
+        "RoamingAppData",
+        "apple computer\\"
+      ],
+      [
+        "RoamingAppData",
+        "google\\"
+      ],
+      [
+        "RoamingAppData",
+        "kingsoft\\"
+      ],
+      [
+        "RoamingAppData",
+        "ksafe\\"
+      ],
+      [
+        "RoamingAppData",
+        "microsoft\\"
+      ],
+      [
+        "RoamingAppData",
+        "microsoft teams\\"
+      ],
+      [
+        "RoamingAppData",
+        "mozilla\\"
+      ],
+      [
+        "RoamingAppData",
+        "liebao\\"
+      ],
+      [
+        "LocalAppData",
+        "google\\"
+      ],
+      [
+        "LocalAppData",
+        "hp\\"
+      ],
+      [
+        "LocalAppData",
+        "liebao\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoft\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoft help\\"
+      ],
+      [
+        "LocalAppData",
+        "microsoftedge\\"
+      ],
+      [
+        "LocalAppData",
+        "packages\\"
+      ],
+      [
+        "UserProfile",
+        "3d objects\\"
+      ],
+      [
+        "UserProfile",
+        "appdata\\flash player\\"
+      ],
+      [
+        "UserProfile",
+        "microsoftedgebackups\\"
+      ],
+      [
+        "UserProfile",
+        "saved games\\"
+      ],
+      [
+        "UserProfile",
+        "contacts\\"
+      ],
+      [
+        "UserProfile",
+        "links\\"
+      ],
+      [
+        "UserProfile",
+        "searches\\"
+      ],
+      [
+        "SystemDrive",
+        "intel\\"
+      ],
+      [
+        "SystemDrive",
+        "recovery\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\all users\\microsoft\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\all users\\「开始」菜单\\"
+      ],
+      [
+        "SystemDrive",
+        "「开始」菜单\\"
+      ],
+      [
+        "ProgramFiles",
+        ""
+      ],
+      [
+        "SystemDrive",
+        "python"
+      ],
+      [
+        "UserProfile",
+        "google 云端硬盘\\"
+      ],
+      [
+        "SystemDrive",
+        "windows.old\\"
+      ],
+      [
+        "SystemDrive",
+        "sysprep\\"
+      ],
+      [
+        "LocalAppData",
+        "feishu\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\feishu\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\studio one\\"
+      ],
+      [
+        "RoamingAppData",
+        "360safe\\gamemaster\\"
+      ],
+      [
+        "SystemDrive",
+        "setup\\offlinesoft\\"
+      ],
+      [
+        "LocalAppData",
+        "twinkstar\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\twinkstar\\"
+      ],
+      [
+        "RoamingAppData",
+        "360safe\\seewo\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\yuanfudao\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\google\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\hp\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\liebao\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoft\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoft help\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\microsoftedge\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\packages\\"
+      ],
+      [
+        "SystemDrive",
+        "$sysreset\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\programs\\"
+      ],
+      [
+        "SystemDrive",
+        "autodesk\\"
+      ],
+      [
+        "SystemDrive",
+        "毒霸文件保护."
+      ],
+      [
+        "SystemDrive",
+        "drivers\\"
+      ],
+      [
+        "RoamingAppData",
+        "iqiyi video\\geeplayer\\plugin\\"
+      ],
+      [
+        "SystemDrive",
+        "amd\\"
+      ],
+      [
+        "SystemDrive",
+        "esupport\\edriver\\software\\"
+      ],
+      [
+        "SystemDrive",
+        "riot games\\valorant\\live\\shootergame\\"
+      ],
+      [
+        "SystemDrive",
+        "londip\\tdx\\"
+      ],
+      [
+        "LocalAppData",
+        "wemod\\"
+      ],
+      [
+        "UserProfile",
+        "local settings\\application data\\wemod\\"
+      ],
+      [
+        "SystemDrive",
+        "iupe\\peload\\"
+      ],
+      [
+        "RoamingAppData",
+        "com.shimo.desktop.main\\"
+      ],
+      [
+        "SystemDrive",
+        "users\\dingd\\anaconda3\\scripts\\"
+      ],
+      [
+        "SystemDrive",
+        "wn-iphonerecovery temp backup\\"
+      ],
+      [
+        "SystemDrive",
+        "itskhd\\"
+      ],
+      [
+        "LocalAppData",
+        "tencent\\qqguild\\"
+      ],
+      [
+        "RoamingAppData",
+        "tencent\\wechat\\xplugin\\plugins\\wmpfruntime\\"
+      ],
+      [
+        "RoamingAppData",
+        "baidu\\baidunetdisk\\module\\browserengine\\"
+      ],
+      [
+        "RoamingAppData",
+        "tencent\\wxwork\\mailplugin\\wemail\\"
+      ],
+      [
+        "LocalAppData",
+        "postman\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\tencent files\\"
+      ],
+      [
+        "UserProfile",
+        "documents\\wechat files"
+      ],
+      [
+        "SystemDrive",
+        "$windows.~ws\\"
+      ],
+      [
+        "SystemDrive",
+        "$winreagent\\"
+      ],
+      [
+        "SystemDrive",
+        "$recycle.bin\\"
+      ],
+      [
+        "ProgramData",
+        "lenovo\\devicecenter\\"
+      ],
+      [
+        "RoamingAppData",
+        "baidu\\baidunetdisk\\"
+      ],
+      [
+        "UserProfile",
+        "onedrive\\"
+      ]
+    ],
+    "patterns": "**\\$*\\**;**\\aida*extreme*\\*;**\\windows\\**;**\\wps云盘\\*;**\\wps企业云盘\\*;**\\wxwork\\*;**khealtheye\\wallpaper\\*;**larkshell\\*;**mysql-*-winx64\\*;**program files (x86)\\*;**program files\\*;**system volume information\\*;**tencent files\\*;**vmware_win*\\*;**wechat files\\*;**xwechat_files\\*;**搬家目录\\*微信*文件*\\*;**搬家目录\\*聊天*\\*;**搬家目录\\软件\\*",
+    "protected": [
+      "sys",
+      "lnk",
+      "ini",
+      "abf",
+      "aas",
+      "aam",
+      "abk",
+      "abs",
+      "ad",
+      "ace",
+      "acm",
+      "acp",
+      "act",
+      "add",
+      "adf",
+      "adi",
+      "adm",
+      "ani",
+      "ans",
+      "ant",
+      "api",
+      "apr",
+      "aps",
+      "asc",
+      "asm",
+      "asp",
+      "a3l",
+      "a4l",
+      "a5l",
+      "bat",
+      "bgl",
+      "bi",
+      "bif",
+      "biff",
+      "bin",
+      "bks",
+      "bmk",
+      "bmp",
+      "bsc",
+      "bsp",
+      "bs1",
+      "bs_",
+      "btm",
+      "c",
+      "cb",
+      "cab",
+      "cbi",
+      "ccb",
+      "ccm",
+      "cdf",
+      "cdi",
+      "cdm",
+      "cdx",
+      "cgi",
+      "cgm",
+      "ch",
+      "chk",
+      "chm",
+      "chr",
+      "cht",
+      "class",
+      "cmg",
+      "cnf",
+      "cnm",
+      "cnt",
+      "cod",
+      "com",
+      "cpd",
+      "cpe",
+      "cpi",
+      "cpl",
+      "cpo",
+      "cpp",
+      "crp",
+      "crt",
+      "csc",
+      "cst",
+      "cue",
+      "cur",
+      "cut",
+      "cv",
+      "cwk",
+      "cws",
+      "cxt",
+      "cxx",
+      "db",
+      "dbc",
+      "dcr",
+      "dct",
+      "dcu",
+      "dcx",
+      "defi",
+      "dic",
+      "dif",
+      "drv",
+      "drw",
+      "dsf",
+      "dst",
+      "dsw",
+      "dta",
+      "dted",
+      "dtf",
+      "dun",
+      "ede",
+      "edk",
+      "edq",
+      "eds",
+      "edv",
+      "emd",
+      "emf",
+      "eml",
+      "evy",
+      "exc",
+      "fav",
+      "fbk",
+      "fcd",
+      "fdb",
+      "fng",
+      "fog",
+      "fon",
+      "fot",
+      "fpt",
+      "frm",
+      "fsm",
+      "fzb",
+      "fzf",
+      "fzv",
+      "gal",
+      "gho",
+      "gid",
+      "hel",
+      "hpj",
+      "hpp",
+      "igf",
+      "ima",
+      "imz",
+      "isp",
+      "isu",
+      "lin",
+      "mpd",
+      "vxt",
+      "dos",
+      "hlp",
+      "inf",
+      "rmi",
+      "dllail",
+      "vxd",
+      "tif",
+      "nls",
+      "win",
+      "drx",
+      "icm",
+      "idf",
+      "spd",
+      "wpf",
+      "kbd",
+      "tsk",
+      "vxp",
+      "msg",
+      "pdr",
+      "tlb",
+      "386",
+      "svn-base",
+      "pack",
+      "dll"
+    ]
+  }
+]
