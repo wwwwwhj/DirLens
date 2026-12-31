@@ -1,6 +1,6 @@
 use crate::{
     AppSettings, Editor, Lens, Work, inspector,
-    maintenance::{Volumes, load_volumes},
+    maintenance::{Overview, Panels},
     theme::{self, Palette},
     zh::*,
 };
@@ -22,6 +22,7 @@ pub enum Request {
     Snapshots,
     Remove(i64, u32),
     Clear,
+    ClearCleanup,
     List,
     Delete(String),
     PickImport,
@@ -35,7 +36,8 @@ pub enum Request {
     Cancel,
 }
 pub enum Reply {
-    Snapshots(Volumes),
+    Snapshots(Box<Overview>),
+    CleanupCleared,
     Refresh(Option<i64>),
     Rules(RuleBook),
     Message(String),
@@ -54,6 +56,7 @@ pub enum Confirm {
     Purge(Vec<dir_lens::recycle::Key>),
     Remove(i64, u32, String),
     Clear,
+    ClearCleanup,
     Discard(usize),
     Delete(String, String),
     Import(String, usize, bool),
@@ -76,7 +79,8 @@ pub struct Admin {
     full: Option<serde_json::Value>,
     pub section: Option<Section>,
     pub confirm: Option<Confirm>,
-    pub volumes: Option<Volumes>,
+    pub overview: Option<Box<Overview>>,
+    pub panels: Panels,
     pub volume: (String, String),
     pub rules: Option<RuleBook>,
     builtin: bool,
@@ -91,7 +95,11 @@ pub fn handle(svc: &Service, action: Request) -> Result<Reply> {
     let dialog = || FileDialog::new().add_filter("JSON", &["json"]);
     let cancelled = || Ok(Reply::Message("已取消".into()));
     Ok(match action {
-        Request::Snapshots => Reply::Snapshots(svc.db.read(load_volumes)?),
+        Request::Snapshots => Reply::Snapshots(Box::new(Overview::load(svc)?)),
+        Request::ClearCleanup => {
+            svc.clear_cleanup()?;
+            Reply::CleanupCleared
+        }
         Request::Remove(id, revision) => {
             svc.remove_snapshot(id, revision)?;
             Reply::Refresh(Some(id))
@@ -217,22 +225,29 @@ impl Lens {
 
     pub fn admin_reply(&mut self, r: Reply) {
         match r {
-            Reply::Snapshots(volumes) => {
-                if !volumes.contains_key(&self.admin.volume)
-                    && let Some((key, _)) = volumes.first_key_value()
+            Reply::Snapshots(data) => {
+                if !data.volumes.contains_key(&self.admin.volume)
+                    && let Some((key, _)) = data.volumes.first_key_value()
                 {
                     self.admin.volume = key.clone();
                 }
-                self.admin.volumes = Some(volumes);
+                self.admin.overview = Some(data);
+            }
+            Reply::CleanupCleared => {
+                self.analysis.cleanup = None;
+                self.analysis.cleanup_error = None;
+                self.notice = "已清除所有卷的垃圾清理清单".into();
+                self.load_volumes();
             }
             Reply::Refresh(removed) => {
-                self.analysis.cleanup = None;
                 self.notice = "快照已更新".into();
                 if removed.is_some_and(|id| !self.history.list.all.iter().any(|s| s.id == id)) {
                     self.load_volumes();
                     return;
                 }
+                let cleanup = self.analysis.cleanup.take();
                 self.refresh(None);
+                self.analysis.cleanup = cleanup;
                 if self.admin.section.is_none() {
                     self.tab = crate::Tab::History;
                     self.history.manage = true;
@@ -362,10 +377,19 @@ impl Lens {
                 }
                 Confirm::Clear => {
                     confirmed = ui
-                        .alert_dialog("admin_confirm", "清除 目录镜 所有卷的分析缓存？")
-                        .description("所有当前及历史快照将永久移除，需要重新采集。不会删除磁盘上的源文件、规则或标注。")
+                        .alert_dialog("admin_confirm", "清除所有卷的分析快照？")
+                        .description("所有当前及历史分析快照、索引和对比结果将永久移除。保留垃圾清理清单、回收站文件、源文件、规则和标注。")
                         .cancel("取消")
                         .confirm("确认清除所有快照")
+                        .danger()
+                        .confirmed();
+                }
+                Confirm::ClearCleanup => {
+                    confirmed = ui
+                        .alert_dialog("admin_confirm", "清除所有卷的垃圾清理清单？")
+                        .description("将移除包括离线卷在内的全部清理清单及旧版清理快照。需要重新连接 Everything 刷新。不会删除源文件、分析快照或回收站文件。")
+                        .cancel("取消")
+                        .confirm("确认清除清单")
                         .danger()
                         .confirmed();
                 }
@@ -459,6 +483,7 @@ impl Lens {
                         }
                         Confirm::Remove(id, revision, _) => Request::Remove(id, revision),
                         Confirm::Clear => Request::Clear,
+                        Confirm::ClearCleanup => Request::ClearCleanup,
                         Confirm::Delete(id, _) => Request::Delete(id),
                         Confirm::Import(json, _, replace) => Request::Import(json, replace),
                         Confirm::Migrate(prop) => {
@@ -611,7 +636,7 @@ impl Lens {
                         ui.row().gap(10).children(|ui| {
                             theme::pill(
                                 ui,
-                                format!("分析缓存 {}", bytes(Some(&d.cache_bytes))),
+                                format!("分析与清理缓存 {}", bytes(Some(&d.cache_bytes))),
                                 p.neutral,
                             );
                             theme::pill(

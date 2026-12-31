@@ -1528,8 +1528,19 @@ pub fn cancel_migration(config_dir: &Path) -> Result<()> {
     save_config(config_dir, &cfg)
 }
 
-// 仅核算迁移涉及的已知文件。WebView 缓存在新位置重建，无需遍历缓存目录。
+pub struct DataUsage {
+    pub analysis: u64,
+    pub cleanup: u64,
+    pub logs: u64,
+}
+
 pub fn managed_file_sizes(dir: &Path) -> Result<(u64, u64)> {
+    let usage = data_usage(dir)?;
+    Ok((usage.analysis.saturating_add(usage.cleanup), usage.logs))
+}
+
+// 仅核算迁移涉及的已知文件。WebView 缓存在新位置重建，无需遍历缓存目录。
+pub(crate) fn data_usage(dir: &Path) -> Result<DataUsage> {
     let size = |path: PathBuf| -> Result<u64> {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {
@@ -1539,8 +1550,8 @@ pub fn managed_file_sizes(dir: &Path) -> Result<(u64, u64)> {
             _ => Err(Error::new("storage_path", "无法核验数据文件大小")),
         }
     };
-    let mut cache = 0u64;
-    for analysis in [dir.join("analysis"), dir.join(CLEANUP_CACHE)] {
+    let database = |analysis: PathBuf| -> Result<u64> {
+        let mut cache = 0u64;
         if analysis.try_exists()? && is_reparse_point(&analysis)? {
             return Err(Error::new("storage_path", "数据库目录包含重解析点"));
         }
@@ -1552,10 +1563,13 @@ pub fn managed_file_sizes(dir: &Path) -> Result<(u64, u64)> {
                 cache = cache.saturating_add(size(analysis.join(format!("{name}{suffix}")))?);
             }
         }
-    }
-    let logs =
-        size(dir.join("activity.log"))?.saturating_add(size(dir.join("activity.previous.log"))?);
-    Ok((cache, logs))
+        Ok(cache)
+    };
+    Ok(DataUsage {
+        analysis: database(dir.join("analysis"))?,
+        cleanup: database(dir.join(CLEANUP_CACHE))?,
+        logs: size(dir.join("activity.log"))?.saturating_add(size(dir.join("activity.previous.log"))?),
+    })
 }
 
 #[cfg(test)]

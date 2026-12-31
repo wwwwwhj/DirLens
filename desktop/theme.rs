@@ -243,6 +243,44 @@ pub fn navigation(mut t: Theme) -> Theme {
     t
 }
 
+pub fn group_header<'u, 'a>(ui: &'u mut Ui<'a>, collapsed: bool) -> cpui::Container<'u, 'a> {
+    let p = Palette::of(&ui.theme());
+    ui.row()
+        .w_fill()
+        .pr(20)
+        .gap(0)
+        .rounded_t(10)
+        .when(collapsed, |s| s.rounded_b(10))
+        .hover(|s| s.bg(p.accent_fg.alpha(0.08)))
+}
+
+pub fn more_button(ui: &mut Ui<'_>, show_all: &mut bool, remaining: usize) {
+    use cpui::IconName as Icon;
+    if remaining == 0 {
+        return;
+    }
+    let (label, icon) = if *show_all {
+        ("收起更多".into(), Icon::ChevronUp)
+    } else {
+        (format!("查看其余 {remaining} 项"), Icon::ChevronDown)
+    };
+    let p = Palette::of(&ui.theme());
+    let mut style = navigation(ui.theme()).with_radius(16);
+    style.border = p.accent_fg.alpha(0.16);
+    style.border_strong = p.selected_border;
+    style.muted = p.card.mix(p.accent_fg, 0.09);
+    ui.with_theme(style, |ui| {
+        ui.row().w_fill().pt(8).gap(16).children(|ui| {
+            ui.separator();
+            if ui.button(label).outline().icon_end(icon).w(152).clicked() {
+                *show_all = !*show_all;
+                ui.request_repaint();
+            }
+            ui.separator();
+        });
+    });
+}
+
 pub fn motion_meter() -> Motion {
     Motion::new(0.28).cubic_bezier(0.22, 1.0, 0.36, 1.0)
 }

@@ -1732,6 +1732,27 @@ impl Service {
         }
         Ok(guard.clone())
     }
+    pub fn data_usage(&self) -> Result<storage::DataUsage> {
+        storage::data_usage(&self.data_dir)
+    }
+
+    pub fn recycle_usage(&self) -> Result<(usize, u128)> {
+        crate::recycle::recorded_usage(&self.config_dir)
+    }
+
+    pub fn cleanup_records(&self) -> Result<Vec<Snapshot>> {
+        // 维护页也显示离线卷。只读元数据，不能因查看设置而创建清理库或刷新清单。
+        let home = self.data_dir.join(storage::CLEANUP_CACHE);
+        let file = home.join("inventory.sqlite3");
+        if storage::has_reparse_ancestor(&file) {
+            return Err(Error::new("storage_path", "清理快照路径包含重解析点"));
+        }
+        if !file.try_exists()? {
+            return Ok(Vec::new());
+        }
+        db::all_snapshots(&db::open_readonly(&home)?)
+    }
+
     pub fn data_status(&self) -> AppData {
         let sizes = storage::managed_file_sizes(&self.data_dir);
         let size_error = sizes
@@ -1837,16 +1858,28 @@ impl Service {
     pub fn clear(&self) -> Result<()> {
         self.maintain_cache(db::clear)
     }
+    pub fn clear_cleanup(&self) -> Result<()> {
+        let _gate = self.maintenance_guard()?;
+        if !lock_or_recover(&self.pending_cleanup).is_empty() {
+            return Err(Error::new("job_busy", "清理刷新尚未完成"));
+        }
+        if !self.cleanup_records()?.is_empty() {
+            self.cleanup_db()?.call(db::clear)?;
+        }
+        Ok(())
+    }
+    fn maintenance_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let gate = lock_or_recover(&self.admission);
+        if lock_or_recover(&self.queue).items.iter().any(|j| j.view.finished.is_none()) {
+            return Err(Error::new("job_busy", "后台任务结束后可管理缓存"));
+        }
+        Ok(gate)
+    }
     fn maintain_cache(
         &self,
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let _gate = lock_or_recover(&self.admission);
-        let queue = lock_or_recover(&self.queue);
-        if queue.items.iter().any(|j| j.view.finished.is_none()) {
-            return Err(Error::new("job_busy", "后台任务结束后可管理分析缓存"));
-        }
-        drop(queue);
+        let _gate = self.maintenance_guard()?;
         self.db.call(work)?;
         lock_or_recover(&self.cleanup_cache).clear();
         *lock_or_recover(&self.history) = HistorySearch::new(&self.db.home);

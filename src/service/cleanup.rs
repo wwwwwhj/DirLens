@@ -249,6 +249,8 @@ fn read_pages(
 fn cleanup_never_stages_inventory_and_rolls_back_failed_publish() -> Result<()> {
     let home = TestDir::new("cleanup-stream");
     let app = Service::new(home.0.clone(), Default::default(), true)?;
+    assert!(app.cleanup_records()?.is_empty());
+    assert!(!app.data_dir.join(crate::storage::CLEANUP_CACHE).exists());
     let store = app.for_cleanup()?;
     store.db.write_task(|conn| {
         // 仅检查完成后的表会漏掉先写完整索引再清空的回归。
@@ -282,5 +284,9 @@ fn cleanup_never_stages_inventory_and_rolls_back_failed_publish() -> Result<()> 
     assert_eq!(store.db.read(db::all_snapshots)?, old);
     assert_eq!(app.cleanup_page(db::CleanupMode::System)?[0].0, old[0]);
     assert!(app.db.read(db::all_snapshots)?.is_empty());
+    app.clear()?;
+    assert_eq!(app.cleanup_records()?, old);
+    app.clear_cleanup()?;
+    assert!(app.cleanup_records()?.is_empty());
     Ok(())
 }

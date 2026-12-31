@@ -185,6 +185,13 @@ fn file_group(title: &str) -> bool {
 }
 const READ_ONLY: [&str; 3] = [RETAINED, DIRECTORIES, PROTECTED];
 
+const TILE_GAP: f32 = 8.;
+
+fn tile_columns(width: f32, size: f32) -> u32 {
+    // 只有相邻卡片之间需要间距，最后一列右侧不再预留间距。
+    (((width + TILE_GAP) / (88. + size + TILE_GAP)) as u32).max(1)
+}
+
 impl Group {
     fn set(&mut self, checked: bool) {
         for (_, choice) in &mut self.rows {
@@ -516,17 +523,15 @@ impl Category {
         let title = self.title;
         let picked: Totals = groups.iter().map(|(_, g)| g.picked).sum();
         let capacity = total(self.bytes, self.missing, self.directories, unit);
-        let p = Palette::of(&ui.theme());
-        ui.row().w_fill().pr(20).gap(0).children(|ui| {
+        // 悬停底色覆盖整行，折叠和全选仍由两个独立的点击区域处理。
+        theme::group_header(ui, self.collapsed).children(|ui| {
             let (clicked, hit) = ui
                 .row()
                 .w_fill()
-                .h(56)
+                .h(48)
                 .pl(20)
                 .pr(12)
                 .gap(8)
-                .rounded(6)
-                .hover(|s| s.bg(p.hover_bg))
                 .children_with_response(|ui| {
                     let action = if self.collapsed { "展开" } else { "收起" };
                     let toggle = ui
@@ -559,6 +564,7 @@ impl Category {
             select_all(ui, groups, picked, "全选", &format!("全选{title}"));
         });
     }
+
 }
 
 #[derive(Default)]
@@ -750,7 +756,7 @@ impl Lens {
                 CleanupIconSize::Medium => 32.,
                 CleanupIconSize::Large => 40.,
             };
-            report.categories(ui, unit, &mut self.scroll, size, w);
+            report.categories(ui, unit, &mut self.scroll, size);
             target = report.entries(ui, unit, size, &self.tx);
             move_items = report.preview_dialog(ui, unit);
         });
@@ -1006,7 +1012,6 @@ impl Report {
         unit: &Unit,
         scroll: &mut WorkspaceScroll,
         size: f32,
-        width: f32,
     ) {
         let p = Palette::of(&ui.theme());
         let (_, area) = ui.scroll().fill().gap(16).children_with_response(|ui| {
@@ -1023,26 +1028,19 @@ impl Report {
                             let mut range = category.groups.clone();
                             category.header(ui, &mut self.groups[range.clone()], unit);
                             if !category.collapsed {
-                                // 默认展示容量最大的两行，给需确认项留出空间。全选始终作用于整组。
-                                let limit = 2 * (((width - 88.) / (96. + size)) as usize).max(1);
-                                let more = matches!(category.title, RECOMMENDED | CONFIRM)
-                                    && range.len() > limit;
+                                let limited = matches!(category.title, RECOMMENDED | CONFIRM);
                                 let show_all = category.show_all;
-                                if more && !show_all {
-                                    range.end = range.start + limit;
-                                }
-                                ui.column().w_fill().px(20).pb(16).gap(4).children(|ui| {
-                                    self.tiles(ui, range, unit, size);
-                                    if more {
-                                        let label = if show_all {
-                                            "收起更多".into()
-                                        } else {
-                                            format!("查看其余 {} 项", self.breakdown[i].groups.len() - limit)
-                                        };
-                                        if ui.button(label).small().ghost().clicked() {
-                                            self.breakdown[i].show_all = !show_all;
-                                            ui.request_repaint();
-                                        }
+                                ui.column().w_fill().px(20).pt(8).pb(16).gap(4).children(|ui| {
+                                    // 默认展示容量最大的两行，给需确认项留出空间。全选始终作用于整组。
+                                    let columns = tile_columns(ui.available_width(), size);
+                                    let limit = 2 * columns as usize;
+                                    let remaining = range.len().saturating_sub(limit);
+                                    if limited && !show_all {
+                                        range.end -= remaining;
+                                    }
+                                    self.tiles(ui, range, unit, size, columns);
+                                    if limited {
+                                        theme::more_button(ui, &mut self.breakdown[i].show_all, remaining);
                                     }
                                 });
                             }
@@ -1068,15 +1066,16 @@ impl Report {
                             ui.text("仅供查看，不参与清理").text_sm().muted();
                         });
                         ui.separator();
-                        self.tiles(ui, range, unit, size);
+                        let columns = tile_columns(ui.available_width(), size);
+                        self.tiles(ui, range, unit, size, columns);
                     });
             }
         });
         scroll.track(area);
     }
 
-    fn tiles(&mut self, ui: &mut Ui<'_>, range: Range<usize>, unit: &Unit, size: f32) {
-        ui.grid(88. + size).w_fill().gap(8).children(|ui| {
+    fn tiles(&mut self, ui: &mut Ui<'_>, range: Range<usize>, unit: &Unit, size: f32, columns: u32) {
+        ui.grid_cols(columns).gap(TILE_GAP).children(|ui| {
             for i in range {
                 let (title, group) = &mut self.groups[i];
                 if group.tile(ui, title, unit, size) {
@@ -1493,6 +1492,59 @@ fn compact_path(path: &str, fits: impl Fn(&str) -> bool) -> std::borrow::Cow<'_,
         }
     }
     best.into()
+}
+
+#[test]
+fn cleanup_preview_fills_two_rows_at_each_icon_size() {
+    struct Cards(Report, f32);
+    impl cpui::App for Cards {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.categories(ui, &Unit::Auto, &mut WorkspaceScroll::default(), self.1);
+        }
+    }
+    let mut report = Report::default();
+    for i in 1..=46 {
+        let card = Some(Card::Kind(format!("示例{i}")));
+        let bytes = (47 - i) * 1024 * 1024;
+        let group = Group {
+            card, bytes, available: 1, picked: Totals::file(Some(bytes)), ..Default::default()
+        };
+        report.groups.push((RECOMMENDED, group));
+    }
+    report.candidates = report.groups.len();
+    report.breakdown.push(Category {
+        title: RECOMMENDED, groups: 0..report.candidates,
+        bytes: report.groups.iter().map(|(_, g)| g.bytes).sum(),
+        missing: 0, directories: 0, collapsed: false, show_all: false,
+    });
+    let mut cards = Cards(report, 32.);
+    for (width, size, shown, theme) in [
+        (1200., 32., 18, cpui::Theme::light()),
+        (1200., 40., 16, cpui::Theme::dark()),
+        (1020., 24., 16, cpui::Theme::light()),
+    ] {
+        let mut theme = crate::style(theme);
+        theme.motion = 0.;
+        let mut ctx = cpui::Context::new(theme);
+        cards.1 = size;
+        let mut surface = cpui::Offscreen::new(width, 360., 1.).unwrap();
+        ctx.frame(&mut surface, &mut cards);
+        // 悬停在右侧全选框时，标题栏两端应同步变色。
+        let left = 24 * width as usize + 10;
+        let right = left + width as usize - 20;
+        let before = surface.snapshot().pixels[left];
+        ctx.input.pointer = Some((width - 64., 24.));
+        ctx.frame(&mut surface, &mut cards);
+        let snap = surface.snapshot();
+        assert_ne!(snap.pixels[left], before);
+        assert_eq!(snap.pixels[left], snap.pixels[right]);
+        let tree = ctx.accessibility();
+        let mut labels = tree.nodes.iter().filter_map(|(_, node)| node.label());
+        assert_eq!(labels.clone().filter(|s| s.starts_with("查看示例")).count(), shown);
+        let more = format!("查看其余 {} 项", 46 - shown);
+        assert!(labels.any(|s| s == more));
+        crate::tests::save_frame(&surface, &format!("tiles-{size}"));
+    }
 }
 
 #[test]

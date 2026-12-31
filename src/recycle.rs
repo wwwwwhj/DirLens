@@ -331,6 +331,42 @@ fn simulate(root: &Path, batch: u64) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn bin_root(home: &Path) -> Result<PathBuf> {
+    let root = home.join("recycle");
+    // 已有的样例也能在升级后恢复。
+    let legacy = home.join("recycle-demo");
+    Ok(if !root.try_exists()? && legacy.try_exists()? { legacy } else { root })
+}
+
+fn read_journal(journal: &Path) -> Result<BufReader<File>> {
+    if !journal.try_exists()? || storage::is_reparse_point(journal)? {
+        return Err(invalid("回收记录缺失或路径包含链接，已保留所有文件"));
+    }
+    // 大批量回收的结果可能比移动前的清单大，不能受配置文件 32 MiB 上限影响。
+    Ok(BufReader::new(File::open(journal)?))
+}
+
+pub(crate) fn recorded_usage(home: &Path) -> Result<(usize, u128)> {
+    // 维护页只汇总记录，不访问各盘的回收文件，也不触发中断恢复。
+    #[derive(Deserialize)]
+    struct Record {
+        state: State,
+        #[serde(default)]
+        bytes: u64,
+    }
+    let root = bin_root(home)?;
+    if !root.try_exists()? {
+        return Ok((0, 0));
+    }
+    if storage::has_reparse_ancestor(&root) {
+        return Err(invalid("回收站目录包含链接"));
+    }
+    let _root = pin(&root)?;
+    let records: Vec<Record> = serde_json::from_reader(read_journal(&root.join("records.json"))?)?;
+    Ok(records.iter().filter(|r| r.state == State::Stored)
+        .fold((0, 0), |(n, bytes), r| (n + 1, bytes + u128::from(r.bytes))))
+}
+
 pub(crate) fn run(home: &Path, action: Action) -> Result<Report> {
     if !home.is_absolute() || !storage::local_folder(home) {
         return Err(invalid("回收站仅支持本机目录"));
@@ -342,12 +378,7 @@ pub(crate) fn run(home: &Path, action: Action) -> Result<Report> {
         .rev()
         .map(pin)
         .collect::<Result<Vec<_>>>()?;
-    // 已有的样例也能在升级后恢复。
-    let legacy = home.join("recycle-demo");
-    let mut root = home.join("recycle");
-    if !root.try_exists()? && legacy.try_exists()? {
-        root = legacy;
-    }
+    let root = bin_root(home)?;
     let mut bins = HashMap::new();
     let fresh = !root.try_exists()?;
     if fresh {
@@ -365,11 +396,7 @@ pub(crate) fn run(home: &Path, action: Action) -> Result<Report> {
         file.write_all(b"[]")?;
         file.sync_all()?;
     }
-    if !journal.try_exists()? || storage::is_reparse_point(&journal)? {
-        return Err(invalid("回收记录缺失或路径包含链接，已保留所有文件"));
-    }
-    // 大批量回收的结果可能比移动前的清单大，不能受配置文件 32 MiB 上限影响。
-    let mut entries: Vec<Entry> = serde_json::from_reader(BufReader::new(File::open(&journal)?))?;
+    let mut entries: Vec<Entry> = serde_json::from_reader(read_journal(&journal)?)?;
     let mut seen = HashSet::new();
     let mut dirty = false;
     for entry in &mut entries {

@@ -116,7 +116,7 @@ impl Lens {
             self.admin.volume = (self.scope.clone(), volume);
             self.load_volumes();
         } else {
-            self.admin.volumes = None;
+            self.admin.overview = None;
         }
     }
 

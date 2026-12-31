@@ -914,6 +914,19 @@ fn maintenance_manages_offline_volumes_without_switching_workspace() {
     let temp = TestDir::new("maintenance");
     let svc = worker::prepare(temp.0.clone(), true, std::sync::Arc::new(|_| {})).unwrap();
     let mut drive = svc.drives().remove(0);
+    let volume = drive.volume_id.clone();
+    svc.cleanup_db().unwrap().write_task(move |conn| {
+        for (scope, id) in [(r"C:\", volume.as_str()), (r"D:\", "11223344:data"), (r"Z:\", "12345678:offline")] {
+            conn.execute(
+                "INSERT INTO snapshot(scope,started,finished,source,state,current,volume_id,files_complete,size_indexed,attributes_indexed)
+                 VALUES(?1,unixepoch()*1000,unixepoch()*1000,'cleanup-hits-v1','complete',1,?2,1,1,1)",
+                rusqlite::params![scope, id],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    svc.recycle(dir_lens::recycle::Action::Simulate).unwrap();
+    assert_eq!(svc.recycle_usage().unwrap(), (3, 74752));
     let old = svc
         .db
         .call(move |conn| {
@@ -942,25 +955,50 @@ fn maintenance_manages_offline_volumes_without_switching_workspace() {
     let offline = (old.scope.clone(), old.volume_id.clone());
     app.admin.volume = offline.clone();
     step(&mut app, None, "maintenance");
-    let volumes = app.admin.volumes.as_ref().unwrap();
+    let volumes = &app.admin.overview.as_ref().unwrap().volumes;
     assert_eq!(volumes.len(), 3);
     let rows = &volumes[&offline].all;
     assert!(rows.len() == 2 && rows[0].current && rows[1].id == old.id);
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
-    click_at(&mut ctx, &mut surface, &mut app, (1135., 317.));
+    for _ in 0..3 {
+        ctx.frame(&mut surface, &mut app);
+    }
+    let tree = ctx.accessibility();
+    let buttons = |label: &str| {
+        tree.nodes.iter()
+            .filter(|(_, node)| node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| (((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32))
+            .collect::<Vec<_>>()
+    };
+    let remove = buttons("移除");
+    assert_eq!(remove.len(), 2);
+    let (_, y) = buttons("收起分析快照")[0];
+    click_at(&mut ctx, &mut surface, &mut app, (700., y));
+    assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("展开分析快照")));
+    dpi_dark(&mut app, 760, 580, 1., "maintenance-small");
+    click_at(&mut ctx, &mut surface, &mut app, (700., y));
+    click_at(&mut ctx, &mut surface, &mut app, remove[0]);
     assert!(app.admin.confirm.is_none(), "当前快照不可移除");
-    click_at(&mut ctx, &mut surface, &mut app, (1135., 383.));
+    click_at(&mut ctx, &mut surface, &mut app, remove[1]);
     let Some(admin::Confirm::Remove(id, revision, drive)) = app.admin.confirm.take() else {
         panic!("历史快照应弹出移除确认框");
     };
     assert_eq!((id, revision), (old.id, old.revision));
     assert!(drive.contains("Z:") && drive.contains("12345678"));
+    click_at(&mut ctx, &mut surface, &mut app, buttons("清除所有清理清单")[0]);
+    assert!(matches!(app.admin.confirm.take(), Some(admin::Confirm::ClearCleanup)));
+    app.send(Work::Admin(admin::Request::ClearCleanup));
+    step(&mut app, None, "");
+    let data = app.admin.overview.as_ref().unwrap();
+    assert!(data.cleanup.as_ref().unwrap().is_empty());
+    assert_eq!(data.volumes[&offline].all.len(), 2);
     app.send(Work::Admin(admin::Request::Remove(id, revision)));
     step(&mut app, None, "");
     assert!(app.admin.section == Some(Section::Maintenance));
     assert_eq!(app.admin.volume, offline);
-    let volumes = app.admin.volumes.as_ref().unwrap();
+    let volumes = &app.admin.overview.as_ref().unwrap().volumes;
     assert_eq!(volumes.len(), 3);
     assert!(
         volumes
@@ -1867,7 +1905,7 @@ fn capture_page(app: &mut Lens, w: u32, h: u32, scale: f32, name: &str, mut them
     save_frame(&surface, name);
 }
 
-fn save_frame(surface: &Offscreen, name: &str) {
+pub(super) fn save_frame(surface: &Offscreen, name: &str) {
     if let Some(out) = std::env::var_os("DIR_LENS_CAPTURE_DIR") {
         let pixels: Vec<_> = surface.snapshot().pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
         std::fs::write(PathBuf::from(out).join(format!("{name}.bgrx")), pixels).unwrap();
