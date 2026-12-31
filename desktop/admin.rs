@@ -81,7 +81,6 @@ pub struct Admin {
     pub confirm: Option<Confirm>,
     pub overview: Option<Box<Overview>>,
     pub panels: Panels,
-    pub volume: (String, String),
     pub rules: Option<RuleBook>,
     builtin: bool,
     filter: String,
@@ -225,11 +224,11 @@ impl Lens {
 
     pub fn admin_reply(&mut self, r: Reply) {
         match r {
-            Reply::Snapshots(data) => {
-                if !data.volumes.contains_key(&self.admin.volume)
-                    && let Some((key, _)) = data.volumes.first_key_value()
-                {
-                    self.admin.volume = key.clone();
+            Reply::Snapshots(mut data) => {
+                for drive in &self.drives {
+                    data.volumes
+                        .entry((drive.scope.clone(), drive.volume_id.clone()))
+                        .or_default();
                 }
                 self.admin.overview = Some(data);
             }

@@ -950,44 +950,57 @@ fn maintenance_manages_offline_volumes_without_switching_workspace() {
     step(&mut app, None, "");
     let generation = app.tree_gen;
     app.open_settings(Section::Maintenance);
-    step(&mut app, None, "");
-    assert_eq!(app.admin.volume.0, r"C:\");
     let offline = (old.scope.clone(), old.volume_id.clone());
-    app.admin.volume = offline.clone();
     step(&mut app, None, "maintenance");
     let volumes = &app.admin.overview.as_ref().unwrap().volumes;
     assert_eq!(volumes.len(), 3);
     let rows = &volumes[&offline].all;
     assert!(rows.len() == 2 && rows[0].current && rows[1].id == old.id);
+    let data = app.admin.overview.as_mut().unwrap();
+    let list = data.volumes.get_mut(&offline).unwrap();
+    list.all[0].count = 123_456;
+    list.updates.push(db::DirectoryUpdate {
+        snapshot: list.all[0].id,
+        path: r"Z:\项目".into(),
+        updated: list.all[0].started as i64,
+        before: Some(1024),
+        after: Some(2048),
+    });
     let mut ctx = Context::new(style(Theme::light()));
     let mut surface = Offscreen::new(1400., 880., 1.).unwrap();
     for _ in 0..3 {
         ctx.frame(&mut surface, &mut app);
     }
-    let tree = ctx.accessibility();
-    let buttons = |label: &str| {
-        tree.nodes.iter()
+    let buttons = |ctx: &Context, label: &str| {
+        ctx.accessibility().nodes.iter()
             .filter(|(_, node)| node.label() == Some(label))
             .filter_map(|(_, node)| node.bounds())
             .map(|b| (((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32))
             .collect::<Vec<_>>()
     };
-    let remove = buttons("移除");
-    assert_eq!(remove.len(), 2);
-    let (_, y) = buttons("收起分析快照")[0];
+    let (_, y) = buttons(&ctx, "收起分析快照")[0];
     click_at(&mut ctx, &mut surface, &mut app, (700., y));
-    assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.label() == Some("展开分析快照")));
+    assert_eq!(buttons(&ctx, "展开分析快照").len(), 1);
+    click_at(&mut ctx, &mut surface, &mut app, (700., y));
+    assert_eq!(buttons(&ctx, "移除").len(), 1);
+    let (_, y) = buttons(&ctx, r"展开Z:\ · 12345678 · 未挂载")[0];
+    click_at(&mut ctx, &mut surface, &mut app, (700., y));
+    assert_eq!(buttons(&ctx, r"展开Z:\ · 87654321 · 未挂载").len(), 1);
+    assert_eq!(buttons(&ctx, "局部更新 1 次").len(), 1);
+    let remove = buttons(&ctx, "移除");
+    assert_eq!(remove.len(), 3, "展开离线卷应保留 C 盘的快照");
+    let clear = buttons(&ctx, "清除所有清理清单")[0];
+    dpi(&mut app, 1400, 880, 1., "maintenance-open");
     dpi_dark(&mut app, 760, 580, 1., "maintenance-small");
-    click_at(&mut ctx, &mut surface, &mut app, (700., y));
-    click_at(&mut ctx, &mut surface, &mut app, remove[0]);
-    assert!(app.admin.confirm.is_none(), "当前快照不可移除");
     click_at(&mut ctx, &mut surface, &mut app, remove[1]);
+    assert!(app.admin.confirm.is_none(), "当前快照不可移除");
+    click_at(&mut ctx, &mut surface, &mut app, remove[2]);
     let Some(admin::Confirm::Remove(id, revision, drive)) = app.admin.confirm.take() else {
         panic!("历史快照应弹出移除确认框");
     };
     assert_eq!((id, revision), (old.id, old.revision));
     assert!(drive.contains("Z:") && drive.contains("12345678"));
-    click_at(&mut ctx, &mut surface, &mut app, buttons("清除所有清理清单")[0]);
+    click_at(&mut ctx, &mut surface, &mut app, clear);
     assert!(matches!(app.admin.confirm.take(), Some(admin::Confirm::ClearCleanup)));
     app.send(Work::Admin(admin::Request::ClearCleanup));
     step(&mut app, None, "");
@@ -997,7 +1010,8 @@ fn maintenance_manages_offline_volumes_without_switching_workspace() {
     app.send(Work::Admin(admin::Request::Remove(id, revision)));
     step(&mut app, None, "");
     assert!(app.admin.section == Some(Section::Maintenance));
-    assert_eq!(app.admin.volume, offline);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(buttons(&ctx, r"收起Z:\ · 12345678 · 未挂载").len(), 1);
     let volumes = &app.admin.overview.as_ref().unwrap().volumes;
     assert_eq!(volumes.len(), 3);
     assert!(
@@ -1008,6 +1022,11 @@ fn maintenance_manages_offline_volumes_without_switching_workspace() {
     assert_eq!(app.scope, r"C:\");
     assert_eq!(app.tree_gen, generation);
     assert_eq!(app.history.snapshots.len(), 1);
+    app.send(Work::Admin(admin::Request::Clear));
+    step(&mut app, None, "");
+    let volumes = &app.admin.overview.as_ref().unwrap().volumes;
+    assert_eq!(volumes.len(), 1);
+    assert!(volumes.values().next().unwrap().all.is_empty());
 }
 
 #[test]

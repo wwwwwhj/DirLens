@@ -21,14 +21,20 @@ pub struct SnapshotList {
     pub expanded_updates: Option<i64>,
 }
 
-pub type Volumes = BTreeMap<(String, String), SnapshotList>;
+type VolumeKey = (String, String);
+pub type Volumes = BTreeMap<VolumeKey, SnapshotList>;
+
+struct DrivePanel {
+    collapsed: bool,
+    show_all: bool,
+}
 
 #[derive(Default)]
 pub struct Panels {
     snapshots_collapsed: bool,
     cleanup_collapsed: bool,
     personal_collapsed: bool,
-    all_snapshots: bool,
+    drives: BTreeMap<VolumeKey, DrivePanel>,
     all_cleanup: bool,
 }
 
@@ -88,10 +94,11 @@ fn section(
     body: impl FnOnce(&mut Ui<'_>),
 ) {
     let p = Palette::of(&ui.theme());
+    let drive = matches!(icon, Icon::HardDrive);
     ui.column()
         .w_fill()
         .gap(0)
-        .bg(p.toolbar)
+        .bg(if drive { p.card } else { p.toolbar })
         .bordered()
         .rounded(10)
         .children(|ui| {
@@ -114,8 +121,12 @@ fn section(
                         .tooltip(action)
                         .clicked();
                     ui.icon(icon).size(17).text_color(p.accent_fg);
-                    ui.text(title).font_semibold().text_size(15);
-                    ui.spacer();
+                    ui.text(title)
+                        .font_semibold()
+                        .text_size(if drive { 14 } else { 15 })
+                        .w_fill()
+                        .truncate()
+                        .tooltip(title);
                     ui.text(summary).tabular_nums(true).muted();
                     toggle
                 });
@@ -304,7 +315,6 @@ impl Lens {
                 };
                 data.summary(ui, unit);
                 let panels = &mut self.admin.panels;
-                let volume = &mut self.admin.volume;
                 let confirm = &mut self.admin.confirm;
                 let drive_label = |scope: &str, id: &str| match self
                     .drives
@@ -312,10 +322,12 @@ impl Lens {
                     .find(|d| d.scope == scope && d.volume_id == id)
                 {
                     Some(d) if !d.label.is_empty() && !id.is_empty() => {
-                        format!("{scope} {}", d.label)
+                        (format!("{scope} {}", d.label), true)
                     }
-                    None if !id.is_empty() => format!("{} · 未挂载", drive_name(scope, id)),
-                    _ => drive_name(scope, id),
+                    None if !id.is_empty() => {
+                        (format!("{} · 未挂载", drive_name(scope, id)), false)
+                    }
+                    drive => (drive_name(scope, id), drive.is_some()),
                 };
                 let snapshots = data.volumes.values().map(|v| v.all.len()).sum::<usize>();
                 section(
@@ -329,38 +341,72 @@ impl Lens {
                             ui.text("所有驱动器均无分析快照。").muted();
                             return;
                         }
-                        let options: Vec<_> = data
-                            .volumes
-                            .iter()
-                            .map(|(key, list)| {
-                                let label = drive_label(&key.0, &key.1);
-                                (key.clone(), format!("{label} · {} 份", list.all.len()))
-                            })
-                            .collect();
                         ui.row().w_fill().gap(12).children(|ui| {
-                            ui.select(volume, &options).w(286);
-                            ui.spacer();
+                            ui.text("当前、采集中或有草稿的快照无法单独移除。")
+                                .w_fill()
+                                .muted()
+                                .text_sm();
                             if ui
                                 .button("清除所有分析快照")
                                 .icon(Icon::Trash)
                                 .small()
                                 .outline()
-                                .disabled(busy || !self.drafts.is_empty())
+                                .disabled(busy || snapshots == 0 || !self.drafts.is_empty())
                                 .tooltip("保留标注和清理清单。有草稿时请先处理草稿。")
                                 .clicked()
                             {
                                 *confirm = Some(Confirm::Clear);
                             }
                         });
-                        if let Some(list) = data.volumes.get_mut(volume) {
-                            ui.key(&*volume, |ui| {
-                                list.show(
+                        for (key, list) in &mut data.volumes {
+                            let (title, mounted) = drive_label(&key.0, &key.1);
+                            let Some(latest) = list.all.first() else {
+                                ui.row()
+                                    .w_fill()
+                                    .h(44)
+                                    .px(20)
+                                    .gap(8)
+                                    .bg(p.card)
+                                    .bordered()
+                                    .rounded(10)
+                                    .children(|ui| {
+                                        ui.icon(Icon::HardDrive).size(17).text_color(p.accent_fg);
+                                        ui.text(&title)
+                                            .font_semibold()
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&title);
+                                        ui.text("暂无快照").muted();
+                                    });
+                                continue;
+                            };
+                            let summary = format!(
+                                "最近采集 {} · {} 份快照",
+                                date(Some(latest.started as i64)),
+                                list.all.len()
+                            );
+                            // 盘符可能被复用，同一盘符的历史卷要独立展开。
+                            let panel = panels.drives.entry(key.clone()).or_insert(DrivePanel {
+                                collapsed: !mounted,
+                                show_all: false,
+                            });
+                            ui.key(key, |ui| {
+                                section(
                                     ui,
-                                    unit,
-                                    &self.drafts,
-                                    confirm,
-                                    busy,
-                                    Some(&mut panels.all_snapshots),
+                                    Icon::HardDrive,
+                                    &title,
+                                    summary,
+                                    &mut panel.collapsed,
+                                    |ui| {
+                                        list.show(
+                                            ui,
+                                            unit,
+                                            &self.drafts,
+                                            confirm,
+                                            busy,
+                                            Some(&mut panel.show_all),
+                                        );
+                                    },
                                 );
                             });
                         }
@@ -417,7 +463,7 @@ impl Lens {
                                 .rounded(8)
                                 .children(|ui| {
                                     ui.icon(Icon::HardDrive).size(16).text_color(p.accent_fg);
-                                    let drive = drive_label(&s.scope, &s.volume_id);
+                                    let (drive, _) = drive_label(&s.scope, &s.volume_id);
                                     ui.text(&drive)
                                         .w_fill()
                                         .truncate()
@@ -590,9 +636,13 @@ impl SnapshotList {
         show_all: Option<&mut bool>,
     ) {
         let p = Palette::of(&ui.theme());
-        ui.text("移除单份快照会保留源文件和标注。当前快照、采集中的快照和有草稿的快照不可移除。")
+        if show_all.is_none() {
+            ui.text(
+                "移除单份快照会保留源文件和标注。当前快照、采集中的快照和有草稿的快照不可移除。",
+            )
             .muted()
             .text_sm();
+        }
         if self.all.is_empty() {
             ui.column()
                 .w_fill()
@@ -609,6 +659,7 @@ impl SnapshotList {
         } else {
             self.all.len()
         };
+        let compact = show_all.is_some() && ui.window_size().0 < 860.;
         for s in self.all.iter().take(limit) {
             let updates = self.update_count(s.id);
             let expanded = self.expanded_updates == Some(s.id);
@@ -621,21 +672,24 @@ impl SnapshotList {
             };
             ui.row()
                 .w_fill()
-                .bg(p.card)
-                .bordered()
-                .shadow_sm()
-                .p(14)
-                .gap(12)
+                .when(show_all.is_none(), |r| {
+                    r.bg(p.card).bordered().shadow_sm().p(14)
+                })
+                .when(show_all.is_some(), |r| r.bg(p.toolbar).px(12).py(8))
+                .gap(if compact { 8 } else { 12 })
                 .rounded(10)
                 .children(|ui| {
                     ui.text(format!("#{}  {}", s.id, date(Some(s.started as i64))))
-                        .w(204)
+                        .w(if compact { 164 } else { 204 })
                         .tabular_nums(true)
                         .font_semibold();
                     theme::pill(ui, badge_txt, badge_col);
-                    ui.text(format!("{} 个目录", count(s.count)))
+                    let directories = format!("{} 个目录", count(s.count));
+                    ui.text(&directories)
                         .tabular_nums(true)
-                        .w_fill();
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&directories);
                     if updates > 0
                         && ui
                             .button(format!("局部更新 {updates} 次"))
@@ -655,7 +709,7 @@ impl SnapshotList {
                     );
                     ui.text(&used)
                         .tabular_nums(true)
-                        .w(168)
+                        .w(if compact { 150 } else { 168 })
                         .truncate()
                         .tooltip(&used);
                     if ui

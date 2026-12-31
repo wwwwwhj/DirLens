@@ -108,12 +108,6 @@ impl Lens {
         self.admin.window = self.window;
         self.admin.section = Some(section);
         if section == Section::Maintenance {
-            let volume = self
-                .snap
-                .as_ref()
-                .map(|s| s.volume_id.clone())
-                .unwrap_or_default();
-            self.admin.volume = (self.scope.clone(), volume);
             self.load_volumes();
         } else {
             self.admin.overview = None;
