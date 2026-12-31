@@ -1337,10 +1337,11 @@ fn entry(
     let p = Palette::of(&ui.theme());
     let at = &row.attribution;
     let c = &at.classification;
-    let name = match owner(at) {
-        Some(owner) if !owner.eq_ignore_ascii_case(&row.name) => {
-            format!("{owner} · {}", row.name)
-        }
+    // 文件名可能很长，把规则用途放在前面，收起时也能看出为什么命中。
+    let summary = c.summary.trim();
+    let label = if summary.is_empty() { owner(at) } else { Some(summary) };
+    let name = match label {
+        Some(label) if !label.eq_ignore_ascii_case(&row.name) => format!("{label} · {}", row.name),
         _ => row.name.clone(),
     };
     let (clicked, response) = ui
@@ -1368,6 +1369,7 @@ fn entry(
             ui.column().w_fill().gap(4).children(|ui| {
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.text(&name)
+                        .w_fill()
                         .truncate()
                         .font_semibold()
                         .text_size(14)
